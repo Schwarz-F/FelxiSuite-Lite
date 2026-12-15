@@ -169,7 +169,7 @@ class ArtikelverwaltungTab(QWidget):
 
         self.panel = QWidget()
         pv = QVBoxLayout(self.panel)
-        pv.setContentsMargins(6, 2, 6, 0)
+        pv.setContentsMargins(6, 2, 8, 8)
         self.tabs = QTabWidget()
         # Qt berechnet die Mindestbreite des QTabWidget aus ALLEN
         # Formularseiten. Mit Windows-Schriftmetriken kann diese weit

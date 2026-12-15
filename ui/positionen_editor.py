@@ -157,14 +157,16 @@ class PositionenWidget(QWidget):
         if not art:
             return
         # identische Position (ohne Bemerkung) zusammenführen
+        from ui.positions_dates import default_date
+        datum = default_date(self)
         for it in self.items:
-            if it["name"] == art.get("name") \
+            if it.get("leistungsdatum", "") == datum and it["name"] == art.get("name") \
                     and not it.get("beschreibung") \
                     and abs(it["preis"] - art.get("vk_preis", 0)) < 0.005:
                 it["menge"] += 1
                 break
         else:
-            self.items.append({"name": art.get("name", ""),
+            self.items.append({"leistungsdatum": datum, "name": art.get("name", ""),
                                "artikelnr": art.get("artikelnr", ""),
                                "beschreibung": art.get("beschreibung", ""),
                                "menge": 1,
@@ -268,6 +270,10 @@ class PositionenWidget(QWidget):
         zeile, spalte = item.row(), item.column()
         if not 0 <= zeile < len(self.items):
             return
+        from ui.positions_dates import change_date
+        if change_date(self, item, 7):
+            self._render()
+            return
         felder = ("name", "artikelnr", "beschreibung", "menge", "preis", "mwst", None)
         feld = felder[spalte] if 0 <= spalte < len(felder) else None
         if feld is None:
@@ -280,6 +286,8 @@ class PositionenWidget(QWidget):
         self._updating = True
         try:
             fuelle_positionstabelle(self.table, self.items, mit_artikelnr=True)
+            from ui.positions_dates import render_dates
+            render_dates(self, 7)
         finally:
             self._updating = False
         bd = compute_tax_breakdown(self.items)

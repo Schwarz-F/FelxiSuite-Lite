@@ -13,7 +13,7 @@ def fuelle_positionstabelle(table, positionen, *, mit_artikelnr=False):
     """Alle Positionszellen gebündelt ersetzen, ohne Zwischen-Events."""
     if not isinstance(table, QTableWidget):
         raise TypeError("QTableWidget erwartet")
-    if table.columnCount() != (7 if mit_artikelnr else 6):
+    if table.columnCount() not in ((7, 8) if mit_artikelnr else (6, 7)):
         raise ValueError("Positionsspalten passen nicht zum Tabellenlayout")
 
     ausgewaehlt = {index.row() for index in table.selectionModel().selectedRows()}

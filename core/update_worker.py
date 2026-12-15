@@ -35,7 +35,16 @@ def main(work, report=lambda *a:None):
         report('Neustart und Startprüfung',0,0,'')
         p=subprocess.Popen([plan['python'],str(root/'main.py')],cwd=root,env=env)
         for _ in range(90):
-            if marker.exists(): report('Installation erfolgreich',1,1,''); return
+            if marker.exists():
+                try:
+                    from PySide6.QtCore import QSettings
+                    prefs=QSettings('FelxiSuite','Updates')
+                    entries=prefs.value('pending_patch_notes',[],type=list)
+                    entry=plan['version']+': '+plan.get('notes','')
+                    if plan.get('notes') and entry not in entries: entries.append(entry)
+                    prefs.setValue('pending_patch_notes',entries); prefs.sync()
+                except Exception: pass
+                report('Installation erfolgreich',1,1,''); return
             if p.poll() is not None: raise RuntimeError('Neustart fehlgeschlagen')
             time.sleep(1)
         p.terminate(); p.wait(timeout=15); raise RuntimeError('Startprüfung fehlgeschlagen')

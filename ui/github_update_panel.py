@@ -47,12 +47,15 @@ class UpdatePanel(QWidget):
             m,path=self.local_patch
             if self.offered!=str(path):
                 self.offered=str(path)
-                if QMessageBox.question(self,'Lokales Update',f"Version {m['version']} im Downloadordner gefunden. Nur installieren, wenn du die Quelle kennst. Jetzt installieren?")==QMessageBox.StandardButton.Yes: self.install_local()
+                self.install_local()
     def install_local(self):
         if not self.can_publish() or not self.local_patch: return
         self.install(self.local_patch[1])
     def install(self,path):
-        try: work=local.prepare(path)
+        try:
+            manifest=local.inspect(path)
+            if QMessageBox.question(self, "Patch Notes", str(manifest.get("notes") or "Keine Patch Notes vorhanden.")+"\n\nInstallation starten?") != QMessageBox.StandardButton.Yes: return
+            work=local.prepare(path)
         except Exception as e: QMessageBox.warning(self,'Update',str(e)); return
         if self.app.close(): local.launch(work)
 
@@ -110,8 +113,8 @@ class UpdatePanel(QWidget):
         d=QDialog(self); d.setWindowTitle('Releaseverwaltung'); d.resize(520,320); l=QVBoxLayout(d)
         l.addWidget(QLabel('GitHub · '+gh.REPO+' · '+self.app.session.login))
         self.button(l,'Persönlichen Schreibtoken einrichten',lambda:self.token_dialog(self.write_key(),'Persönlicher Schreibtoken'))
-        form=QFormLayout(); l.addLayout(form); tag=QLineEdit('.'.join(map(str,(*gh.version(gh.VERSION)[:2],gh.version(gh.VERSION)[2]+1)))); form.addRow('Version',tag)
-        notes=QPlainTextEdit(); notes.setPlaceholderText('Änderungsprotokoll'); l.addWidget(notes)
+        form=QFormLayout(); l.addLayout(form); tag=QLineEdit(gh.VERSION); form.addRow('Version',tag)
+        notes=QPlainTextEdit(); notes.setPlaceholderText('Änderungsprotokoll'); notes.setPlainText(gh.pending_notes()); l.addWidget(notes)
         draft=QCheckBox('Nur als Entwurf speichern'); l.addWidget(draft)
         def submit():
             try:
@@ -125,6 +128,7 @@ class UpdatePanel(QWidget):
             def work(progress):
                 with tempfile.TemporaryDirectory() as tmp: return gh.publish(token,v,text,Path(tmp)/'release.zip',is_draft,progress)
             def done(r):
+                if not r['draft']: gh.mark_notes_published()
                 self.status.setText(('Entwurf gespeichert: ' if r['draft'] else 'Release veröffentlicht: ')+r['tag_name'])
                 if QMessageBox.question(self,'GitHub','Release auf GitHub öffnen?')==QMessageBox.StandardButton.Yes: QDesktopServices.openUrl(QUrl(r['html_url']))
             self.run(work,done,True)

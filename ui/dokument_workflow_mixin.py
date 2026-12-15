@@ -39,6 +39,14 @@ class DokumentWorkflowMixin:
 
 
     def _speichern(self):
+        from ui.positions_dates import invalid_rows
+        invalid = invalid_rows(self)
+        if invalid:
+            message = "Leistungsdatum außerhalb des Zeitraums in Position(en): " + ", ".join(invalid)
+            if not self.rec:
+                return QMessageBox.warning(self, "Leistungszeitraum", message)
+            if QMessageBox.question(self, "Leistungszeitraum", message + "\nTrotzdem speichern?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         if getattr(self, "_import_modus", False):
             if not getattr(self, "_import_bereit", False):
                 return

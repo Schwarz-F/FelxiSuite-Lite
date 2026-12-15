@@ -17,7 +17,7 @@ QWidget {{ color: {TEXT}; font-family: "IBM Plex Sans", "Segoe UI", system-ui, s
 QMainWindow, QDialog {{ background: {BG_DARK}; }}
 QDialog {{ background: {BG_PANEL}; }}
 QLabel {{ background: transparent; }}
-QWidget#stammdatenDetailHost {{ background: {BG_PANEL}; border: none; }}
+QWidget#stammdatenDetailHost {{ background: {BG_PANEL}; border: 1px solid {BORDER}; border-radius: 8px; }}
 QToolTip {{ background: #2a2a2b; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px 6px; }}
 
 /* ---------- Scrollbars ---------- */
@@ -144,6 +144,11 @@ QHeaderView::section {{ background: #232324; color: #8a8a8a; padding: 8px 12px;
     border-bottom: 1px solid {BORDER}; border-right: 1px solid #2c2c2d; }}
 
 /* ---------- Splitter / Statusbar / Dialoge ---------- */
+QSplitter[joinedSplit="true"] {{ background: {BG_PANEL}; border: 1px solid {BORDER}; border-radius: 8px; }}
+QAbstractItemView QLineEdit, QAbstractItemView QDateEdit, QAbstractItemView QSpinBox, QAbstractItemView QDoubleSpinBox {{ margin: 0; padding: 0 4px; min-height: 0; border-radius: 4px; }}
+QSplitter[joinedSplit="true"]::handle {{ background: {BORDER}; border: none; }}
+QTreeWidget[joinedPane="left"], QTableWidget[joinedPane="left"] {{ border: none; border-radius: 0px; }}
+QWidget[joinedPane="right"], QWidget#stammdatenDetailHost[joinedPane="right"] {{ background: {BG_PANEL}; border: none; border-radius: 0px; }}
 QSplitter::handle {{ background: {BORDER}; }}
 /* Kasse (POS): Trennlinie zwischen Produktfläche und Steuerung
    unsichtbar, aber verschiebbar (siehe KasseTab.kasse_splitter) */

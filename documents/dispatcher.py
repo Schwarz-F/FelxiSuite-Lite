@@ -149,6 +149,7 @@ def meta_fuer(app, rec):
         "nummer": rec.get("rechnungsnummer", ""),
         "nummer_label": nummer_label,
         "datum": rec.get("datum", ""),
+        "bearbeiter": rec.get("bearbeiter", ""),
         "zahlung_zeilen": zahlungs_zeilen(rec, cfg, vorlage),
     }
     # Betreff und Leistungsdatum gehören zum fertigen Druckbild, nicht

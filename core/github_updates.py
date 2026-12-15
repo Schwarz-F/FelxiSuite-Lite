@@ -9,8 +9,24 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'Schwarz-F/FelxiSuite-Lite'
 API = 'https://api.github.com/repos/' + REPO
-VERSION = '0.2.2'
+VERSION = '0.2.9'
 DIRS = set('application assets bon compatibility core documents domain integrations pdfs pos repositories services tabs ui wws'.split())
+
+def pending_notes():
+    from PySide6.QtCore import QSettings
+    prefs = QSettings('FelxiSuite','Updates')
+    entries = prefs.value('pending_patch_notes', [], type=list)
+    if not prefs.value('notes_022_published', False, type=bool):
+        base = '0.2.2: Versionsanzeige in Startbildschirm und Anmeldung; Patch Notes vor Installation und Release-Vorbelegung; gemeinsame Stammdaten-Rahmen; Bearbeiter im Dokumenteditor und Standard-Druckkopf. Altstruktur wird gesichert statt gelöscht. Positionsdatum und vollständige Designer-Parität noch offen.'
+        if base not in entries: entries.insert(0,base)
+    return '\n\n'.join(entries)
+
+def mark_notes_published():
+    from PySide6.QtCore import QSettings
+    prefs = QSettings('FelxiSuite','Updates')
+    prefs.setValue('pending_patch_notes', [])
+    prefs.setValue('notes_022_published', True)
+    prefs.sync()
 
 def version(value):
     m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?', value)
@@ -41,7 +57,7 @@ def latest(token, beta=False):
 def allowed(p):
     return (len(p.parts)==1 and (p.suffix=='.py' or p.name=='requirements.txt')) or (p.parts[0] in DIRS and not any(x.startswith('.') or x=='__pycache__' for x in p.parts) and p.suffix.lower() in {'.py','.png','.ico','.svg','.jpg','.jpeg','.json','.html','.css','.js','.ttf','.otf','.docx','.md','.txt','.sql','.qss','.xml','.pdf','.woff','.woff2','.gif','.webp','.yaml','.yml'})
 
-def package(target, tag, progress=lambda *a: None):
+def package(target, tag, progress=lambda *a: None, notes=''):
     version(tag)
     with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED) as z:
         candidates = [p for p in ROOT.rglob('*') if p.is_file() and not p.is_symlink() and allowed(p.relative_to(ROOT))]
@@ -54,12 +70,12 @@ def package(target, tag, progress=lambda *a: None):
                 else: z.write(p,rel.as_posix())
     with zipfile.ZipFile(target,'a') as z:
         files={n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()}
-        z.writestr('felxisuite-update.json',json.dumps(dict(product='FelxiSuite-Lite',version=tag.lstrip('v'),minimum_version='0.2.0',files=files)))
+        z.writestr('felxisuite-update.json',json.dumps(dict(product='FelxiSuite-Lite',version=tag.lstrip('v'),minimum_version='0.2.1',files=files,notes=notes)))
     return hashlib.sha256(Path(target).read_bytes()).hexdigest()
 
 def publish(token, tag, notes, target, draft=False, progress=lambda *a: None):
     if not token: raise ValueError('Persönlicher GitHub-Schreibtoken fehlt')
-    digest=package(target,tag,progress)
+    digest=package(target,tag,progress,notes)
     progress("GitHub verbinden",0,0,"")
     with client(token) as c:
         repo=checked(c.get(API)).json()

@@ -1,6 +1,6 @@
 """Editor-specific density and window sizing in logical display pixels."""
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFormLayout, QComboBox
+from PySide6.QtWidgets import QFormLayout, QComboBox, QScrollArea
 from ui.sizing import fit_to_screen
 from ui.tab_style import DOKUMENT_TABS_QSS, DOCUMENT_EDITOR_TABS_QSS
 
@@ -11,6 +11,9 @@ QDialog#documentEditorDialog QComboBox,
 QDialog#documentEditorDialog QSpinBox,
 QDialog#documentEditorDialog QDoubleSpinBox {
     min-height:20px; padding:4px 7px;
+}
+QDialog#documentEditorDialog QAbstractItemView QLineEdit {
+    min-height:0; padding:0 4px; margin:0; border-radius:4px;
 }
 QDialog#documentEditorDialog QGroupBox {
     margin-top:8px; padding:6px 5px 5px 5px;
@@ -30,11 +33,16 @@ def setup_editor_window(editor):
     editor.setObjectName('documentEditorDialog')
     editor.setStyleSheet(EDITOR_QSS)
     available = editor.screen().availableGeometry()
-    fit_to_screen(editor, min(1360, int(available.width() * .92),
+    fit_to_screen(editor, min(1250, int(available.width() * .86),
                               max(200, available.width() - 60)),
-                  min(880, int(available.height() * .94),
+                  min(780, int(available.height() * .86),
                       max(200, available.height() - 60)),
                   min_w=620, min_h=430)
+    from PySide6.QtCore import QSettings
+    prefs = QSettings("FelxiSuite", "Dokumenteditor")
+    geometry = prefs.value("geometry_v2")
+    if geometry: editor.restoreGeometry(geometry)
+    editor.finished.connect(lambda _: prefs.setValue("geometry_v2", editor.saveGeometry()))
 
 
 def fit_editor_forms(editor):
@@ -102,7 +110,7 @@ def fit_editor_preview(editor):
             and not getattr(editor, '_preview_splitter_manual', False)
             and editor._layout_splitter.widget(0).isVisibleTo(editor)):
         width = editor.width()
-        preview = max(280, min(round(width * .44), round(editor.height() * .65)))
+        preview = max(280, min(round(width * .28), round(editor.height() * .65)))
         editor._layout_splitter.setSizes([width - preview, preview])
 
 
@@ -124,6 +132,17 @@ def fit_editor_window_after_show(editor):
     max_height = max(200, bounds.height() - 60)
     target_width = min(editor.width(), max_width)
     target_height = min(editor.height(), max_height)
+    tabs = getattr(editor, "form_tabs", None)
+    if tabs is not None:
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            if tabs.tabText(i) == "Allgemein" and isinstance(page, QScrollArea):
+                host = page.widget()
+                host.layout().activate()
+                needed = host.minimumSizeHint().height()
+                overhead = max(0, editor.height() - page.viewport().height()) if page.isVisible() else 100
+                target_height = min(max_height, max(target_height, needed + overhead + 8))
+                break
     if (target_width, target_height) != (editor.width(), editor.height()):
         editor.resize(target_width, target_height)
     frame = editor.frameGeometry()

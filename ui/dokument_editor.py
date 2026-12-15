@@ -137,6 +137,14 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         splitter.setChildrenCollapsible(False)
         splitter.splitterMoved.connect(self._vorschau_teiler_verschoben)
         self._layout_splitter = splitter
+        from PySide6.QtCore import QSettings
+        prefs = QSettings("FelxiSuite", "Dokumenteditor")
+        self.finished.connect(lambda _: prefs.setValue("splitter", splitter.saveState()))
+        def restore_splitter():
+            state = prefs.value("splitter")
+            if state and splitter.restoreState(state): self._preview_splitter_manual = True
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, restore_splitter)
         # Der Formularinhalt scrollt innerhalb der Tabs. Auch bei geringer
         # Displayhoehe darf er die darunterliegende Aktionszeile nie
         # aus dem sichtbaren Fenster verdraengen.
@@ -533,13 +541,16 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         dlg.setWindowTitle('Ungespeicherte Änderungen')
         dlg.setIcon(QMessageBox.Question)
         dlg.setText('Die Änderungen sind noch nicht gespeichert.')
-        dlg.setInformativeText('Möchten Sie den aktuellen Stand als Entwurf sichern?')
-        speichern = dlg.addButton('Als Entwurf speichern', QMessageBox.AcceptRole)
+        dlg.setInformativeText('Möchten Sie die Änderungen speichern?' if self.rec else 'Möchten Sie den aktuellen Stand als Entwurf sichern?')
+        speichern = dlg.addButton('Speichern' if self.rec else 'Als Entwurf speichern', QMessageBox.AcceptRole)
         verwerfen = dlg.addButton('Verwerfen', QMessageBox.DestructiveRole)
         dlg.addButton('Weiter bearbeiten', QMessageBox.RejectRole)
         dlg.setDefaultButton(speichern)
         dlg.exec()
         if dlg.clickedButton() is speichern:
+            if self.rec:
+                self._speichern_geschuetzt()
+                return False  # Speicherworkflow schließt selbst bei Erfolg.
             return self._entwurf_speichern_beim_abbrechen()
         return dlg.clickedButton() is verwerfen
 
@@ -552,11 +563,8 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
 
     def closeEvent(self, event):
         """Fenster-X und Abbrechen folgen derselben Entwurfsentscheidung."""
-        if not self._abbrechen_abfragen():
-            event.ignore()
-            return
-        self._vorschau_bei_dialogende_stoppen(0)
-        event.accept()
+        event.ignore()
+        self.reject()
 
     # ------------------------------------------------- Blickfang-Hinweis
     def showEvent(self, event):
@@ -864,12 +872,15 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
             vorher = list(self.items)
             self.items = dlg.items
             self._rabatt_positionen_geaendert(vorher)
+            if vorher != self.items:
+                self._mark_dirty()
             self._render()
 
     # Mixin-Anbindung (ui.positions_table): nach Zell-/Toolbar-Änderungen
     # neu rendern; Rabatt-Dialog einarbeiten.
     def _pos_refresh(self):
         """Änderungen aus jeder Positionszelle unverändert rendern."""
+        self._mark_dirty()
         self._render()
 
 

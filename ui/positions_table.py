@@ -73,6 +73,10 @@ class EditablePositionsTable:
         zeile, spalte = item.row(), item.column()
         if not 0 <= zeile < len(self.items):
             return
+        from ui.positions_dates import change_date
+        if change_date(self, item, 6):
+            self._pos_refresh()
+            return
         felder = ("name", "beschreibung", "menge", "preis", "mwst", None)
         feld = felder[spalte] if 0 <= spalte < len(felder) else None
         if feld is None:
@@ -95,6 +99,8 @@ class EditablePositionsTable:
         self._pos_updating = True
         try:
             fuelle_positionstabelle(self.table, self.items)
+            from ui.positions_dates import render_dates
+            render_dates(self, 6)
         finally:
             self._pos_updating = False
 
@@ -131,8 +137,11 @@ class EditablePositionsTable:
         if dlg.exec() != QDialog.Accepted or not dlg.result_item:
             return
         neu = dlg.result_item
+        from ui.positions_dates import default_date
+        if default_date(self): neu["leistungsdatum"] = default_date(self)
         for it in self.items:
             if not it.get("leerzeile") and not neu.get("leerzeile") \
+                    and it.get("leistungsdatum", "") == neu.get("leistungsdatum", "") \
                     and it.get("name") == neu.get("name") \
                     and abs(it.get("preis", 0) - neu.get("preis", 0)) < 0.005 \
                     and it.get("mwst") == neu.get("mwst") \

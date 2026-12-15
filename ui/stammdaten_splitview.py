@@ -14,7 +14,18 @@ from PySide6.QtWidgets import (QMessageBox, QAbstractSpinBox, QComboBox, QLineEd
 def splitter_absichern(splitter, *, minimum=300, table_minimum=0, detail_minimum=0):
     """Die Detailseite darf die Tabelle nicht mit einer Layout-Mindestbreite ueberdecken."""
     splitter.setChildrenCollapsible(False)
-    splitter.setHandleWidth(2)
+    splitter.setHandleWidth(1)
+    splitter.setProperty('joinedSplit', True)
+    splitter.setAttribute(Qt.WA_StyledBackground, True)
+    splitter.setContentsMargins(8, 8, 8, 8)
+    for index in range(splitter.count()):
+        pane = splitter.widget(index)
+        pane.setProperty('joinedPane', 'left' if index == 0 else 'right')
+        pane.setAttribute(Qt.WA_StyledBackground, True)
+        pane.style().unpolish(pane)
+        pane.style().polish(pane)
+    splitter.style().unpolish(splitter)
+    splitter.style().polish(splitter)
     for pane in (splitter.widget(0), splitter.widget(1)):
         if pane is None:
             continue
@@ -337,7 +348,8 @@ def _stift_icon():
 def abschlussleiste(parent, *, speichern, loeschen):
     """Einheitliche Aktionen unten rechts; auch bei eingebetteten Formularen."""
     row = QHBoxLayout()
-    row.setContentsMargins(4, 3, 4, 3)
+    row.setContentsMargins(8, 8, 8, 8)
+    row.setSpacing(8)
     row.addStretch(1)
     delete = QPushButton('Löschen', parent)
     delete.setObjectName('splitDetailLoeschen')

@@ -62,6 +62,8 @@ def context_fuer_beleg(app, record, *, meta=None, items=None, company=None):
     if items is None:
         from documents.dispatcher import _items_fuer_a4
         items = _items_fuer_a4(rec)
+    from documents.fill import positionen_mit_ausgabedatum
+    items = positionen_mit_ausgabedatum(items, rec)
     meta = dict(meta or {})
     if rec.get('pdf_preise') is not None:
         meta['preise_anzeigen'] = bool(rec['pdf_preise'])

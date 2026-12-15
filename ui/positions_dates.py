@@ -1,0 +1,178 @@
+"""Shared period dates for compact and expanded document position tables."""
+from datetime import datetime
+from PySide6.QtCore import QDate, Qt, QSignalBlocker, QObject, QEvent, QTimer
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QDateEdit, QStyledItemDelegate, QTableWidgetItem, QHeaderView, QAbstractItemView
+from core.positionen_bearbeitung import ist_textposition
+from PySide6.QtCore import QSettings
+
+
+def parse(value):
+    for fmt in ('%d.%m.%Y', '%Y-%m-%d'):
+        try: return datetime.strptime(str(value), fmt).date()
+        except ValueError: pass
+    return None
+
+
+def period(host):
+    while host is not None:
+        fields = getattr(host, 'rechnungsangaben', None)
+        if fields is not None:
+            if fields.modus.currentData() != 'zeitraum': return None
+            return tuple(parse(fields.felder[k].text()) for k in ('leistungszeitraum_von','leistungszeitraum_bis'))
+        host = host.parentWidget()
+    return None
+
+
+def valid(bounds, value):
+    d = parse(value)
+    return bool(bounds and all(bounds) and d and bounds[0] <= d <= bounds[1])
+
+
+def existing(host):
+    while host is not None:
+        if getattr(host, 'rec', None): return True
+        host = host.parentWidget()
+    return False
+
+
+def default_date(host):
+    bounds = period(host)
+    return bounds[0].strftime('%d.%m.%Y') if bounds and bounds[0] else ''
+
+
+def fitted_widths(total, weights, minimums):
+    """Distribute the available viewport exactly, retaining relative preferences."""
+    if not weights: return []
+    total = max(len(weights), total)
+    if sum(minimums) > total:
+        minimums = [1] * len(weights)
+    extra = total - sum(minimums)
+    shares = [max(1, w-m) for w,m in zip(weights, minimums)]
+    result = [m + extra*w//sum(shares) for m,w in zip(minimums, shares)]
+    result[-1] += total - sum(result)
+    return result
+
+
+class _ColumnFit(QObject):
+    def __init__(self, table, base):
+        super().__init__(table)
+        self.table, self.base = table, base
+        self.busy = False
+        self.prefs = QSettings('FelxiSuite','Positionen')
+        defaults = [155,110,55,85,65,90] if base == 6 else [155,105,110,55,85,65,90]
+        self.weights = {i: int(self.prefs.value(f'fit/{base}/{i}', w)) for i,w in enumerate(defaults)}
+        self.weights[base] = int(self.prefs.value(f'fit/{base}/{base}',100))
+        table.viewport().installEventFilter(self)
+        table.horizontalHeader().sectionResized.connect(self.changed)
+        table.horizontalHeader().geometriesChanged.connect(self.schedule)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.fit)
+        self.schedule()
+
+    def schedule(self):
+        if not self.busy and hasattr(self, 'timer'): self.timer.start(0)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Resize, QEvent.Show): self.schedule()
+        return False
+
+    def changed(self, i, old, new):
+        if self.busy or self.table.isColumnHidden(i) or new <= 0: return
+        self.weights[i] = new
+        self.prefs.setValue(f'fit/{self.base}/{i}', new)
+        self.schedule()
+
+    def fit(self):
+        table = self.table
+        if not table.isVisible() or table.viewport().width() < 20: return
+        cols = [i for i in range(table.columnCount()) if not table.isColumnHidden(i)]
+        if not cols: return
+        fm = table.fontMetrics()
+        mins = []
+        for i in cols:
+            label = table.horizontalHeaderItem(i)
+            text = label.text() if label else ''
+            mins.append(max(32, fm.horizontalAdvance('25.03.2027' if i == self.base else text)+12))
+        widths = fitted_widths(table.viewport().width(), [self.weights.get(i,80) for i in cols], mins)
+        self.busy = True
+        try:
+            for i,w in zip(cols,widths): table.setColumnWidth(i,w)
+        finally: self.busy = False
+
+
+def configure_table(table, base):
+    if getattr(table, '_date_layout_ready', False): return
+    table._date_layout_ready = True
+    header = table.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.Interactive)
+    header.setStretchLastSection(False)
+    header.setMinimumSectionSize(1)
+    table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    table._column_fit = _ColumnFit(table, base)
+    table.verticalHeader().setDefaultSectionSize(36)
+    table.setStyleSheet(table.styleSheet() + ' QTableWidget QLineEdit, QTableWidget QDateEdit { margin:0; padding:0 3px; min-height:0; border-radius:4px; }')
+
+
+class DateDelegate(QStyledItemDelegate):
+    def createEditor(self, parent, option, index):
+        bounds = getattr(self.parent(), '_position_date_bounds', None)
+        if not bounds or not all(bounds) or bounds[0] > bounds[1]: return None
+        editor = QDateEdit(parent)
+        editor.setCalendarPopup(True)
+        editor.setDisplayFormat('dd.MM.yyyy')
+        if not getattr(self.parent(), "_allow_outside_period", False):
+            editor.setDateRange(*[QDate(d.year,d.month,d.day) for d in bounds])
+        return editor
+    def setEditorData(self, editor, index):
+        d = parse(index.data())
+        if d: editor.setDate(QDate(d.year,d.month,d.day))
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.date().toString('dd.MM.yyyy'), Qt.EditRole)
+
+
+def render_dates(host, base):
+    table = host.table
+    bounds = period(host)
+    configure_table(table, base)
+    table._allow_outside_period = existing(host)
+    with QSignalBlocker(table):
+        if table.columnCount() == base:
+            if bounds is None: return
+            table.setColumnCount(base+1)
+            table.setHorizontalHeaderItem(base,QTableWidgetItem('Datum'))
+            table.horizontalHeader().moveSection(table.horizontalHeader().visualIndex(base), 1 if base == 6 else 2)
+            table.setItemDelegateForColumn(base, DateDelegate(table))
+
+        table.setColumnHidden(base, bounds is None)
+        table._column_fit.schedule()
+        table._position_date_bounds = bounds
+        if bounds is None: return
+        for row, item in enumerate(host.items):
+            if ist_textposition(item):
+                item.pop('leistungsdatum', None)
+                cell = QTableWidgetItem('')
+                cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
+                table.setItem(row,base,cell)
+                continue
+            if not item.get('leistungsdatum') and bounds[0]:
+                item['leistungsdatum'] = bounds[0].strftime('%d.%m.%Y')
+            cell = QTableWidgetItem(str(item.get('leistungsdatum','')))
+            if not valid(bounds, cell.text()):
+                cell.setForeground(QColor('#e5a84c' if existing(host) else '#e36b6b'))
+                cell.setToolTip('Datum liegt außerhalb des gültigen Leistungszeitraums.')
+            table.setItem(row,base,cell)
+
+
+def change_date(host, cell, base):
+    if cell.column() != base: return False
+    if not ist_textposition(host.items[cell.row()]) and (valid(period(host), cell.text()) or (existing(host) and parse(cell.text()))):
+        host.items[cell.row()]['leistungsdatum'] = cell.text()
+    return True
+
+
+def invalid_rows(host):
+    bounds = period(host)
+    if bounds is None: return []
+    return [str(i+1) for i,item in enumerate(host.items) if not ist_textposition(item) and not valid(bounds,item.get('leistungsdatum'))]

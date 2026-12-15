@@ -37,6 +37,8 @@ def _values(context, rec):
             from sortware_bindings import _textposition
         note = _textposition(item)
         rows.append({"item.pos":"" if note else str(i),"item.name":item.get("name",""),"item.beschreibung":item.get("beschreibung",""),
+                     "item.leistungsdatum":"" if note else item.get("leistungsdatum", ""),
+                     **({"datum": ""} if note else {"datum": item["leistungsdatum"]} if item.get("leistungsdatum") else {}),
                      "item.artikelnr":"" if note else item.get("artikelnr","-"),
                      "item.menge":"" if note else f"{qty:g}",
                      "item.preis":"" if note else f"{price:.2f} EUR",

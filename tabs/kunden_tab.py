@@ -229,7 +229,7 @@ class KundenTab(QWidget):
         detail_host.setAutoFillBackground(True)
         self.detail_host = detail_host
         details = QVBoxLayout(detail_host)
-        details.setContentsMargins(6, 2, 6, 0)
+        details.setContentsMargins(6, 2, 8, 8)
         details.setSpacing(8)
         tab_row = QHBoxLayout()
         tab_row.setContentsMargins(0, 0, 0, 0)
@@ -563,6 +563,8 @@ class KundenTab(QWidget):
         self._register_synchronisieren()
 
         actions = QHBoxLayout()
+        actions.setContentsMargins(4, 6, 4, 4)
+        actions.setSpacing(8)
         actions.addStretch()
         # Aktionsbuttons sind jetzt immer direkt unter den Tabs;
         # Ribbon kann diese Duplikate bei aufgeklapptem Band verbergen.

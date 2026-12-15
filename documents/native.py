@@ -49,6 +49,8 @@ def _zeilen_name(it):
     name = str(it.get("name", ""))
     if it.get("beschreibung"):
         name += f" – {it['beschreibung']}"
+    if it.get("leistungsdatum"):
+        name += " (" + str(it["leistungsdatum"]) + ")"
     return name
 
 
@@ -146,6 +148,8 @@ def _empfaenger_meta(b, empf, meta, meta_extra=None, rec=None):
     if meta.get("bestellnr"):
         m.append(f"{meta.get('bestellnr_label', 'Bestellung')}: "
                  f"{meta['bestellnr']}")
+    if meta.get("bearbeiter"):
+        m.append("Bearbeiter: " + meta["bearbeiter"])
     if meta.get("leistungsinfo"):
         m.append(meta["leistungsinfo"])
     if meta.get("faellig"):

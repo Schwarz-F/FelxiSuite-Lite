@@ -173,7 +173,8 @@ class LoginDialog(QDialog):
         super().__init__(parent)
         erstzugang = ensure_admin()
         self.session = None
-        self.setWindowTitle("Anmeldung – FelxiSuite Lite")
+        from core.github_updates import VERSION
+        self.setWindowTitle(f"Anmeldung – FelxiSuite Lite {VERSION}")
         self.setModal(True)
         self.setStyleSheet(LOGIN_QSS)
         icon = app_icon()

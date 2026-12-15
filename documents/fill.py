@@ -446,6 +446,26 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     return werte
 
 
+def positionen_mit_ausgabedatum(items, record):
+    """Use current service dates, not the invoice date, in position rows."""
+    from services.e_rechnung import leistungswerte
+    dates = leistungswerte(record)
+    single = dates.get("leistungsdatum")
+    period = dates.get("leistungszeitraum_von") and dates.get("leistungszeitraum_bis")
+    result = []
+    for item in items or []:
+        row = dict(item)
+        from core.positionen_bearbeitung import ist_textposition
+        if ist_textposition(row):
+            row.pop("leistungsdatum", None)
+        elif single:
+            row["leistungsdatum"] = single
+        elif not period:
+            row.pop("leistungsdatum", None)
+        result.append(row)
+    return result
+
+
 def _item_werte(items):
     """Item-Felder für die {{item.*}}-Schablone (ein Dict je Position).
     Freitext-Items (text='Freitext') sind keine Positionen — sie laufen
@@ -471,6 +491,8 @@ def _item_werte(items):
             "item.name": str(it.get("name", "")
                               or it.get("text", "")),
             "item.beschreibung": str(it.get("beschreibung", "") or ""),
+            "item.leistungsdatum": "" if textzeile else _datum_formatiert(it.get("leistungsdatum", "") or ""),
+            **({"datum": ""} if textzeile else {"datum": _datum_formatiert(it["leistungsdatum"])} if it.get("leistungsdatum") else {}),
             "item.artikelnr": "" if textzeile else str(it.get("artikelnr", "") or "-"),
             "item.menge": "" if textzeile else f"{menge:g}",
             "item.einheit": "" if textzeile else str(it.get("einheit") or ""),
@@ -1294,7 +1316,7 @@ def fuelle_docx(vorlage_pfad, ziel_pfad, rec, company, meta,
     shutil.copyfile(vorlage_pfad, ziel_pfad)
     d = design if isinstance(design, dict) else _design(design)
     werte = _werte(rec, company, meta, footer_notes, global_footer)
-    items = rec.get("items") or []
+    items = positionen_mit_ausgabedatum(rec.get("items"), rec)
     from services.word_export import _Bilder
     bilder = _Bilder()
     logo_xml = bilder.hinzufuegen(company.get("logo_path"),

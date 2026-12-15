@@ -35,7 +35,7 @@ FIELD_GROUPS = [
         ("referenz", "Belegreferenzen") ]},
     {"key": "position", "label": "Belegpositionen (Tabellenspalten)", "fields": [
         ("nr", "Positionsnummer"), ("name", "Bezeichnung"),
-        ("beschreibung", "Beschreibung"), ("artikelnr", "Artikelnummer"),
+        ("leistungsdatum", "Leistungsdatum"), ("beschreibung", "Beschreibung"), ("artikelnr", "Artikelnummer"),
         ("menge", "Menge"), ("einheit", "Einheit"), ("preis", "Einzelpreis"),
         ("mwst", "MwSt. %"), ("gesamt", "Positionssumme"),
         ("preis_fmt", "Einzelpreis formatiert"),
@@ -225,7 +225,7 @@ def sortware_context(firma, kunde, beleg, positionen):
         # Word, Qt-Tabelle und A4-Builder. Rechenwerte im Record bleiben
         # numerisch und werden nicht verändert.
         if _textposition(row):
-            for key in ("nr", "menge", "preis", "mwst", "gesamt", "preis_fmt", "gesamt_fmt"):
+            for key in ("nr", "menge", "preis", "mwst", "gesamt", "preis_fmt", "gesamt_fmt", "leistungsdatum", "datum"):
                 row[key] = ""
         result["positionen"].append(row)
     return result

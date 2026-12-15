@@ -63,7 +63,7 @@ class FirmaTab(QWidget):
 
         self.detail_host = QWidget()
         details = QVBoxLayout(self.detail_host)
-        details.setContentsMargins(6, 0, 0, 0)
+        details.setContentsMargins(6, 0, 8, 8)
         self.detail_tabs = QTabWidget()
         self.detail_tabs.setStyleSheet(RIBBON_TABS_QSS)
         details.addWidget(self.detail_tabs, 1)

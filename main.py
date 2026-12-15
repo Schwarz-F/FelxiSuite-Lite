@@ -195,12 +195,24 @@ def main():
     start_log.record("05b Qt-Stylesheet anwenden und Fenster-Icon",
                      (time.perf_counter() - start_qss) * 1000)
     _startphase("05 Theme und Anwendungsdesign")
+    from core.root_cleanup import clean
+    try:
+        clean(__import__("pathlib").Path(__file__).resolve().parent)
+    except OSError:
+        import logging
+        logging.exception("Altstruktur konnte nicht archiviert werden")
     splash.phase(f"Version {VERSION} – Anmeldung wird vorbereitet")
     from ui.login_dialog import LoginDialog
     splash.stop()
     if os.environ.get("FELXI_UPDATE_HEALTH"):
         from pathlib import Path
-        Path(os.environ.pop("FELXI_UPDATE_HEALTH")).touch()
+        marker = Path(os.environ.pop("FELXI_UPDATE_HEALTH"))
+        marker.touch()
+        try:
+            from core.local_updates import cleanup_started_patch
+            cleanup_started_patch(marker.parent)
+        except Exception:
+            pass
     _startphase("06 Anmeldungskomponenten vorbereiten")
 
     # Abmelden (Benutzer-Menü oben rechts) führt zurück zum Login:

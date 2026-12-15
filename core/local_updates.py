@@ -41,8 +41,20 @@ def prepare(path):
         for name in m['files']:
             p=work/'payload'/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(z.read(name))
     shutil.copy2(Path(__file__).with_name('update_worker.py'),work/'worker.py')
-    (work/'plan.json').write_text(json.dumps({'root':str(gh.ROOT),'files':list(m['files']),'pid':os.getpid(),'python':sys.executable,'version':m['version']}))
+    (work/'plan.json').write_text(json.dumps({'root':str(gh.ROOT),'files':list(m['files']),'pid':os.getpid(),'python':sys.executable,'version':m['version'],'notes':m.get('notes',''),'archive':str(Path(path).absolute()),'archive_hash':hashlib.sha256(Path(path).read_bytes()).hexdigest()}))
     return work
 
 def launch(work):
     subprocess.Popen([sys.executable,str(work/'worker.py'),str(work)],cwd=str(work),start_new_session=True)
+
+
+def cleanup_started_patch(work):
+    """Only remove the verified installed archive after a healthy restart."""
+    plan=json.loads((work/'plan.json').read_text())
+    if plan['version'] != gh.VERSION or not (work/'started').exists(): return
+    # Older updater plans do not identify the source archive; never guess.
+    if not plan.get('archive'): return
+    path=Path(plan['archive'])
+    if path.parent.resolve()!=downloads().resolve() or path.is_symlink(): return
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==plan.get('archive_hash'):
+        path.unlink()

@@ -59,12 +59,13 @@ class StartBildschirm(QWidget):
                                          Qt.SmoothTransformation))
         main.addWidget(logo, 1)
 
-        titel = QLabel("Sortware")
+        from core.github_updates import VERSION
+        titel = QLabel("FelxiSuite Lite")
         titel.setObjectName("startTitle")
         titel.setAlignment(Qt.AlignCenter)
         main.addWidget(titel)
 
-        untertitel = QLabel("FelxiSuite Lite · Arbeitsumgebung")
+        untertitel = QLabel(f"Version {VERSION} · FelxiSuite Lite Arbeitsumgebung")
         untertitel.setObjectName("startSubtitle")
         untertitel.setAlignment(Qt.AlignCenter)
         main.addWidget(untertitel)

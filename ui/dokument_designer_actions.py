@@ -21,7 +21,7 @@ class DokumentDesignerMixin:
                 'Der Dokumenteditor ist nur für reguläre ReportLab-Belege verfügbar.')
         try:
             from integrations.reportlab_designer.document_output import (
-                quellvorlage, _girocode_im_layout, _leistungsdatum_im_kopf)
+                quellvorlage, _girocode_im_layout, _leistungsdatum_im_kopf, bearbeiter_im_kopf)
             from integrations.reportlab_designer.vendor.sortware_bindings import bind_spec
             from integrations.reportlab_designer.beleg_context import (
                 context_fuer_beleg, ungebundene_felder_auffuellen,
@@ -45,7 +45,7 @@ class DokumentDesignerMixin:
 
             def druckfelder_aktualisieren(spec):
                 spec = _leistungsdatum_im_kopf(spec, leistungsinfo)
-                return _girocode_im_layout(spec, qr_data)
+                return _girocode_im_layout(bearbeiter_im_kopf(spec, meta.get("bearbeiter")), qr_data)
 
             if self._reportlab_dokument_session:
                 snapshot = self._reportlab_dokument_session

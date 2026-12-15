@@ -12,7 +12,8 @@ class BelegdatenEditorMixin:
 
     def _items_final(self):
         """Positionen einschließlich Textzeilen in Originalreihenfolge speichern."""
-        return [dict(it) for it in self.items
+        from ui.positions_dates import period
+        return [dict(it) if period(self) is not None else {k:v for k,v in it.items() if k != "leistungsdatum"} for it in self.items
                 if (it.get("leerzeile")
                     or str(it.get("name", "")).strip()
                     or str(it.get("beschreibung", "")).strip()
@@ -234,6 +235,10 @@ class BelegdatenEditorMixin:
             pseudo["ausgabe"] = ausgabe
             if ausgabe.get("art") == "brief":
                 pseudo["umschlag"] = ausgabe.get("umschlag", "din-lang")
+        session = getattr(self.app, "session", None)
+        keys = ("betreff", "empfaenger", "items", "formular_werte", "formular_datensaetze", "zahlung", "leistungsdatum", "leistungszeitraum_von", "leistungszeitraum_bis")
+        if session and (not vorher or any(pseudo.get(k) != vorher.get(k) for k in keys)):
+            pseudo["bearbeiter"] = session.name or session.login
         return pseudo
 
 
@@ -465,6 +470,14 @@ class BelegdatenEditorMixin:
         if typ == "Rechnung" and self.typ == "Rechnung":
             record.update(self._rechnungsangaben_daten(nummer))
         from core.reisekosten_buchung import normalisiere_finanzbeleg
+        session = getattr(self.app, 'session', None)
+        if session:
+            old = self.rec or {}
+            name = session.name or session.login
+            record['ersteller'] = old.get('ersteller') or (name if not old else '')
+            keys = ('betreff','formular_werte','formular_datensaetze','empfaenger','items','bemerkung','zahlung','rabatt','ausgabe','leistungsdatum','leistungszeitraum_von','leistungszeitraum_bis')
+            modified = not old or any(record.get(k) != old.get(k) for k in keys)
+            record['bearbeiter'] = name if modified else old.get('bearbeiter','')
         return normalisiere_finanzbeleg(record)
 
     def _render(self):

@@ -218,7 +218,7 @@ QDialog {{ background: {bg_panel}; }}
 QToolTip {{ background: {bg_panel}; color: {text}; border: 1px solid {border}; }}
 QScrollArea {{ background: {bg_panel}; border: 1px solid {border}; }}
 QScrollArea > QWidget > QWidget {{ background: {bg_panel}; }}
-QWidget#stammdatenDetailHost {{ background: {bg_panel}; border: none; }}
+QWidget#stammdatenDetailHost {{ background: {bg_panel}; border: 1px solid {border}; border-radius: 8px; }}
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{ background: {border}; }}
 
 /* Sidebar / Topbar / Ribbon-Chrom */
@@ -276,7 +276,7 @@ QTabBar::tab:hover:!selected {{ background: {hover}; color: {text};
 QGroupBox {{ border: 1px solid {border}; background: {bg_panel}; }}
 QGroupBox::title {{ color: {accent_hell}; }}
 QTreeWidget, QTreeView, QTableWidget, QTableView {{ background: {bg_input}; color: {text};
-    border: 1px solid {border}; selection-background-color: {accent_strong};
+    border: 1px solid {border}; border-radius: 8px; selection-background-color: {accent_strong};
     alternate-background-color: {w['panel_dunkler2']}; outline: 0; }}
 QTreeView::item, QTableView::item, QTreeWidget::item, QTableWidget::item {{
     padding: 3px 6px; border: none; }}
@@ -292,6 +292,11 @@ QTreeView#belegBaumView QHeaderView::section {{
     background: {w['panel_dunkler2']}; color: #d3dbe2; padding: 7px 8px;
     border: 0; border-bottom: 1px solid {border}; border-right: 1px solid {border};
     font-weight: 600; }}
+QSplitter[joinedSplit="true"] {{ background: {bg_panel}; border: 1px solid {border}; border-radius: 8px; }}
+QAbstractItemView QLineEdit, QAbstractItemView QDateEdit, QAbstractItemView QSpinBox, QAbstractItemView QDoubleSpinBox {{ margin: 0; padding: 0 4px; min-height: 0; border-radius: 4px; }}
+QSplitter[joinedSplit="true"]::handle {{ background: {border}; border: none; }}
+QTreeWidget[joinedPane="left"], QTableWidget[joinedPane="left"] {{ border: none; border-radius: 0px; }}
+QWidget[joinedPane="right"], QWidget#stammdatenDetailHost[joinedPane="right"] {{ background: {bg_panel}; border: none; border-radius: 0px; }}
 QSplitter::handle {{ background: {border}; }}
 /* Kasse (POS): Trennlinie zwischen Produktflächen und Steuerung
    unsichtbar, aber verschiebbar (Breite/Setzen siehe KasseTab) */

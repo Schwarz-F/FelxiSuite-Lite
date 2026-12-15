@@ -233,6 +233,7 @@ class DokumentEditorUiMixin:
         from ui.rechnungsangaben import Rechnungsangaben
         self.rechnungsangaben = Rechnungsangaben(self)
         self.rechnungsangaben.hide()
+        self.rechnungsangaben.changed.connect(lambda: self._pos_render_table() if getattr(self, "_init_done", False) else None)
         self.rechnungsangaben.changed.connect(self._abo_vorschau)
         self._rechnung_richtung_geaendert()
         left.addWidget(gb_k)
