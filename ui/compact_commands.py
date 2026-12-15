@@ -1,0 +1,197 @@
+"""A single row of commands shared by compact ribbon and sidebar."""
+from PySide6.QtCore import Qt, QSize, QRect
+from PySide6.QtGui import QPainter, QPalette, QIcon
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QToolButton, QMenu, QStyleOptionToolButton, QStyle
+
+
+class CommandButton(QToolButton):
+    """Center the complete icon/caption pair, with a stable eight pixel gap."""
+    def paintEvent(self, event):
+        if not self.property('compactCommand'):
+            return super().paintEvent(event)
+        option = QStyleOptionToolButton()
+        self.initStyleOption(option)
+        option.text = ''
+        option.icon = QIcon()
+        painter = QPainter(self)
+        self.style().drawComplexControl(QStyle.CC_ToolButton, option, painter, self)
+        caption = self.toolButtonStyle() != Qt.ToolButtonIconOnly
+        text = self.accessibleName() or self.text()
+        text_width = self.fontMetrics().horizontalAdvance(text) if caption else 0
+        size = self.iconSize()
+        width = size.width() + (8 + text_width if caption else 0)
+        x = (self.width() - width) // 2
+        self.icon().paint(painter, QRect(x, (self.height()-size.height())//2,
+                                        size.width(), size.height()), Qt.AlignCenter,
+                          QIcon.Normal if self.isEnabled() else QIcon.Disabled,
+                          QIcon.On if self.isChecked() else QIcon.Off)
+        if caption:
+            painter.setPen(self.palette().color(QPalette.Active if self.isEnabled()
+                                                else QPalette.Disabled, QPalette.ButtonText))
+            painter.drawText(QRect(x+size.width()+8, 0, text_width, self.height()),
+                             Qt.AlignCenter, text)
+
+
+# Reserve space for the more ambiguous creation and navigation icons first.
+CAPTION_KEYS = {'auftraege.neue_bestellung', 'auftraege.neues_dokument',
+                'wws.ansicht_simpel', 'wws.ansicht_erweitert'}
+
+
+def style_command(button, spec, *, labels=True):
+    caption = spec.get('show_text')
+    if caption is None:
+        caption = labels
+    button.setProperty('compactCommand', True)
+    button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon if caption else Qt.ToolButtonIconOnly)
+    button.setIconSize(QSize(19, 19))
+    button.setFixedHeight(32)
+    button.setToolTip(spec.get('label', button.text()))
+    button.setAccessibleName(spec.get('label', button.text()))
+    button.setMinimumWidth(command_width(button, caption))
+
+
+def command_width(button, caption):
+    if not caption:
+        return 32
+    return button.fontMetrics().horizontalAdvance(button.accessibleName() or button.text()) + 43
+
+
+def automatic_captions(commands):
+    """Allocate text to creation and view commands first."""
+    return sorted(((button, spec) for button, spec in commands
+                   if spec.get('show_text') is None and not button.isHidden()),
+                  key=lambda pair: pair[1].get('key') not in CAPTION_KEYS)
+
+
+class CompactCommandRibbon(QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('compactCommandRibbon')
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(8, 2, 8, 2)
+        self.row.setSpacing(4)
+        self.more = QToolButton(self)
+        self.more.setText('⋯')
+        self.more.setAccessibleName('Weitere Befehle')
+        self.more.setToolTip('Weitere Befehle / Rechtsklick')
+        self.more.setFixedSize(32, 32)
+        self.more.setPopupMode(QToolButton.InstantPopup)
+        self.menu = QMenu(self.more)
+        self.more.setMenu(self.menu)
+        self.menu.aboutToShow.connect(self._fill_menu)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context)
+        self.row.addWidget(self.more)
+        self.row.addStretch()
+        self.buttons = []
+        self.hidden_commands = []
+        self._signature = None
+        self.has_commands = False
+        self.setFixedHeight(36)
+        self.hide()
+
+    def configure(self, titles, actions):
+        from ui.ribbon import load_ribbon_config, ICONS, ANSICHT_GRUPPE
+        from ui.shell import svg_icon, ICON_AKZENT, klick_verbinden
+        from settings import load_settings
+        cfg = load_ribbon_config(load_settings(include_secrets=False))
+        if 'Warenwirtschaft' in titles:
+            cfg = dict(cfg)
+            cfg['Warenwirtschaft'] = list(cfg.get('Warenwirtschaft', [])) + ANSICHT_GRUPPE['aktionen']
+        specs, seen = [], set()
+        for title in titles:
+            for spec in cfg.get(title, []):
+                key = spec.get('key')
+                if key and key not in seen and callable(actions.get(key)):
+                    seen.add(key)
+                    specs.append(spec)
+        signature = (repr(specs), tuple((s['key'], id(actions[s['key']])) for s in specs))
+        if signature != self._signature:
+            self._signature = signature
+            for button, _ in self.buttons:
+                self.row.removeWidget(button)
+                button.hide()
+                button.deleteLater()
+            self.buttons = []
+            for spec in specs:
+                button = CommandButton(self)
+                button.setText(spec['label'])
+                name = spec.get('icon', '_default')
+                button.setIcon(svg_icon(ICONS.get(name, ICONS['_default']),
+                                        ICON_AKZENT.get(name, '#6fbf92'), 19))
+                style_command(button, spec)
+                klick_verbinden(button, actions[spec['key']])
+                self.row.insertWidget(self.row.count() - 2, button)
+                self.buttons.append((button, spec))
+        self._actions = actions
+        self.refresh()
+
+    def refresh(self):
+        from ui.wws_actions import UNABHAENGIGE_WWS_AKTIONEN
+        self.hidden_commands = []
+        candidates = []
+        for button, spec in self.buttons:
+            visible = self._actions.get(spec.get('sichtbar_key'))
+            allowed = bool(visible()) if callable(visible) else True
+            button.setVisible(allowed)
+            enabled = self._actions.get(spec.get('enabled_key'))
+            button.setEnabled(bool(enabled()) if callable(enabled) and
+                              spec['key'] not in UNABHAENGIGE_WWS_AKTIONEN else True)
+            checked_key = ('dokumente.systembearbeitung_aktiv' if
+                           spec['key'] == 'dokumente.systembearbeitung' else spec.get('checked_key'))
+            checked = self._actions.get(checked_key)
+            button.setCheckable(callable(checked))
+            if callable(checked):
+                button.setChecked(bool(checked()))
+            if allowed:
+                candidates.append((button, spec))
+        self.more.hide()
+        self.has_commands = bool(candidates)
+        for button, spec in candidates:
+            if spec['key'] in ('wws.import_csv', 'wws.export_csv'):
+                self.hidden_commands.append(button)
+                button.hide()
+        # Vor der ersten sichtbaren Layoutphase kann width() nur 100px
+        # betragen. Dann die echte Viewportbreite des Elternlayouts nutzen.
+        width = self.width()
+        if width <= 100 and not self.isVisible() and self.parentWidget() is not None:
+            width = self.parentWidget().width()
+        available = max(0, width - 16)
+        visible = [(button, spec) for button, spec in candidates if not button.isHidden()]
+        for button, spec in visible:
+            style_command(button, spec, labels=False)
+        needed = sum(button.minimumWidth() + 4 for button, _ in visible)
+        reserve = 36 if self.hidden_commands else 0
+        for button, _ in reversed(visible):
+            if needed + reserve <= available:
+                break
+            button.hide()
+            self.hidden_commands.append(button)
+            needed -= button.minimumWidth() + 4
+            reserve = 36
+        for button, spec in automatic_captions(visible):
+            extra = command_width(button, True) - button.minimumWidth()
+            if needed + reserve + extra <= available:
+                style_command(button, spec)
+                needed += extra
+        self.more.setVisible(bool(self.hidden_commands))
+        self.setVisible(self.has_commands)
+
+    def _fill_menu(self):
+        self.menu.clear()
+        for button in self.hidden_commands:
+            action = self.menu.addAction(button.icon(), button.text())
+            action.setEnabled(button.isEnabled())
+            action.setCheckable(button.isCheckable())
+            action.setChecked(button.isChecked())
+            action.triggered.connect(lambda _=False, b=button: b.click())
+
+    def _context(self, point):
+        if self.hidden_commands:
+            self._fill_menu()
+            self.menu.exec(self.mapToGlobal(point))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, '_actions'):
+            self.refresh()

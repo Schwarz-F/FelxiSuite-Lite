@@ -1,0 +1,104 @@
+"""Echte Einzelansicht statt vertikal gestapelter Splitview auf kleinen Displays.
+
+Das vorhandene Detail-Widget wird beim Öffnen in einen eigenen Dialog
+umgehängt. Es wird nicht kopiert: Datenbindung, Editorzustand und Signale
+bleiben erhalten. Nach dem Schließen wird es wieder in den Splitter gedockt.
+"""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog, QVBoxLayout, QSizePolicy, QScrollArea, QFrame
+
+
+class _DetailDialog(QDialog):
+    def __init__(self, controller):
+        super().__init__(controller.splitter.window())
+        self.controller = controller
+        self.setWindowTitle(controller.title)
+        self.setObjectName('responsiveDetailDialog')
+        self.setModal(False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.scroller = QScrollArea(self)
+        self.scroller.setObjectName('responsiveDetailScroll')
+        self.scroller.setFrameShape(QFrame.NoFrame)
+        self.scroller.setWidgetResizable(True)
+        self.scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroller.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        layout.addWidget(self.scroller, 1)
+        from ui.sizing import fit_to_screen
+        fit_to_screen(self, 960, 720)
+
+    def closeEvent(self, event):
+        self.controller._restore()
+        super().closeEvent(event)
+
+
+class ResponsiveSinglePanel:
+    """Bei schmaler Ansicht nur Hauptpane; Sekundärpane per Button im Dialog."""
+    def __init__(self, splitter, detail, button, *, title, breakpoint=1100):
+        self.splitter = splitter
+        self.detail = detail
+        self._index = splitter.indexOf(detail)
+        self.button = button
+        self.title = title
+        self.breakpoint = breakpoint
+        self.dialog = None
+        self._narrow = None
+        self._sizes = None
+        button.setToolTip('Zweite Ansicht in einem eigenen Fenster öffnen')
+        button.clicked.connect(self.open)
+        button.hide()
+
+    def update(self, width, *, enabled=True, is_narrow=None):
+        from ui.sizing import compact_display
+        narrow = (compact_display(self.splitter, width, breakpoint=self.breakpoint)
+                  if is_narrow is None else bool(is_narrow))
+        self._narrow = narrow
+        self.button.setVisible(narrow and enabled)
+        if self.dialog is not None:
+            return
+        self.splitter.setOrientation(Qt.Horizontal)
+        if narrow:
+            if not self.detail.isHidden():
+                sizes = self.splitter.sizes()
+                if len(sizes) == 2 and min(sizes) > 0:
+                    self._sizes = sizes
+            self.detail.hide()
+        elif enabled:
+            self.detail.show()
+            if self._sizes:
+                self.splitter.setSizes(self._sizes)
+
+    def open(self):
+        if self.dialog is not None:
+            self.dialog.raise_()
+            self.dialog.activateWindow()
+            return
+        dlg = _DetailDialog(self)
+        self.dialog = dlg
+        self.detail.setParent(None)
+        self.detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        dlg.scroller.setWidget(self.detail)
+        from ui.responsive_forms import protect_form_scroll
+        protect_form_scroll(dlg.scroller)
+        self.detail.show()
+        shell = getattr(self.splitter.window(), 'tabs', None)
+        if getattr(shell, 'is_browser', False):
+            dlg.finished.connect(lambda _result: self._restore())
+            shell.exec_dialog(dlg)
+            return
+        dlg.show()
+
+    def _restore(self):
+        if self.dialog is None:
+            return
+        dlg = self.dialog
+        self.dialog = None
+        dlg.scroller.takeWidget()
+        self.detail.setParent(None)
+        self.splitter.insertWidget(self._index, self.detail)
+        if self._narrow:
+            self.detail.hide()
+        else:
+            self.detail.show()
+            if self._sizes:
+                self.splitter.setSizes(self._sizes)

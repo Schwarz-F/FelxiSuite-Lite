@@ -1,0 +1,1667 @@
+"""Tab 'Kunden' – Kundenverwaltung im Listen/Detail-Layout.
+
+Aufbau (angelehnt an klassische Warenwirtschafts-UIs):
+- Werkzeugleiste oben: Hinzufügen / Speichern / Löschen / Aktualisieren /
+  Historie + Filter
+- Große Kundentabelle in der Mitte
+- Detailbereich unten: Kunde | Kontakt | Notiz | Dateien
+- USt-IdNr. mit VIES-Prüfung (nur sichtbar bei Kundentyp 'Geschäft')
+Bestehende Funktionen (SEPA-Mandat, Kauf auf Rechnung) bleiben erhalten.
+
+Registriert auf app: refresh_kunden_view.
+"""
+import os
+import shutil
+from datetime import datetime
+
+from PySide6.QtCore import Qt, QEvent
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
+                               QFormLayout, QLabel, QLineEdit,
+                               QPlainTextEdit, QPushButton, QCheckBox,
+                               QGroupBox, QTreeWidget, QTreeWidgetItem,
+                               QHeaderView, QAbstractItemView, QMessageBox,
+                               QFileDialog, QComboBox, QListWidget,
+                               QListWidgetItem, QSplitter, QDialog, QTabWidget,
+                               QTabBar, QSpinBox, QDoubleSpinBox, QSizePolicy,
+                               QToolButton, QMenu)
+
+from core import kontakte as kontakt_store
+from core import kunden_scope
+from core.kunden_adresse import LAENDER, adressfelder, adresszeilen
+from application.kunden_service import KundenService
+from core.record_operations import DatensatzKonflikt
+from core.normalized_store import _digest
+from ui.placeholder_images import set_placeholder
+from core.storage import load_profiles, load_last_profile_name
+from core.storage import (load_kunden, save_kunden, store_mandat_file,
+                          data_dir)
+from ui.sizing import editable_columns, fit_to_screen
+from ui.tree_bulk_update import ersetze_baumzeilen
+from ui.adaptive_master_detail import splitter_ausrichtung_anpassen
+
+ANREDEN = ["", "Herr", "Frau", "Firma", "Divers"]
+
+
+from ui.literal_tabs import LiteralTabWidget as QTabWidget
+
+
+class KundenTab(QWidget):
+    def __init__(self, app):
+        super().__init__()
+        self.setMinimumSize(1, 1)
+        self.app = app
+        self._mandat_datei = None
+        self._original_name = None
+        self._original_nr = None
+        self._loaded_version = None
+        self.kunden_service = KundenService(session=getattr(app, "session", None))
+        self._kontakt_id = None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(12)
+
+        # ================= Werkzeugleiste =================
+        tools = QHBoxLayout()
+        b_add = QPushButton("Hinzufügen")
+        b_add.clicked.connect(self.neu)
+        b_add.setProperty("_dyn", True)
+        self.b_add = b_add          # Ribbon: 'Neu' übernimmt diese Aktion
+        self.b_save = QPushButton("Speichern / Ändern")
+        self.b_save.clicked.connect(self.save_kunde)
+        self.b_save.setProperty("_dyn", True)
+        self.b_del = QPushButton("Löschen")
+        self.b_del.setProperty("class", "danger")
+        self.b_del.clicked.connect(self.delete_kunde)
+        self.b_del.setProperty("_dyn", True)
+        b_hist = QPushButton("Historie")
+        b_hist.setProperty("class", "secondary")
+        b_hist.clicked.connect(self._historie)
+        self.b_hist = b_hist        # Ribbon: 'Historie'-Gruppe doppelt
+        # Keine doppelten Aktionsbuttons: Neu, Speichern, Löschen,
+        # Aktualisieren und Historie liegen bereits im zentralen Ribbon.
+        # Die Widget-Referenzen bleiben für bestehende Aufrufer bestehen,
+        # werden aber bewusst nicht in die Kundenoberfläche eingefügt.
+        for hidden_button in (self.b_add, self.b_save, self.b_del, self.b_hist):
+            hidden_button.setParent(self)  # nicht als eigenständiges Fenster öffnen
+            hidden_button.hide()
+        self._suche_label = QLabel("Kunden suchen:")
+        tools.addWidget(self._suche_label)
+        self.e_search = QLineEdit()
+        self.e_search.setMinimumWidth(110)
+        self.e_search.setMaximumWidth(320)
+        self.e_search.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.e_search.setPlaceholderText("Name, Kundennummer, Ort …")
+        self.e_search.textChanged.connect(self.refresh)
+        tools.addWidget(self.e_search, 1)
+        self._firma_label = QLabel("Unternehmen:")
+        tools.addWidget(self._firma_label)
+        self.firmen_filter = QComboBox()
+        self.firmen_filter.setMinimumWidth(130)
+        self.firmen_filter.setMaximumWidth(250)
+        self.firmen_filter.setToolTip("Kunden nach zugeordnetem Unternehmen filtern")
+        self.firmen_filter.currentIndexChanged.connect(self._firmenfilter_gewechselt)
+        tools.addWidget(self.firmen_filter)
+        self.archiv_filter = QComboBox()
+        self.archiv_filter.addItem("Aktiv", "aktiv")
+        self.archiv_filter.addItem("Archiviert", "archiv")
+        self.archiv_filter.addItem("Alle Status", "alle")
+        self.archiv_filter.currentIndexChanged.connect(self.refresh)
+        tools.addWidget(self.archiv_filter)
+        # Kompatibilitätsattribut: kein zusätzlicher Ansicht-Filter im UI.
+        self._ansicht_label = QLabel()
+        self.ansicht_modus = QComboBox()
+        self.ansicht_modus.addItem("Einfach", "einfach")
+        self.ansicht_modus.addItem("Erweitert", "erweitert")
+        self.ansicht_modus.setToolTip("Erweiterte Stammdatenfelder und Register anzeigen")
+        self.ansicht_modus.currentIndexChanged.connect(self._ansicht_gewechselt)
+        # Ansichtsmodus ist ausschliesslich eine Ribbon-Funktion, kein Filter.
+        self._ansicht_label.hide()
+        self.ansicht_modus.hide()
+        # Für kleine Fenster bleiben ALLE Filter über ein Menü zugänglich.
+        # Die QComboBoxen sind die einzige Zustandsquelle; Menüeinträge
+        # wählen lediglich deren Index (inklusive bestehender Signale).
+        self.filter_menu_button = QToolButton(self)
+        self.filter_menu_button.setText("Filter ▾")
+        self.filter_menu_button.setToolTip("Unternehmen und Archivstatus wählen")
+        self.filter_menu_button.setPopupMode(QToolButton.InstantPopup)
+        self.filter_menu = QMenu(self.filter_menu_button)
+        # Die Untermenüs bekommen explizit einen dauerhaften QObject-Parent.
+        # Besonders unter Windows/Python 3.14 darf QMenu.clear() nicht bei
+        # jedem Öffnen die C++-Untermenüs wieder zerstören: Bereits geholte
+        # QAction.menu()-Wrapper würden dadurch ungültig.
+        self._filter_submenus = []
+        for titel in ("Unternehmen", "Status"):
+            untermenue = QMenu(titel, self.filter_menu)
+            self.filter_menu.addMenu(untermenue)
+            self._filter_submenus.append(untermenue)
+        self.filter_menu.aboutToShow.connect(self._filter_menu_aufbauen)
+        self.filter_menu_button.setMenu(self.filter_menu)
+        tools.addWidget(self.filter_menu_button)
+        # Registerauswahl auf derselben Höhe wie die Suchleiste: spart
+        # eine komplette Zeile im Detailpanel.
+        self.tab_selector = QTabBar()
+        self.tab_selector.setExpanding(False)
+        self.tab_selector.setUsesScrollButtons(True)
+        self.tab_selector.setDocumentMode(True)
+        from ui.flat_detail_tabs import ohne_register_trennlinie
+        ohne_register_trennlinie(self.tab_selector)
+        self.tab_selector.currentChanged.connect(self._register_gewechselt)
+        # Die Registerleiste gehört nur zur rechten Detailhälfte,
+        # nicht über die gesamte (verschiebbare) Tabelle.
+        tools.addStretch()
+        # Fachliche Stammdatenregister bleiben zugänglich; die vom
+        # Daten-Designer verwalteten Felder/Tabs richten sich nach dem Modus.
+        self._typ_filter = "alle"
+        self.lbl_anzahl = QLabel("[0]")
+        self.lbl_anzahl.setStyleSheet("color:#8a8a8a;")
+        tools.addWidget(self.lbl_anzahl)
+        outer.addLayout(tools)
+
+        # ================= Tabelle + Details im Splitter =================
+        # Kleine Fenster: Nur Tabelle + Details scrollen (Werkzeugleiste
+        # bleibt immer sichtbar). Der Splitter behält seine Mindesthöhen,
+        # der Scrollbereich macht sie erreichbar.
+        # Gleiche Master-Detail-Anordnung wie die vereinfachte WWS.
+        # Kein äußerer Scrollcontainer: Baum und Detail-Tabs behalten
+        # ihre Höhen und skalieren beim Fenster-Resize ordentlich.
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(2)
+        self.splitter = split
+        outer.addWidget(split, 1)
+
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(13)
+        self.tree.setHeaderLabels(
+            ["Kundennummer", "Empfänger", "Straße, Hausnummer", "PLZ",
+             "Ort", "Land", "Anrede", "Ansprechpartner", "E-Mail",
+             "Telefon", "Unternehmen", "Sichtbar in", "Status"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSortingEnabled(True)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
+        # Die responsive Spaltenlogik darf nicht von einem zusätzlichen
+        # einmaligen ResizeToContents- oder Stretch-Controller überstimmt werden.
+        from ui.responsive_tables import dynamische_spalten
+        dynamische_spalten(self.tree, mindestbreite=95)
+        # Rechtsklick -> Spalten ein-/ausblenden (persistiert)
+        try:
+            from ui.spalten_wahl import installiere_spaltenwahl
+            installiere_spaltenwahl(
+                self.tree, "kunden.liste",
+                default_sichtbar=("Kundennummer", "Empfänger", "Ort",
+                                 "Unternehmen", "Übergreifend", "Status"))
+        except Exception:
+            pass
+        # Mindesthöhe: bei kleinen Fenstern scrollt der umgebende
+        # Scrollbereich, statt die Tabelle zusammenzudrücken.
+        self.tree.setMinimumHeight(260)
+        self.tree.itemSelectionChanged.connect(self._auswahl_geaendert)
+        self.tree.viewport().installEventFilter(self)
+        self.tree.itemDoubleClicked.connect(lambda *_: self.load_selected())
+        # Tastatur: Eingabe lädt den Kunden ins Formular, Entf löscht
+        # (mit Bestätigung) - nur wenn der Baum den Fokus hat.
+        from ui.context_menu import attach_keyboard_navigation
+        attach_keyboard_navigation(self.tree,
+                                   on_open=self.load_selected,
+                                   on_delete=self.delete_kunde)
+        from ui.context_menu import attach_standard_context_menu
+        attach_standard_context_menu(
+            self.tree,
+            actions=[
+                ("Neuer Kunde", self.neu),
+                ("Kundenformular füllen", self.load_selected),
+                None,
+                ("Kunde speichern", self.save_kunde,
+                 lambda: bool(self.e_name.text().strip())),
+                ("Kunde löschen", self.delete_kunde,
+                 lambda: bool(self._selected_kunde())),
+            ])
+        split.addWidget(self.tree)
+
+        # ---------------- Rechter Detailbereich mit Registerkarten ----------------
+        detail_host = QWidget()
+        detail_host.setObjectName('stammdatenDetailHost')
+        # Derselbe Panel-Hintergrund wie in Personal/WWS. Transparent
+        # zeigte bislang die dunklere Fensterfläche durch den Kundeneditor.
+        # Theme-Farben kommen zentral aus app_styles/qss_builder.
+        detail_host.setAutoFillBackground(True)
+        self.detail_host = detail_host
+        details = QVBoxLayout(detail_host)
+        details.setContentsMargins(6, 2, 6, 0)
+        details.setSpacing(8)
+        tab_row = QHBoxLayout()
+        tab_row.setContentsMargins(0, 0, 0, 0)
+        tab_row.setSpacing(8)
+        tab_row.addWidget(self.tab_selector, 1)
+        # Kein zweiter Modusschalter im Detailbereich (nur Ribbon).
+        details.addLayout(tab_row)
+        self.detail_tabs = QTabWidget()
+        self.detail_tabs.setObjectName("segmented")
+        self.detail_tabs.tabBar().setFixedHeight(0)
+        ohne_register_trennlinie(self.detail_tabs)
+        self.detail_tabs.currentChanged.connect(self._detail_tab_gewechselt)
+        details.addWidget(self.detail_tabs, 1)
+
+        # --- Kunde ---
+        gb_k = QGroupBox("Kunde")
+        fk = QFormLayout(gb_k)
+        fk.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        fk.setHorizontalSpacing(12)
+        fk.setVerticalSpacing(7)
+        fk.setContentsMargins(12, 14, 12, 10)
+        self.e_kundennr = QLineEdit()
+        self.e_kundennr.setReadOnly(True)
+        self.e_kundennr.setFixedWidth(110)
+        krow = QHBoxLayout()
+        krow.addWidget(self.e_kundennr)
+        self.typ_combo = QComboBox()
+        self.typ_combo.addItems(["Privat", "Geschäft"])
+        krow.addWidget(self.typ_combo)
+        krow.addStretch()
+        fk.addRow("Kundennummer:", krow)
+        self.e_unternehmen = QComboBox()
+        self.e_unternehmen.setMinimumWidth(220)
+        self.e_unternehmen.setToolTip("Unternehmen auswählen oder 'Alle Unternehmen' für globale Sichtbarkeit")
+        fk.addRow("Zugeordnet zu:", self.e_unternehmen)
+
+        # USt-IdNr. (nur bei Geschäftskunden sichtbar)
+        self.lbl_ustid = QLabel("USt-IdNr.:")
+        urow = QHBoxLayout()
+        self.e_ustid = QLineEdit()
+        self.e_ustid.setPlaceholderText("z. B. DE123456789")
+        self.b_ust = QPushButton("Prüfen")
+        self.b_ust.setProperty("class", "secondary")
+        self.b_ust.clicked.connect(self._ustid_pruefen)
+        urow.addWidget(self.e_ustid, 1)
+        urow.addWidget(self.b_ust)
+        fk.addRow(self.lbl_ustid, urow)
+        self.typ_combo.currentTextChanged.connect(self._typ_changed)
+
+        self.e_name = QLineEdit()
+        self.e_name2 = QLineEdit()
+        self.e_name2.setPlaceholderText("Namenszusatz / 2. Zeile (optional)")
+        fk.addRow("Empfänger:", self.e_name)
+        fk.addRow("", self.e_name2)
+        self.e_strasse = QLineEdit()
+        fk.addRow("Straße, Hausnummer:", self.e_strasse)
+        prow = QHBoxLayout()
+        self.e_plz = QLineEdit()
+        self.e_plz.setFixedWidth(80)
+        prow.addWidget(self.e_plz)
+        prow.addWidget(QLabel("Ort:"))
+        self.e_ort = QLineEdit()
+        prow.addWidget(self.e_ort, 1)
+        fk.addRow("PLZ:", prow)
+        self.land_combo = QComboBox()
+        self.land_combo.setEditable(True)
+        self.land_combo.addItems(LAENDER)
+        fk.addRow("Land:", self.land_combo)
+        self.e_email = QLineEdit()
+        self.e_email.setObjectName("kundenRechnungsEmail")
+        self.e_email.setPlaceholderText("rechnungen@beispiel.de")
+        self.e_email.setToolTip("E-Mail-Adresse des Kunden für Rechnungen und E-Rechnungen")
+        fk.addRow("E-Mail-Adresse:", self.e_email)
+        self.e_telefon = QLineEdit()
+        fk.addRow("Telefon:", self.e_telefon)
+        self.cb_lieferadresse = QCheckBox("Abweichende Lieferadresse")
+        fk.addRow("", self.cb_lieferadresse)
+        self.e_lieferadresse = QPlainTextEdit()
+        self.e_lieferadresse.setPlaceholderText("Lieferanschrift, falls abweichend")
+        self.e_lieferadresse.setMaximumHeight(70)
+        fk.addRow("Lieferanschrift:", self.e_lieferadresse)
+        self.cb_lieferadresse.toggled.connect(
+            lambda sichtbar: fk.setRowVisible(self.e_lieferadresse, sichtbar))
+        fk.setRowVisible(self.e_lieferadresse, False)
+        # Firmenlogo gehört zu den Stammdaten (statt als Fremdblock über
+        # der Dateiliste zu stehen), nach dem Vorbild der Artikelverwaltung.
+        stamm_page = QWidget()
+        # Vertical root is required: user-defined fields attach below the
+        # main form instead of becoming an accidental third horizontal pane.
+        stamm_outer = QVBoxLayout(stamm_page)
+        stamm_outer.setContentsMargins(4, 4, 4, 4)
+        stamm_outer.setSpacing(6)
+        stamm_main = QWidget()
+        stamm_row = QHBoxLayout(stamm_main)
+        stamm_row.setContentsMargins(0, 0, 0, 0)
+        stamm_row.setSpacing(12)
+        self.logo_vorschau = QLabel("")
+        self.logo_vorschau.setObjectName("kundenLogoVorschau")
+        self.logo_vorschau.setAlignment(Qt.AlignCenter)
+        self.logo_vorschau.setFixedSize(136, 112)
+        self.logo_vorschau.setStyleSheet(
+            "QLabel#kundenLogoVorschau { border: 1px dashed #555; "
+            "border-radius: 7px; background: #29292a; color: #9a9a9a; }")
+        self._logo_pfad = ""
+        from ui.bild_aktionen import BildAktionen
+        logo_host = BildAktionen(self.logo_vorschau, self.logo_waehlen,
+                                 self.logo_entfernen, titel="Logo")
+        stamm_row.addWidget(logo_host, 0, Qt.AlignTop)
+        stamm_row.addWidget(gb_k, 1, Qt.AlignTop)
+        stamm_outer.addWidget(stamm_main)
+        stamm_outer.addStretch(1)
+        from ui.responsive_forms import form_scroll
+        self.detail_tabs.addTab(form_scroll(stamm_page), "Stammdaten")
+
+        # Vorgänge direkt beim Kunden, statt nur im modalen Historie-Dialog.
+        vorg_page = QWidget()
+        vorg_layout = QVBoxLayout(vorg_page)
+        vorg_layout.setContentsMargins(2, 2, 2, 2)
+        vorg_layout.setSpacing(0)
+        self.vorgaenge_tabelle = QTreeWidget()
+        self.vorgaenge_tabelle.setColumnCount(5)
+        self.vorgaenge_tabelle.setHeaderLabels(
+            ["Beleg-Nr.", "Typ", "Datum", "Betrag", "Status"])
+        self.vorgaenge_tabelle.setRootIsDecorated(False)
+        self.vorgaenge_tabelle.setAlternatingRowColors(True)
+        self.vorgaenge_tabelle.header().setSectionResizeMode(QHeaderView.Stretch)
+        self.vorgaenge_tabelle.itemDoubleClicked.connect(self._vorgang_vorschau)
+        vorg_layout.addWidget(self.vorgaenge_tabelle, 1)
+        self.detail_tabs.addTab(vorg_page, "Vorgänge")
+
+        # Abrechnungs- und SEPA-Angaben bewusst aus dem Stammdaten-Tab
+        # ausgelagert: alle primären Eingaben passen ohne Scrollen hinein.
+        gb_billing = QGroupBox("Bank & SEPA")
+        fbilling = QFormLayout(gb_billing)
+        fbilling.setHorizontalSpacing(12)
+        fbilling.setVerticalSpacing(9)
+        self.cb_rechnung = QCheckBox("Kauf auf Rechnung erlaubt")
+        mrow = QHBoxLayout()
+        self.cb_sepa = QCheckBox("SEPA-Mandat")
+        self.e_iban = QLineEdit()
+        self.e_bic = QLineEdit()
+        self.e_bankname = QLineEdit()
+        self.e_mandatsreferenz = QLineEdit()
+        fbilling.addRow("IBAN:", self.e_iban)
+        fbilling.addRow("BIC:", self.e_bic)
+        fbilling.addRow("Bankname:", self.e_bankname)
+        fbilling.addRow("Mandatsreferenz:", self.e_mandatsreferenz)
+        mrow.addWidget(self.cb_sepa)
+        self.lbl_mandat = QLabel("(keine Datei)")
+        self.lbl_mandat.setStyleSheet("color:#8a8a8a;")
+        mrow.addStretch()
+        fbilling.addRow("SEPA:", mrow)
+        fbilling.addRow("Mandatsdatei:", self.lbl_mandat)
+        sepa_page = QWidget()
+        sepa_layout = QVBoxLayout(sepa_page)
+        sepa_layout.setContentsMargins(4, 4, 4, 4)
+        sepa_layout.setSpacing(8)
+        sepa_layout.addWidget(gb_billing)
+        sepa_buttons = QHBoxLayout()
+        b_mandat_upload = QPushButton("Unterschriebenes Mandat hinterlegen …")
+        b_mandat_upload.setProperty("class", "secondary")
+        b_mandat_upload.clicked.connect(self._pick_mandat)
+        sepa_buttons.addWidget(b_mandat_upload)
+        b_mandat_open = QPushButton("Mandat ansehen")
+        b_mandat_open.setProperty("class", "secondary")
+        b_mandat_open.clicked.connect(self._open_mandat)
+        sepa_buttons.addWidget(b_mandat_open)
+        sepa_buttons.addStretch(1)
+        sepa_layout.addLayout(sepa_buttons)
+        sepa_layout.addStretch(1)
+        self.detail_tabs.addTab(sepa_page, "Bank & SEPA")
+
+        gb_konditionen = QGroupBox("Konditionen")
+        fcond = QFormLayout(gb_konditionen)
+        self.e_zahlungsziel = QComboBox()
+        self.e_zahlungsziel.setEditable(True)
+        self.e_zahlungsziel.addItems(["0 Tage", "7 Tage", "14 Tage", "30 Tage", "60 Tage"])
+        self.e_zahlungsziel.setCurrentText("14 Tage")
+        self.e_skonto = QLineEdit("0,00 %")
+        self.e_kreditlimit = QLineEdit("0,00 €")
+        self.e_rabattgruppe = QLineEdit()
+        self.e_preisliste = QLineEdit()
+        fcond.addRow("Kauf auf Rechnung:", self.cb_rechnung)
+        fcond.addRow("Zahlungsziel:", self.e_zahlungsziel)
+        fcond.addRow("Skonto:", self.e_skonto)
+        fcond.addRow("Kreditlimit:", self.e_kreditlimit)
+        fcond.addRow("Rabattgruppe:", self.e_rabattgruppe)
+        fcond.addRow("Preisliste:", self.e_preisliste)
+        self.detail_tabs.addTab(self._tab_with_group(gb_konditionen), "Konditionen")
+
+
+
+        # --- Ansprechpartner ---
+        gb_c = QGroupBox("Ansprechpartner")
+        fc = QFormLayout(gb_c)
+        arow = QHBoxLayout()
+        self.anrede_combo = QComboBox()
+        self.anrede_combo.addItems(ANREDEN)
+        self.anrede_combo.setFixedWidth(90)
+        arow.addWidget(self.anrede_combo)
+        self.e_ansprech = QLineEdit()
+        arow.addWidget(self.e_ansprech, 1)
+        fc.addRow("Ansprechpartner:", arow)
+        contact_page = QWidget()
+        contact_layout = QVBoxLayout(contact_page)
+        contact_layout.setContentsMargins(3, 3, 3, 3)
+        contact_layout.setSpacing(6)
+        contact_layout.addWidget(gb_c)
+        kontakt_bar = QHBoxLayout()
+        self.kontakt_suche = QLineEdit()
+        self.kontakt_suche.setPlaceholderText("Ansprechpartner suchen …")
+        self.kontakt_suche.setProperty("splitDetailIgnoreDirty", True)
+        self.kontakt_suche.textChanged.connect(self._kontakte_anzeigen)
+        kontakt_bar.addWidget(self.kontakt_suche, 1)
+        self.b_kontakt_neu = QPushButton("Neu")
+        self.b_kontakt_neu.clicked.connect(self.kontakt_neu)
+        kontakt_bar.addWidget(self.b_kontakt_neu)
+        self.b_kontakt_speichern = QPushButton("Speichern")
+        self.b_kontakt_speichern.clicked.connect(self.kontakt_speichern)
+        kontakt_bar.addWidget(self.b_kontakt_speichern)
+        self.b_kontakt_loeschen = QPushButton("Löschen")
+        self.b_kontakt_loeschen.setProperty("class", "danger")
+        self.b_kontakt_loeschen.clicked.connect(self.kontakt_loeschen)
+        kontakt_bar.addWidget(self.b_kontakt_loeschen)
+        contact_layout.addLayout(kontakt_bar)
+        contact_split = QSplitter(Qt.Horizontal)
+        self.kontakt_liste = QListWidget()
+        self.kontakt_liste.currentItemChanged.connect(self._kontakt_auswahl)
+        contact_split.addWidget(self.kontakt_liste)
+        kontakt_rechts = QWidget()
+        kontakt_rechts_form = QVBoxLayout(kontakt_rechts)
+        edit_form = QFormLayout()
+        self.kontakt_name = QLineEdit()
+        self.kontakt_name.setPlaceholderText("Vor- und Nachname")
+        self.kontakt_position = QLineEdit()
+        self.kontakt_position.setPlaceholderText("z. B. Einkauf, Buchhaltung, Geschäftsführung")
+        self.kontakt_email = QLineEdit()
+        self.kontakt_telefon = QLineEdit()
+        self.kontakt_anrede = QComboBox()
+        self.kontakt_anrede.addItems(ANREDEN)
+        edit_form.addRow("Anrede:", self.kontakt_anrede)
+        edit_form.addRow("Name:", self.kontakt_name)
+        edit_form.addRow("Position:", self.kontakt_position)
+        edit_form.addRow("E-Mail:", self.kontakt_email)
+        edit_form.addRow("Telefon:", self.kontakt_telefon)
+        kontakt_rechts_form.addLayout(edit_form)
+        kontakt_rechts_form.addStretch()
+        contact_split.addWidget(kontakt_rechts)
+        contact_split.setStretchFactor(0, 3)
+        contact_split.setStretchFactor(1, 2)
+        contact_layout.addWidget(contact_split, 1)
+        self.ansprechpartner_tab_index = self.detail_tabs.addTab(contact_page, "Ansprechpartner")
+
+        # --- Notiz ---
+        gb_n = QGroupBox("Notiz")
+        vn = QVBoxLayout(gb_n)
+        self.t_notiz = QPlainTextEdit()
+        self.t_notiz.setPlaceholderText("Neue Notiz …")
+        self.t_notiz.setMaximumHeight(86)
+        vn.addWidget(self.t_notiz)
+        self.notiz_kategorie = QComboBox()
+        self.notiz_kategorie.addItems(["Allgemein", "Vertrieb", "Service", "Buchhaltung", "Sonstiges"])
+        vn.addWidget(self.notiz_kategorie)
+        self.notiz_historie = QTreeWidget()
+        self.notiz_historie.setColumnCount(4)
+        self.notiz_historie.setHeaderLabels(["Datum", "Benutzer", "Kategorie", "Notiz"])
+        self.notiz_historie.header().setSectionResizeMode(QHeaderView.Stretch)
+        b_notiz_speichern = QPushButton("Notiz hinzufügen")
+        b_notiz_speichern.setProperty("class", "secondary")
+        b_notiz_speichern.clicked.connect(self.notiz_hinzufuegen)
+        vn.addWidget(b_notiz_speichern, 0, Qt.AlignRight)
+        vn.addWidget(self.notiz_historie, 1)
+        self._notiz_eintraege = []
+        self.detail_tabs.addTab(self._tab_with_group(gb_n, expand=True), "Notizen")
+
+        # --- Dokumente: lokale Aktionen beim jeweiligen Inhalt ---
+        gb_d = QGroupBox("Kundendokumente")
+        vd = QVBoxLayout(gb_d)
+        vd.setSpacing(7)
+        datei_aktionen = QHBoxLayout()
+        self.b_datei_upload = QPushButton("Dokument hochladen …")
+        self.b_datei_upload.clicked.connect(self._datei_hinzufuegen)
+        datei_aktionen.addWidget(self.b_datei_upload)
+        self.b_datei_ansehen = QPushButton("Ansehen")
+        self.b_datei_ansehen.setProperty("class", "secondary")
+        self.b_datei_ansehen.clicked.connect(self._datei_oeffnen)
+        datei_aktionen.addWidget(self.b_datei_ansehen)
+        self.b_datei_loeschen = QPushButton("Entfernen")
+        self.b_datei_loeschen.setProperty("class", "danger")
+        self.b_datei_loeschen.clicked.connect(self._datei_entfernen)
+        datei_aktionen.addWidget(self.b_datei_loeschen)
+        datei_aktionen.addStretch(1)
+        vd.addLayout(datei_aktionen)
+        self.datei_liste = QListWidget()
+        self.datei_liste.currentItemChanged.connect(self._datei_aktionen_aktualisieren)
+        self.datei_liste.itemDoubleClicked.connect(
+            lambda *_: self._datei_oeffnen())
+        from ui.context_menu import attach_standard_context_menu
+        attach_standard_context_menu(
+            self.datei_liste,
+            actions=[
+                ("Datei öffnen", self._datei_oeffnen,
+                 lambda: bool(self.datei_liste.selectedItems())),
+                ("Dateien hinzufügen…", self._datei_hinzufuegen,
+                 lambda: bool(self.e_name.text().strip())),
+                ("Datei entfernen", self._datei_entfernen,
+                 lambda: bool(self.datei_liste.selectedItems())),
+            ])
+        vd.addWidget(self.datei_liste, 1)
+        self._datei_aktionen_aktualisieren()
+        self.detail_tabs.addTab(self._tab_with_group(gb_d, expand=True), "Dokumente")
+
+        # Gemeinsames, konfigurierbares Feldsystem wie in Dokument-/Auftragsmasken.
+        from ui.stammdaten_eigenschaften import EigenschaftenBereich
+        # Eigene Felder werden fachlich in die bestehenden Tabs eingebettet.
+        self.eigenschaften = EigenschaftenBereich("kunden", self)
+        self.eigenschaften.einbetten(self.detail_tabs, "Stammdaten")
+        firma_page = QWidget()
+        firma_layout = QVBoxLayout(firma_page)
+        firma_layout.setContentsMargins(8, 8, 8, 8)
+        firma_layout.addStretch()
+        self.firmen_tab_index = self.detail_tabs.addTab(firma_page, "Firma")
+        self.firmen_eigenschaften = EigenschaftenBereich("firmen", self)
+        self.firmen_eigenschaften.einbetten(self.detail_tabs, "Firma")
+        for index in range(self.detail_tabs.count()):
+            self.tab_selector.addTab(self.detail_tabs.tabText(index))
+        self._firmen_filter_fuellen()
+        self._unternehmen_felder_fuellen()
+        self.eigenschaften.set_modus(self.ansicht_modus.currentData())
+        self.firmen_eigenschaften.set_modus(self.ansicht_modus.currentData())
+        self._register_synchronisieren()
+
+        actions = QHBoxLayout()
+        actions.addStretch()
+        # Aktionsbuttons sind jetzt immer direkt unter den Tabs;
+        # Ribbon kann diese Duplikate bei aufgeklapptem Band verbergen.
+        # Löschen ausschließlich im Ribbon; nur Speichern hier unten.
+        self.b_save_bottom = QPushButton("Speichern")
+        self.b_save_bottom.setProperty("_dyn", True)
+        self.b_save_bottom.clicked.connect(self.save_kunde)
+        self.b_delete_bottom = QPushButton('Löschen')
+        self.b_delete_bottom.setObjectName('splitDetailLoeschen')
+        self.b_delete_bottom.setProperty('class','danger')
+        self.b_delete_bottom.clicked.connect(self.delete_kunde)
+        actions.insertWidget(1, self.b_delete_bottom)
+        actions.addWidget(self.b_save_bottom)
+        details.addLayout(actions)
+
+        from ui.stammdaten_splitview import splitter_absichern, DetailEditMode
+        for feld in (self.kontakt_name, self.kontakt_position, self.kontakt_email,
+                     self.kontakt_telefon, self.kontakt_anrede):
+            # Ansprechpartner haben eine eigene Speichern-Aktion.
+            feld.setProperty("splitDetailIgnoreDirty", True)
+        self.detail_edit_mode=DetailEditMode(self.detail_tabs, direkt=True,
+            on_save=self.save_kunde,on_cancel=self.load_selected,
+            zusatzwerte=lambda page: self._logo_pfad if page.isAncestorOf(self.logo_vorschau) else None)
+        # Die sichtbare Registerleiste ist der externe tab_selector; die
+        # interne QTabWidget-Leiste hat Hoehe 0. Aktionen daher IN diese
+        # Registerzeile setzen, statt darunter zu schweben.
+        tab_row.addWidget(self.detail_edit_mode.cancel_button)
+        tab_row.addWidget(self.detail_edit_mode.button)
+        tab_row.addSpacing(14)  # Luft zur rechten Splitview-Fensterkante
+        self.detail_edit_mode.tabwechsel_schuetzen(self.tab_selector)
+        self.detail_edit_mode.button.clicked.connect(self._aktualisiere_bearbeitungsaktionen)
+        self.detail_edit_mode.cancel_button.clicked.connect(self._aktualisiere_bearbeitungsaktionen)
+        split.addWidget(detail_host)
+        splitter_absichern(split)
+        split.setStretchFactor(0, 11)
+        split.setStretchFactor(1, 10)
+        detail_host.setMinimumWidth(0)
+        detail_host.hide()
+        split.setSizes([650, 590])
+        from ui.stammdaten_splitview import installiere_detailfenster
+        self.detail_manager = installiere_detailfenster(
+            split, self.tree, detail_host, titel='Kunde bearbeiten',
+            edit_mode=self.detail_edit_mode)
+        self.e_name.textChanged.connect(self._aktualisiere_bearbeitungsaktionen)
+
+        app.kunden_tree = self.tree                 # Kompatibilität
+        app.refresh_kunden_view = self.refresh
+        self.refresh()
+        self.neu()
+        self._panel_zu()
+        self._filter_responsive_aktualisieren(self.width())
+        self._splitter_responsive_aktualisieren(self.width())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._filter_responsive_aktualisieren(event.size().width())
+        self._splitter_responsive_aktualisieren(event.size().width())
+
+    def _splitter_responsive_aktualisieren(self, breite):
+        # Schmale Displays: Liste oberhalb des Detailpanels statt zwei
+        # nebeneinander eingezwängte Ansichten. Keine zusätzliche
+        # horizontale Scrollfläche und keine Änderung der Auswahl.
+        schmal = breite < 1100
+        self.tree.setMinimumHeight(140 if schmal else 260)
+        # Der bereits vorhandene DetailFenster-Manager übernimmt unterhalb
+        # der Schwelle die Einzelansicht. Niemals vertikal stapeln.
+        self.splitter.setOrientation(Qt.Horizontal)
+        self.detail_manager.aktualisieren()
+
+    def _filter_responsive_aktualisieren(self, breite):
+        """Die Suchzeile bleibt auch in schmalen Verwaltungsfenstern nutzbar.
+
+        Filter und Modus sind nie deaktiviert, sondern bei Platzmangel
+        im selben Menü erreichbar. Suchbegriff und alle Filterwerte
+        bleiben beim Größenwechsel unverändert.
+        """
+        kompakt = breite < 1280
+        sehr_kompakt = breite < 950
+        self._suche_label.setVisible(not kompakt)
+        self._firma_label.setVisible(not kompakt)
+        self._ansicht_label.hide()  # Ansicht ausschließlich über das Ribbon
+        self.firmen_filter.setVisible(not sehr_kompakt)
+        self.archiv_filter.setVisible(not kompakt)
+        self.ansicht_modus.hide()
+        self.filter_menu_button.setVisible(kompakt)
+        self.layout().setContentsMargins(8 if kompakt else 14,
+                                         8 if kompakt else 12,
+                                         8 if kompakt else 14,
+                                         8 if kompakt else 12)
+
+    def _filter_menu_aufbauen(self):
+        """Filteraktionen aktualisieren, ohne die Untermenüs zu zerstören."""
+        felder = (self.firmen_filter, self.archiv_filter)
+        for untermenue, combo in zip(self._filter_submenus, felder):
+            # Nur die wechselnden Einträge ersetzen. Das QMenu selbst und
+            # sein Qt-Parent bleiben auch nach wiederholtem Öffnen bestehen.
+            untermenue.clear()
+            for index in range(combo.count()):
+                action = untermenue.addAction(combo.itemText(index))
+                action.setCheckable(True)
+                action.setChecked(index == combo.currentIndex())
+                action.triggered.connect(
+                    lambda _checked=False, c=combo, i=index: c.setCurrentIndex(i))
+
+    @staticmethod
+    def _tab_with_group(group, expand=False):
+        """Kompakte Detailseite, Tabellen nutzen ihre gesamte Fläche.
+
+        Formulare bleiben oben. Für datenhaltige Unterregister wächst
+        die Tabelle direkt bis zum unteren Rand statt einer Leerfläche.
+        """
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(3, 3, 3, 3)
+        column.setSpacing(4)
+        if expand:
+            group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            column.addWidget(group, 1)
+        else:
+            column.addWidget(group)
+            column.addStretch(1)
+        if not expand:
+            from ui.responsive_forms import form_scroll
+            return form_scroll(page)
+        return page
+
+    def eventFilter(self, obj, event):
+        if obj is self.tree.viewport() and event.type() == QEvent.MouseButtonPress:
+            if self.tree.itemAt(event.position().toPoint()) is None:
+                if not self.detail_edit_mode.pruefe_verlassen(self):
+                    return True
+                self.tree.clearSelection()
+                self._panel_zu()
+        return super().eventFilter(obj, event)
+
+    def _panel_auf(self):
+        manager = getattr(self, 'detail_manager', None)
+        if manager is not None:
+            manager.set_detail_requested(True)
+        if manager is not None and manager.separat() and manager.dialog is None:
+            self.detail_host.hide()
+        else:
+            self.detail_host.show()
+        self.tab_selector.show()
+        self._aktualisiere_bearbeitungsaktionen()
+
+    def _panel_zu(self):
+        if getattr(self, "detail_edit_mode", None) is not None:
+            self.detail_edit_mode.reset()
+        manager = getattr(self, 'detail_manager', None)
+        if manager is not None:
+            manager.set_detail_requested(False)
+        self.detail_host.hide()
+        self.tab_selector.hide()
+        self._aktualisiere_bearbeitungsaktionen()
+
+    def _auswahl_geaendert(self):
+        if self.tree.selectedItems():
+            self.load_selected()
+        else:
+            self._panel_zu()
+
+    def _aktualisiere_bearbeitungsaktionen(self, *_):
+        offen = self.detail_host.isVisible()
+        speichern = bool(self.e_name.text().strip())
+        loeschen = offen and bool(self._original_nr)
+        # Parent controls visibility; before a detached dialog is shown,
+        # isVisible() is still false and must not hide its save button.
+        self.b_save_bottom.setVisible(True)
+        self.b_save_bottom.setEnabled(speichern and self.detail_edit_mode.editing)
+        # Nicht im Layout befindliche Widget-Referenzen sind ausschließlich
+        # für Altaufrufer da und dürfen keine zusätzlichen Buttons erzeugen.
+        self.b_save.hide()
+        self.b_del.hide()
+        self.b_add.hide()
+        self.b_hist.hide()
+        fn = getattr(self.app, "_ribbon_buttons_aktualisieren", None)
+        if callable(fn):
+            fn()
+
+    def duplizieren(self):
+        """Ausgewählten Kunden als neuen Entwurf übernehmen."""
+        if not self._original_nr:
+            return
+        self._original_name = None
+        self._original_nr = None
+        self._loaded_version = None
+        self.e_kundennr.clear()
+        self._unternehmen_vorbelegen()
+        self._archivstatus = False
+        self.e_name.setText(self.e_name.text().strip() + " (Kopie)")
+        self._mandat_datei = None
+        self.cb_sepa.setChecked(False)
+        self._notiz_eintraege = []
+        self._notizen_anzeigen()
+        self.t_notiz.clear()
+        self.lbl_mandat.setText("(keine Datei)")
+        self.tree.clearSelection()
+        self._panel_auf()
+        self.detail_edit_mode.reset()
+        self.detail_edit_mode.set_editing(True)
+        self.detail_tabs.setCurrentIndex(0)
+        self._aktualisiere_bearbeitungsaktionen()
+
+    def suche_fokus(self):
+        self.e_search.setFocus()
+        self.e_search.selectAll()
+
+    # ========================= Tabs / einfache und erweiterte Ansicht
+    def _ansicht_gewechselt(self, *_):
+        """Der Modus filtert ausschließlich Darstellung, nie Datenwerte."""
+        modus = self.ansicht_modus.currentData() or "einfach"
+        if not hasattr(self, "eigenschaften"):
+            return
+        self.eigenschaften.set_modus(modus)
+        self.firmen_eigenschaften.set_modus(modus)
+        self._register_synchronisieren()
+
+    def _register_synchronisieren(self):
+        if not hasattr(self, "tab_selector"):
+            return
+        self.tab_selector.blockSignals(True)
+        index = self.detail_tabs.currentIndex()
+        while self.tab_selector.count():
+            self.tab_selector.removeTab(0)
+        for i in range(self.detail_tabs.count()):
+            self.tab_selector.addTab(self.detail_tabs.tabText(i))
+            self.tab_selector.setTabVisible(i, self.detail_tabs.isTabVisible(i))
+        self.tab_selector.setCurrentIndex(index)
+        self.tab_selector.blockSignals(False)
+
+    def _register_gewechselt(self, index):
+        if index >= 0 and self.detail_tabs.currentIndex() != index:
+            self.detail_tabs.setCurrentIndex(index)
+
+    def _detail_tab_gewechselt(self, index):
+        if index >= 0 and self.tab_selector.currentIndex() != index:
+            self.tab_selector.setCurrentIndex(index)
+
+    def _aktives_unternehmen(self):
+        """Ausgewähltes Firmenprofil der Hauptnavigation, ohne DB-Neulesung."""
+        top = getattr(self.app, "tabs", None)
+        auswahl = getattr(top, "company_pick", None)
+        if auswahl is not None and auswahl.currentText().strip():
+            return auswahl.currentText().strip()
+        return load_last_profile_name() or ""
+
+    def _firmen_filter_fuellen(self):
+        vorher = self.firmen_filter.currentData()
+        self.firmen_filter.blockSignals(True)
+        self.firmen_filter.clear()
+        for title, value in (("Aktuelles Unternehmen", "aktuell"),
+                             ("Alle Unternehmen", "alle"),
+                             ("Übergreifend geteilt", "geteilt"),
+                             ("Ohne Zuordnung (Altbestand)", "unzugeordnet")):
+            self.firmen_filter.addItem(title, value)
+        for profil in load_profiles():
+            name = kunden_scope.profilname(profil)
+            if name:
+                self.firmen_filter.addItem(name, "firma:" + name)
+        index = self.firmen_filter.findData(vorher or "aktuell")
+        self.firmen_filter.setCurrentIndex(max(0, index))
+        self.firmen_filter.blockSignals(False)
+
+    def profil_gewechselt(self, _name):
+        self._firmen_filter_fuellen()
+        self._firmenfilter_gewechselt()
+
+    def _firmenfilter_gewechselt(self, *_):
+        mode = getattr(self, "detail_edit_mode", None)
+        if (getattr(self, "_original_nr", None) is None and hasattr(self, "e_unternehmen")
+                and (mode is None or not mode.is_dirty())):
+            self._unternehmen_vorbelegen()
+            if mode is not None:
+                mode.register_aktiviert()
+        self.refresh()
+
+    def filter_setzen(self, *, archiv=None, typ=None, freigabe=None):
+        if archiv is not None:
+            idx = self.archiv_filter.findData(archiv)
+            if idx >= 0:
+                self.archiv_filter.setCurrentIndex(idx)
+        if typ is not None:
+            self._typ_filter = typ
+        self.refresh()
+
+    def filter_zuruecksetzen(self):
+        self._typ_filter = "alle"
+        self.archiv_filter.setCurrentIndex(0)
+        self.firmen_filter.setCurrentIndex(0)
+        self.e_search.clear()
+        self.refresh()
+
+    def aktuellem_unternehmen_zuordnen(self):
+        if not self.detail_host.isVisible():
+            return
+        self._unternehmen_vorbelegen()
+
+
+    def archivieren_umschalten(self):
+        if not self._original_nr:
+            return
+        kunde, _fingerprint = self.kunden_service.repository.hole(self._original_nr)
+        if kunde is None:
+            return
+        wert = not bool(kunde.get("archiviert"))
+        verb = "archivieren" if wert else "wiederherstellen"
+        if QMessageBox.question(self, "Kundenstatus",
+                                f"Kunden '{kunde.get('name')}' {verb}?") != QMessageBox.Yes:
+            return
+        try:
+            self.kunden_service.archivieren(self._original_nr, wert, self._loaded_version)
+        except (ValueError, DatensatzKonflikt) as exc:
+            return QMessageBox.warning(self, "Kunde nicht aktualisiert", str(exc))
+        self.neu()
+        self.refresh()
+
+    def _unternehmen_felder_fuellen(self, auswahl=None):
+        aktuelle_daten = self.e_unternehmen.currentData() if hasattr(self, "e_unternehmen") else None
+        self.e_unternehmen.blockSignals(True)
+        self.e_unternehmen.clear()
+        self.e_unternehmen.addItem("Alle Unternehmen", "__ALLE__")
+        profile = []
+        for profil in load_profiles():
+            name = kunden_scope.profilname(profil)
+            if name:
+                profile.append(name)
+        for name in sorted(set(profile), key=str.casefold):
+            self.e_unternehmen.addItem(name, name)
+        ziel = auswahl if auswahl is not None else aktuelle_daten
+        idx = self.e_unternehmen.findData(ziel)
+        if idx < 0 and ziel:
+            idx = self.e_unternehmen.findText(str(ziel))
+        if idx < 0:
+            idx = self.e_unternehmen.findData(self._aktives_unternehmen())
+        if idx < 0:
+            idx = 0 if self.e_unternehmen.count() else -1
+        if idx >= 0:
+            self.e_unternehmen.setCurrentIndex(idx)
+        self.e_unternehmen.blockSignals(False)
+
+    def _unternehmen_vorbelegen(self):
+        self._unternehmen_felder_fuellen(self._aktives_unternehmen())
+
+    def _kontakt_firma_nummer(self):
+        return self.e_kundennr.text().strip()
+
+    def _kontakte_anzeigen(self, *_):
+        if not hasattr(self, "kontakt_liste"):
+            return
+        nummer = self._kontakt_firma_nummer()
+        kontakte = [k for k in kontakt_store.laden()
+                    if str(k.get("firma_kundennr") or "").strip() == nummer]
+        suche = self.kontakt_suche.text().strip().casefold()
+        if suche:
+            kontakte = [kontakt for kontakt in kontakte if suche in " ".join(
+                str(kontakt.get(key, "")) for key in
+                ("name", "funktion", "email", "telefon", "anrede")).casefold()]
+        old_id = getattr(self, "_kontakt_id", None)
+        self.kontakt_liste.blockSignals(True)
+        self.kontakt_liste.clear()
+        current_row = -1
+        for kontakt in kontakte:
+            pos = str(kontakt.get("funktion") or "").strip()
+            subtitle = f" · {pos}" if pos else ""
+            meta = " · ".join([x for x in [kontakt.get("email", ""), kontakt.get("telefon", "")] if x])
+            label = f"{kontakt.get('name', '')}{subtitle}"
+            if meta:
+                label += f"\n{meta}"
+            row = QListWidgetItem(label)
+            row.setData(Qt.UserRole, kontakt.get("id"))
+            self.kontakt_liste.addItem(row)
+            if kontakt.get("id") == old_id:
+                current_row = self.kontakt_liste.count() - 1
+        self.kontakt_liste.blockSignals(False)
+        if current_row >= 0:
+            self.kontakt_liste.setCurrentRow(current_row)
+        else:
+            self.kontakt_neu()
+
+    def _kontakt_auswahl(self, item, *_):
+        if item is None:
+            return
+        kontakt = next((x for x in kontakt_store.laden()
+                        if x.get("id") == item.data(Qt.UserRole)), None)
+        if kontakt is None:
+            return
+        self._kontakt_id = kontakt["id"]
+        self.kontakt_name.setText(kontakt.get("name", ""))
+        self.kontakt_position.setText(kontakt.get("funktion", ""))
+        self.kontakt_email.setText(kontakt.get("email", ""))
+        self.kontakt_telefon.setText(kontakt.get("telefon", ""))
+        self.kontakt_anrede.setCurrentText(kontakt.get("anrede", ""))
+
+    def kontakt_neu_ribbon(self):
+        if self.typ_combo.currentText() != "Geschäft":
+            QMessageBox.information(self, "Ansprechpartner",
+                "Dieser Bereich ist für Geschäftskunden vorgesehen.")
+            return
+        if not self.detail_host.isVisible():
+            self.neu()
+        for i in range(self.detail_tabs.count()):
+            if self.detail_tabs.tabText(i) == "Ansprechpartner":
+                self.detail_tabs.setCurrentIndex(i)
+                break
+        self.kontakt_neu()
+        self.kontakt_name.setFocus()
+
+    def kontakt_neu(self):
+        self._kontakt_id = None
+        for edit in (self.kontakt_name, self.kontakt_position, self.kontakt_email, self.kontakt_telefon):
+            edit.clear()
+        self.kontakt_anrede.setCurrentIndex(0)
+        self.kontakt_liste.blockSignals(True)
+        self.kontakt_liste.clearSelection()
+        self.kontakt_liste.setCurrentRow(-1)
+        self.kontakt_liste.blockSignals(False)
+
+    def kontakt_speichern(self):
+        if not self._original_nr and not self.e_kundennr.text().strip():
+            QMessageBox.information(self, "Kontakt", "Bitte zuerst den Kunden speichern.")
+            return
+        name = self.kontakt_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Kontakt", "Bitte einen Kontaktnamen eingeben.")
+            return
+        kontakte = kontakt_store.laden()
+        original = next((x for x in kontakte if x.get("id") == self._kontakt_id), None)
+        nummer = self._kontakt_firma_nummer()
+        record = dict(original) if original else kontakt_store.neu(name, nummer)
+        record.update(name=name,
+                      firma_kundennr=nummer,
+                      funktion=self.kontakt_position.text().strip(),
+                      email=self.kontakt_email.text().strip(),
+                      telefon=self.kontakt_telefon.text().strip(),
+                      anrede=self.kontakt_anrede.currentText())
+        kontakte = [x for x in kontakte if x.get("id") != record.get("id")]
+        kontakte.append(record)
+        try:
+            kontakt_store.speichern(kontakte)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Kontakt", str(exc))
+            return
+        self._kontakt_id = record["id"]
+        self._kontakte_anzeigen()
+
+    def kontakt_loeschen(self):
+        if self._kontakt_id is None:
+            return
+        if QMessageBox.question(self, "Kontakt löschen",
+                                "Diesen Ansprechpartner wirklich entfernen?") != QMessageBox.Yes:
+            return
+        kontakte = [x for x in kontakt_store.laden() if x.get("id") != self._kontakt_id]
+        kontakt_store.speichern(kontakte)
+        self.kontakt_neu()
+        self._kontakte_anzeigen()
+
+    def _typ_changed(self, t):
+        """Native Register beachten die Regeln aus Einstellungen → Daten.
+
+        Bestandsregel (Geschäft) wird nur als Standard angeboten; nach dem
+        ersten Speichern im Daten-Designer ist sie vollständig überschreibbar.
+        Verborgene Register verlieren keine gespeicherten Daten.
+        """
+        from core.sichtbarkeitsregeln import registerregeln, sichtbar_wenn
+        from core.stammdaten_eigenschaften import laden
+        cfg = laden('kunden')
+        conditions = registerregeln(cfg, 'kunden')
+        values = {'kundentyp': t}
+        for attr, title in (('firmen_tab_index', 'Firma'),
+                            ('ansprechpartner_tab_index', 'Ansprechpartner')):
+            if not hasattr(self, attr):
+                continue
+            index = getattr(self, attr)
+            visible = sichtbar_wenn(conditions.get(title), values)
+            if not visible and self.detail_tabs.currentIndex() == index:
+                self.detail_tabs.setCurrentIndex(0)
+            self.detail_tabs.setTabVisible(index, visible)
+            self.tab_selector.setTabVisible(index, visible)
+        # Auch das bisherige Firmen-Steuerfeld lässt sich wie ein natives
+        # Systemfeld über eine eigene Anzeigebedingung konfigurieren.
+        system = (cfg.get('system_felder') or {}).get('ustid') or {}
+        condition = system.get('sichtbar_wenn',
+                              {'feld': 'kundentyp', 'werte': ['Geschäft']})
+        steuer_visible = sichtbar_wenn(condition, values)
+        self.lbl_ustid.setVisible(steuer_visible)
+        self.e_ustid.setVisible(steuer_visible)
+        self.b_ust.hide()  # Ribbon ist der einzige Aufrufweg
+
+    def _adresse_zeilen(self):
+        return adresszeilen(self.e_name2.text().strip(), self.e_strasse.text().strip(),
+                            self.e_plz.text().strip(), self.e_ort.text().strip(),
+                            self.land_combo.currentText().strip())
+
+    def _form_kunde(self):
+        return {"name": self.e_name.text().strip(),
+                "name2": self.e_name2.text().strip(),
+                "strasse": self.e_strasse.text().strip(),
+                "plz": self.e_plz.text().strip(),
+                "ort": self.e_ort.text().strip(),
+                "land": self.land_combo.currentText().strip(),
+                "anrede": self.anrede_combo.currentText(),
+                "ansprechpartner": self.e_ansprech.text().strip(),
+                "adresse_zeilen": self._adresse_zeilen(),
+                "email": self.e_email.text().strip(),
+                "telefon": self.e_telefon.text().strip(),
+                "ustid": self.e_ustid.text().strip(),
+                "notiz": self.t_notiz.toPlainText().strip(),
+                "notiz_eintraege": list(self._notiz_eintraege),
+                "logo_pfad": self._logo_pfad,
+                "dateien": [self.datei_liste.item(i).data(Qt.UserRole)
+                            for i in range(self.datei_liste.count())],
+                "kauf_auf_rechnung": self.cb_rechnung.isChecked(),
+                "sepa_mandat": self.cb_sepa.isChecked(),
+                "mandat_datei": self._mandat_datei,
+                "kundennr": self.e_kundennr.text().strip(),
+                "kundentyp": self.typ_combo.currentText(),
+                "unternehmen_profil": ("" if self.e_unternehmen.currentData() == "__ALLE__" else str(self.e_unternehmen.currentData() or self.e_unternehmen.currentText()).strip()),
+                "unternehmensuebergreifend": (self.e_unternehmen.currentData() == "__ALLE__"),
+                "archiviert": self._aktueller_archivstatus(),
+                "lieferadresse_abweichend": self.cb_lieferadresse.isChecked(),
+                "lieferadresse": self.e_lieferadresse.toPlainText().strip(),
+                "iban": self.e_iban.text().strip(),
+                "bic": self.e_bic.text().strip(),
+                "bankname": self.e_bankname.text().strip(),
+                "mandatsreferenz": self.e_mandatsreferenz.text().strip(),
+                "zahlungsziel": self._zahlungsziel_wert(),
+                "skonto": self._skonto_wert(),
+                "kreditlimit": self._kreditlimit_wert(),
+                "rabattgruppe": self.e_rabattgruppe.text().strip(),
+                "preisliste": self.e_preisliste.text().strip()}
+
+    def _aktueller_archivstatus(self):
+        return bool(getattr(self, "_archivstatus", False))
+
+    def _zahlungsziel_wert(self):
+        return int(kunden_scope.numerisch(self.e_zahlungsziel.currentText(), 14))
+
+    def _skonto_wert(self):
+        return kunden_scope.numerisch(self.e_skonto.text(), 0)
+
+    def _kreditlimit_wert(self):
+        return kunden_scope.numerisch(self.e_kreditlimit.text(), 0)
+
+
+    def _vorgaenge_anzeigen(self):
+        self.vorgaenge_tabelle.clear()
+        kundennr = self.e_kundennr.text().strip()
+        if not kundennr:
+            return
+        for r in getattr(self.app, "belege_records", []) or []:
+            emp = r.get("empfaenger") or {}
+            if emp.get("kundennr") != kundennr:
+                continue
+            betrag = r.get("gesamtbetrag") or 0
+            item = QTreeWidgetItem([
+                str(r.get("rechnungsnummer") or r.get("bestellnr") or ""),
+                str(r.get("typ") or ""), str(r.get("datum") or ""),
+                str(betrag), str(r.get("status") or "")])
+            item.setData(0, Qt.UserRole, r.get("id"))
+            self.vorgaenge_tabelle.addTopLevelItem(item)
+
+    def _vorgang_vorschau(self, item, _spalte):
+        """Doppelklick im Kunden-Reiter Vorgänge öffnet den Originalbeleg."""
+        rid = item.data(0, Qt.UserRole)
+        rec = next((r for r in getattr(self.app, 'belege_records', [])
+                    if r.get('id') == rid), None)
+        if rec is None:
+            QMessageBox.information(self, "Vorgang", "Dieser Beleg ist nicht mehr vorhanden.")
+            return
+        from ui.vorschau_dialog import VorschauDialog
+        VorschauDialog(self.app, rec, self).exec()
+
+    def _notizen_anzeigen(self):
+        self.notiz_historie.clear()
+        for entry in self._notiz_eintraege:
+            self.notiz_historie.addTopLevelItem(QTreeWidgetItem([
+                str(entry.get("datum") or ""), str(entry.get("benutzer") or ""),
+                str(entry.get("kategorie") or "Allgemein"), str(entry.get("text") or "")]))
+
+    def notiz_hinzufuegen(self):
+        text = self.t_notiz.toPlainText().strip()
+        if not text:
+            return
+        if not self._original_nr:
+            QMessageBox.information(self, "Notiz", "Bitte zuerst den Kunden speichern.")
+            return
+        self._notiz_eintraege.append({
+            "datum": datetime.now().strftime("%d.%m.%Y %H:%M"),
+            "kategorie": self.notiz_kategorie.currentText(),
+            "text": text,
+            "benutzer": str(getattr(getattr(self.app, "session", None), "benutzer", "") or "")})
+        self._notizen_anzeigen()
+        self.t_notiz.clear()
+        # Der neue Notizeintrag wird gespeichert, ohne einen alten Entwurf
+        # erneut als gerade erstellte Notiz zu präsentieren.
+        self.save_kunde()
+
+    # ====================================================== Aktionen
+    def neu(self):
+        self._original_nr = None
+        self._original_name = None
+        self._loaded_version = None
+        self._archivstatus = False
+        self._unternehmen_vorbelegen()
+        self.cb_lieferadresse.setChecked(False)
+        self.e_lieferadresse.clear()
+        self.e_iban.clear()
+        self.e_bic.clear()
+        self.e_mandatsreferenz.clear()
+        self.e_zahlungsziel.setCurrentText("14 Tage")
+        self.e_skonto.setText("0,00 %")
+        self.e_kreditlimit.setText("0,00 €")
+        self.e_rabattgruppe.clear()
+        self.e_preisliste.clear()
+        self.vorgaenge_tabelle.clear()
+        self._mandat_datei = None
+        self.e_bankname.clear()
+        for w in (self.e_kundennr, self.e_name, self.e_name2,
+                  self.e_strasse, self.e_plz, self.e_ort, self.e_ansprech,
+                  self.e_email, self.e_telefon, self.e_ustid):
+            w.clear()
+        self.land_combo.setCurrentText("Deutschland")
+        self.anrede_combo.setCurrentIndex(0)
+        self.typ_combo.setCurrentIndex(0)
+        self._typ_changed(self.typ_combo.currentText())
+        self.t_notiz.clear()
+        self._notiz_eintraege = []
+        self._notizen_anzeigen()
+        self.datei_liste.clear()
+        self._logo_pfad = ""
+        self._logo_anzeigen()
+        self.cb_rechnung.setChecked(False)
+        self.cb_sepa.setChecked(False)
+        self.lbl_mandat.setText("(keine Datei)")
+        # Neuer Kunde darf keine Eigenschaften des vorherigen erhalten.
+        self.eigenschaften.laden({})
+        self.firmen_eigenschaften.laden({})
+        self.kontakt_neu()
+        self._kontakte_anzeigen()
+        self.tree.clearSelection()
+        self._panel_auf()
+        self.detail_edit_mode.reset()
+        self.detail_edit_mode.set_editing(True)
+        self.detail_tabs.setCurrentIndex(0)
+        self._aktualisiere_bearbeitungsaktionen()
+        if self.isVisible() and self.detail_manager.separat():
+            self.detail_manager.oeffnen(force=True)
+        self.e_name.setFocus()
+
+    # Kompatibilität: falls anderer Code noch clear_form() aufruft
+    clear_form = neu
+
+    def save_kunde(self):
+        try:
+            eigene_werte = self.eigenschaften.werte()
+            firmenwerte = (self.firmen_eigenschaften.werte()
+                           if self.typ_combo.currentText() == "Geschäft" else None)
+        except ValueError as exc:
+            bereich = (self.firmen_eigenschaften if
+                       self.typ_combo.currentText() == "Geschäft" else self.eigenschaften)
+            self.detail_tabs.setCurrentWidget(bereich)
+            QMessageBox.warning(self, "Eigenschaften", str(exc))
+            return False
+        k = self._form_kunde()
+        if not k["name"]:
+            QMessageBox.information(self, "Kunde", "Bitte Empfänger-Namen eingeben.")
+            return False
+        if not k["unternehmen_profil"] and not self._original_nr and load_profiles():
+            QMessageBox.warning(self, "Unternehmenszuordnung",
+                "Bitte vor dem Anlegen ein Unternehmen auswählen.")
+            return False
+        # In der Service-Schicht werden Namensprüfung und Nummernvergabe
+        # zusammen mit dem gezielten SQLite-Write atomar ausgeführt.
+        k["formular_werte"] = eigene_werte
+        if firmenwerte is not None:
+            k["firmen_formular_werte"] = firmenwerte
+        try:
+            k = self.kunden_service.speichern(
+                k, original_nummer=self._original_nr,
+                erwartet=self._loaded_version)
+        except (ValueError, DatensatzKonflikt) as exc:
+            QMessageBox.warning(self, "Kunde nicht gespeichert", str(exc))
+            return False
+        self._loaded_version = _digest(k)
+        self._original_name = k["name"]
+        self._original_nr = k["kundennr"]
+        self.e_kundennr.setText(k["kundennr"])
+        self._typ_changed(self.typ_combo.currentText())
+        self._kontakte_anzeigen()
+        self._aktualisiere_bearbeitungsaktionen()
+        self.refresh()
+        self.detail_edit_mode.reset()
+        self.app.statusBar().showMessage(
+            f"Kunde '{k['name']}' gespeichert.", 4000)
+        return True
+
+    def delete_kunde(self):
+        # Niemals mit dem Namen aus einem noch ungespeicherten Entwurf
+        # einen fremden Datensatz löschen.
+        name = self._original_name
+        nr = self._original_nr
+        if not nr:
+            return
+        if QMessageBox.question(self, "Löschen",
+                                f"Kunde '{name}' löschen?") \
+                != QMessageBox.Yes:
+            return
+        try:
+            geloescht = self.kunden_service.loeschen(nr, self._loaded_version)
+        except (ValueError, DatensatzKonflikt) as exc:
+            return QMessageBox.warning(self, "Kunde nicht gelöscht", str(exc))
+        # Undo anbieten (Snapshot vor dem Löschen gesichert)
+        mgr = getattr(self.app, "undo_manager", None)
+        if mgr is not None and geloescht:
+            from core.undo import snapshot_kunde
+            mgr.push(*snapshot_kunde(geloescht))
+        self.neu()
+        self.refresh()
+
+    def _selected_kunde(self):
+        """Ausgewählten Kunden als dict (oder None) – z. B. für globale
+        Aktionen wie das SEPA-Mandat aus dem Ribbon."""
+        sel = self.tree.selectedItems()
+        if not sel:
+            return None
+        nr = sel[0].text(0)
+        records = load_kunden()
+        if nr:
+            return next((k for k in records if k.get("kundennr") == nr), None)
+        return next((k for k in records if k.get("name") == sel[0].text(1)), None)
+
+    def load_selected(self):
+        sel = self.tree.selectedItems()
+        if not sel:
+            return
+        nr = sel[0].text(0)
+        records = load_kunden()
+        if nr:
+            kunde = next((k for k in records if k.get("kundennr") == nr), None)
+        else:
+            kunde = next((k for k in records if k.get("name") == sel[0].text(1)), None)
+        if not kunde:
+            return
+        self._original_name = kunde.get("name")
+        self._original_nr = kunde.get("kundennr")
+        self._loaded_version = _digest(kunde)
+        self._archivstatus = bool(kunde.get("archiviert"))
+        auswahl = "__ALLE__" if kunde.get("unternehmensuebergreifend") else (kunde.get("unternehmen_profil") or "")
+        self._unternehmen_felder_fuellen(auswahl)
+        self.cb_lieferadresse.setChecked(bool(kunde.get("lieferadresse_abweichend")))
+        self.e_lieferadresse.setPlainText(kunde.get("lieferadresse") or "")
+        for widget, key in ((self.e_iban, "iban"), (self.e_bic, "bic"),
+                            (self.e_bankname, "bankname"),
+                            (self.e_mandatsreferenz, "mandatsreferenz"),
+                            (self.e_rabattgruppe, "rabattgruppe"),
+                            (self.e_preisliste, "preisliste")):
+            widget.setText(str(kunde.get(key) or ""))
+        self.e_zahlungsziel.setCurrentText(f"{int(kunden_scope.numerisch(kunde.get('zahlungsziel'), 14))} Tage")
+        self.e_skonto.setText(f"{kunden_scope.numerisch(kunde.get('skonto')):.2f}".replace('.', ',') + " %")
+        self.e_kreditlimit.setText(f"{kunden_scope.numerisch(kunde.get('kreditlimit')):.2f}".replace('.', ',') + " €")
+        self._mandat_datei = kunde.get("mandat_datei")
+        self.eigenschaften.laden(kunde.get("formular_werte"))
+        self.firmen_eigenschaften.laden(kunde.get("firmen_formular_werte"))
+        self.e_kundennr.setText(kunde.get("kundennr", ""))
+        self.typ_combo.setCurrentText(kunde.get("kundentyp", "Privat"))
+        self._typ_changed(self.typ_combo.currentText())
+        self._kontakte_anzeigen()
+        self.e_ustid.setText(kunde.get("ustid", ""))
+        self.e_name.setText(kunde.get("name", ""))
+        adresse = kunde
+        if (kunde.get("adresse_zeilen")
+                and not any(kunde.get(key) for key in ("name2", "strasse", "plz", "ort"))):
+            adresse = adressfelder(kunde["adresse_zeilen"], kunde)
+        self.e_name2.setText(adresse.get("name2", ""))
+        self.e_strasse.setText(adresse.get("strasse", ""))
+        self.e_plz.setText(adresse.get("plz", ""))
+        self.e_ort.setText(adresse.get("ort", ""))
+        self.land_combo.setCurrentText(adresse.get("land", "Deutschland"))
+        self.anrede_combo.setCurrentText(kunde.get("anrede", ""))
+        self.e_ansprech.setText(kunde.get("ansprechpartner", ""))
+        self.e_email.setText(kunde.get("email", ""))
+        self.e_telefon.setText(kunde.get("telefon", ""))
+        self._notiz_eintraege = list(kunde.get("notiz_eintraege") or [])
+        alt_notiz = str(kunde.get("notiz") or "").strip()
+        if alt_notiz and not any(e.get("text") == alt_notiz
+                                  for e in self._notiz_eintraege):
+            self._notiz_eintraege.insert(0, {
+                "datum": "Altbestand", "benutzer": "", "kategorie": "Allgemein",
+                "text": alt_notiz})
+        # Bestandsnotiz ist im Verlauf gesichert, nicht als ungespeicherter
+        # neuer Entwurf vorgespiegelt.
+        self.t_notiz.clear()
+        self._notizen_anzeigen()
+        self.datei_liste.clear()
+        self._logo_pfad = str(kunde.get("logo_pfad") or "")
+        self._logo_anzeigen()
+        for pfad in kunde.get("dateien", []):
+            it = QListWidgetItem(os.path.basename(pfad))
+            it.setData(Qt.UserRole, pfad)
+            self.datei_liste.addItem(it)
+        self.cb_rechnung.setChecked(bool(kunde.get("kauf_auf_rechnung")))
+        self.cb_sepa.setChecked(bool(kunde.get("sepa_mandat")))
+        self.lbl_mandat.setText(
+            os.path.basename(self._mandat_datei)
+            if self._mandat_datei else "(keine Datei)")
+        self._panel_auf()
+        self._vorgaenge_anzeigen()
+
+        self.detail_edit_mode.reset()
+        self._aktualisiere_bearbeitungsaktionen()
+
+    # ====================================================== USt-ID / Historie
+
+
+    def _ustid_pruefen(self):
+        """Prüfung über die offizielle VIES-REST-API der EU-Kommission."""
+        ustid = self.e_ustid.text().strip().replace(" ", "").upper()
+        if len(ustid) < 4 or not ustid[:2].isalpha():
+            return QMessageBox.warning(self, "USt-IdNr.",
+                                       "Format: Länderkürzel + Nummer, "
+                                       "z. B. DE123456789")
+        land, nummer = ustid[:2], ustid[2:]
+        try:
+            import json as _json
+            import urllib.request
+            url = ("https://ec.europa.eu/taxation_customs/vies/"
+                   f"rest-api/ms/{land}/vat/{nummer}")
+            with urllib.request.urlopen(url, timeout=10) as r:
+                daten = _json.load(r)
+            if daten.get("isValid") or daten.get("valid"):
+                name = daten.get("name") or "(Name nicht übermittelt)"
+                adresse = (daten.get("address") or "").strip()
+                QMessageBox.information(
+                    self, "USt-IdNr. gültig",
+                    f"{ustid} ist GÜLTIG.\n\nName: {name}"
+                    + (f"\nAdresse: {adresse}" if adresse else ""))
+            else:
+                QMessageBox.warning(self, "USt-IdNr.",
+                                    f"{ustid} ist laut VIES UNGÜLTIG.")
+        except Exception as exc:
+            QMessageBox.warning(self, "USt-IdNr.",
+                                f"Prüfung nicht möglich (offline?):\n{exc}")
+
+    def _historie(self):
+        name = self.e_name.text().strip() or self._original_name
+        nr = self.e_kundennr.text().strip()
+        if not name and not nr:
+            return QMessageBox.information(self, "Historie",
+                                           "Bitte Kunden auswählen.")
+        recs = [r for r in self.app.belege_records
+                if (nr and (r.get("empfaenger") or {}).get("kundennr") == nr)
+                or (not nr and name and (r.get("empfaenger") or {}).get("name")
+                    == name)]
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Historie – {name or nr}")
+        fit_to_screen(dlg, 860, 520, min_w=620, min_h=400)
+        v = QVBoxLayout(dlg)
+        umsatz = sum(r.get("bezahlter_betrag", 0) for r in recs
+                     if r.get("typ") not in ("Storno", "Bestellung"))
+        v.addWidget(QLabel(f"{len(recs)} Vorgänge – "
+                           f"Umsatz (bezahlt): {umsatz:.2f} EUR"))
+        tree = QTreeWidget()
+        tree.setColumnCount(6)
+        tree.setHeaderLabels(["Nummer", "Typ", "Datum", "Betrag",
+                              "Bezahlt", "Status"])
+        tree.setAlternatingRowColors(True)
+        tree.setSortingEnabled(True)
+        tree.setRootIsDecorated(False)
+        editable_columns(tree)
+        for r in recs:
+            it = QTreeWidgetItem([
+                r.get("rechnungsnummer", ""), r.get("typ", ""),
+                r.get("datum", ""), f"{r.get('gesamtbetrag', 0):.2f} EUR",
+                f"{r.get('bezahlter_betrag', 0):.2f} EUR",
+                r.get("status", "")])
+            it.setData(0, Qt.UserRole, r.get("id"))
+            tree.addTopLevelItem(it)
+        v.addWidget(tree, 1)
+
+        def _hist_beleg(item):
+            """Beleg anhand der gespeicherten ID frisch auflösen –
+            zwischenzeitlich gelöschte Belege melden sich."""
+            rid = item.data(0, Qt.UserRole)
+            return next((r for r in self.app.belege_records
+                         if r["id"] == rid), None)
+
+        def _hist_oeffnen(item, _col):
+            rec = _hist_beleg(item)
+            if not rec:
+                return QMessageBox.information(
+                    dlg, "Historie",
+                    "Dieser Beleg ist nicht mehr vorhanden "
+                    "(gelöscht).")
+            from ui.vorschau_dialog import VorschauDialog
+            VorschauDialog(self.app, rec, dlg).exec()
+
+        def _hist_in_uebersicht(item):
+            rec = _hist_beleg(item)
+            if not rec:
+                return QMessageBox.information(
+                    dlg, "Historie",
+                    "Dieser Beleg ist nicht mehr vorhanden "
+                    "(gelöscht) und kann nicht in der Übersicht "
+                    "angezeigt werden.")
+            self.app.tabs.setCurrentWidget(self.app.uebersicht_tab)
+            self.app.uebersicht_tab.refresh()
+            self.app.uebersicht_tab.beleg_vorauswaehlen(rec["id"])
+            dlg.accept()
+
+        tree.itemDoubleClicked.connect(_hist_oeffnen)
+        tree.setContextMenuPolicy(Qt.CustomContextMenu)
+
+        def _hist_menu(pos):
+            item = tree.itemAt(pos)
+            if not item:
+                return
+            from PySide6.QtWidgets import QMenu
+            menu = QMenu(tree)
+            act_ueb = menu.addAction("In Übersicht anzeigen")
+            act = menu.exec(tree.viewport().mapToGlobal(pos))
+            if act == act_ueb:
+                _hist_in_uebersicht(item)
+
+        tree.customContextMenuRequested.connect(_hist_menu)
+        b = QPushButton("Schließen")
+        b.clicked.connect(dlg.accept)
+        v.addWidget(b, alignment=Qt.AlignRight)
+        dlg.exec()
+
+    # ====================================================== Dateien
+    def _logo_anzeigen(self):
+        bild = QPixmap(self._logo_pfad) if self._logo_pfad and os.path.isfile(self._logo_pfad) else QPixmap()
+        self.logo_vorschau.setText("")
+        if not bild.isNull():
+            self.logo_vorschau.setPixmap(bild.scaled(
+                128, 104, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        else:
+            set_placeholder(self.logo_vorschau, "kunden_placeholder.svg")
+
+    def logo_waehlen(self):
+        if not self.e_name.text().strip():
+            QMessageBox.information(self, "Kundenlogo", "Bitte zuerst einen Kundennamen eingeben.")
+            return
+        pfad, _ = QFileDialog.getOpenFileName(
+            self, "Kundenlogo auswählen", "", "Bilder (*.png *.jpg *.jpeg *.webp)")
+        if not pfad:
+            return
+        unterordner = os.path.join(data_dir(), "kunden_dateien",
+                                  self.e_kundennr.text().strip() or "entwurf")
+        os.makedirs(unterordner, exist_ok=True)
+        import uuid
+        ziel = os.path.join(unterordner, "logo_" + uuid.uuid4().hex + os.path.splitext(pfad)[1])
+        shutil.copy2(pfad, ziel)
+        self._logo_pfad = ziel
+        self._logo_anzeigen()
+
+    def logo_entfernen(self):
+        # Datei bleibt als potentiell historisch referenzierter Anhang erhalten.
+        self._logo_pfad = ""
+        self._logo_anzeigen()
+
+    def _datei_aktionen_aktualisieren(self, *_):
+        vorhanden = bool(self.datei_liste.selectedItems())
+        self.b_datei_ansehen.setEnabled(vorhanden)
+        self.b_datei_loeschen.setEnabled(vorhanden)
+
+    def _datei_hinzufuegen(self):
+        if not self.e_name.text().strip():
+            return QMessageBox.information(self, "Dateien",
+                                           "Bitte zuerst Kunden anlegen/"
+                                           "auswählen.")
+        pfade, _ = QFileDialog.getOpenFileNames(
+            self, "Dateien anhängen", "", "Alle Dateien (*.*)")
+        if not pfade:
+            return
+        ziel_dir = os.path.join(
+            os.path.join(data_dir(), "kunden_dateien"),
+            self.e_kundennr.text().strip() or
+            self.e_name.text().strip().replace(" ", "_"))
+        os.makedirs(ziel_dir, exist_ok=True)
+        for p in pfade:
+            ziel = os.path.join(ziel_dir, os.path.basename(p))
+            # Niemals bestehende Kundendokumente mit gleichem Dateinamen
+            # überschreiben. Eine neue Datei bekommt einen eindeutigen Namen.
+            if os.path.exists(ziel):
+                import uuid
+                basis, ext = os.path.splitext(os.path.basename(p))
+                ziel = os.path.join(ziel_dir, f"{basis}_{uuid.uuid4().hex[:8]}{ext}")
+            try:
+                shutil.copy2(p, ziel)
+            except OSError as exc:
+                QMessageBox.warning(self, "Dateien", str(exc))
+                continue
+            it = QListWidgetItem(os.path.basename(ziel))
+            it.setData(Qt.UserRole, ziel)
+            self.datei_liste.addItem(it)
+        self._datei_aktionen_aktualisieren()
+
+    def _datei_entfernen(self):
+        # Verknüpfung lösen, Datei nicht unwiderruflich vom Laufwerk
+        # löschen (kann auch in alten Belegen referenziert sein).
+        for it in self.datei_liste.selectedItems():
+            self.datei_liste.takeItem(self.datei_liste.row(it))
+        self._datei_aktionen_aktualisieren()
+
+    def _datei_oeffnen(self):
+        sel = self.datei_liste.selectedItems()
+        if not sel:
+            return QMessageBox.information(self, "Dateien",
+                                           "Bitte Datei auswählen.")
+        pfad = sel[0].data(Qt.UserRole)
+        if pfad and os.path.exists(pfad):
+            self.app._open_file(pfad)
+        else:
+            QMessageBox.warning(self, "Dateien", "Datei nicht gefunden.")
+
+    # ====================================================== Mandat
+    def _pick_mandat(self):
+        name = self.e_name.text().strip()
+        if not name:
+            return QMessageBox.information(self, "Mandat",
+                                           "Bitte zuerst Namen eingeben.")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Unterschriebenes Mandat auswählen", "",
+            "PDF / Bilder (*.pdf *.png *.jpg *.jpeg)")
+        if not path:
+            return
+        self._mandat_datei = store_mandat_file(path, name)
+        self.lbl_mandat.setText(os.path.basename(self._mandat_datei))
+        self.cb_sepa.setChecked(True)
+
+    def _mandat_erstellen(self):
+        self.app._create_sepa_mandat(self._form_kunde())
+
+    def _open_mandat(self):
+        if self._mandat_datei and os.path.exists(self._mandat_datei):
+            self.app._open_file(self._mandat_datei)
+        else:
+            QMessageBox.information(self, "Mandat",
+                                    "Keine Mandat-Datei hinterlegt.")
+
+    # ====================================================== Liste
+    def refresh(self, *_):
+        q = self.e_search.text().strip().lower() \
+            if hasattr(self, "e_search") else ""
+        # Neuaufbau darf keine Selektionssignale auslösen: Das würde
+        # den gerade geöffneten Kundendetailbereich wieder schließen.
+        keep_nr = (self.e_kundennr.text().strip()
+                   if self._original_name and self.detail_host.isVisible()
+                   else "")
+        keep_name = self._original_name if keep_nr else ""
+        items = []
+        # Die aktive Firma und Filterwerte während dieses Durchlaufs nicht
+        # für jeden Kunden erneut aus der Navigation bzw. DB bestimmen.
+        firma = self._aktives_unternehmen()
+        firmenfilter = self.firmen_filter.currentData() or "aktuell"
+        archivfilter = self.archiv_filter.currentData() or "aktiv"
+        from core import storage as _storage
+        from ui.collection_snapshot import geladene_liste
+        kunden = geladene_liste(
+            self, '_kunden_such_snapshot', _storage.KUNDEN_PATH, load_kunden)
+        # Suchtexte nur bei aktiver Suche berechnen. Bei jedem Tastendruck
+        # bleiben sie fuer denselben SQLite-Lesesnapshot wiederverwendbar.
+        suchtexte = None
+        if q:
+            from ui.collection_snapshot import suchtexte_fuer_liste
+
+            def kundensuchtext(k):
+                return " ".join([
+                    k.get("name", ""), k.get("kundennr", ""),
+                    k.get("email", ""), k.get("telefon", ""),
+                    k.get("ansprechpartner", ""), k.get("ort", ""),
+                    k.get("ustid", ""),
+                    " ".join(k.get("adresse_zeilen", [])),
+                    " ".join(str(v) for v in
+                             (k.get("formular_werte") or {}).values())])
+
+            suchtexte = suchtexte_fuer_liste(
+                self, '_kunden_suchtexte', kunden, kundensuchtext)
+        for index, k in enumerate(kunden):
+            if not kunden_scope.sichtbar(
+                    k, firmenfilter, firma, archivfilter,
+                    self._typ_filter, "alle"):
+                continue
+            if q and q not in suchtexte[index]:
+                continue
+            items.append(QTreeWidgetItem([
+                k.get("kundennr", ""), k.get("name", ""),
+                k.get("strasse", "") or ", ".join(
+                    k.get("adresse_zeilen", [])[:1]),
+                k.get("plz", ""), k.get("ort", ""),
+                k.get("land", "Deutschland"), k.get("anrede", ""),
+                k.get("ansprechpartner", ""), k.get("email", ""),
+                k.get("telefon", ""), k.get("unternehmen_profil", ""),
+                ("Alle Unternehmen" if k.get("unternehmensuebergreifend") else (k.get("unternehmen_profil", "") or "—")),
+                "Archiviert" if k.get("archiviert") else "Aktiv"]))
+        ersetze_baumzeilen(self.tree, items,
+                           auswahl=keep_nr or keep_name or None,
+                           auswahl_spalte=0 if keep_nr else 1)
+        self.lbl_anzahl.setText(f"[{len(items)}]")
+        self._aktualisiere_bearbeitungsaktionen()

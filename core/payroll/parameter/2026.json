@@ -1,0 +1,162 @@
+{
+  "_meta": {
+    "jahr": 2026,
+    "titel": "Sozialversicherungs- und Steuerparameter 2026",
+    "hinweis": "Alle Werte aus offiziellen Quellen. Jede Angabe trägt eine Quelle (quelle) und ggf. den Gültigkeitszeitraum. Kein Ersatz für zertifizierte Lohnsoftware; Parameterdateien können für Folgejahre ergänzt werden.",
+    "quellen": [
+      "BMAS: Sozialversicherungsrechengrößen-Verordnung 2026 (bmas.de, in Kraft 01.01.2026)",
+      "TK/vdek: Beitragssätze und BBG 2026 (tk.de firmenkunden, vdek.com vertragspartner/arbeitgeber)",
+      "BMF: Programmablaufplan (PAP) Lohnsteuer 2026, Stand 2025-10-23, ITZBund (Konstanten identisch mit bmf-steuerrechner.de PAP 2026)",
+      "AOK/Minijob-Zentrale: Beiträge für Minijobs 2026 (aok.de fk/tools, minijob-zentrale.de)",
+      "Bundesanzeige: Bekanntmachung GSVBS/Faktor F 2026 (18.12.2025), Geringfuegigkeitsgrenze §8 Abs. 1a SGB IV (20.11.2025)",
+      "Deutsche Rentenversicherung: Rechengrößen 2026 (deutsche-rentenversicherung.de, 02.01.2026)"
+    ]
+  },
+  "bbg": {
+    "kv_pv_monat": 5812.50,
+    "kv_pv_jahr": 69750.0,
+    "rv_av_monat": 8450.0,
+    "rv_av_jahr": 101400.0,
+    "quelle": "BMAS SVRechengrößen-VO 2026; identisch mit PAP 2026 (BBGKVPV=69750, BBGRVALV=101400)"
+  },
+  "jae_grenze_pkv": {
+    "monat": 6450.0,
+    "jahr": 77400.0,
+    "quelle": "BMAS SVRechengrößen-VO 2026 (Versicherungspflichtgrenze §6 Abs. 6 SGB V)"
+  },
+  "bezugsgröße": {
+    "monat": 3955.0,
+    "jahr": 47460.0,
+    "quelle": "BMAS SVRechengrößen-VO 2026 / SVBezGrV 2026 (gesetze-im-internet.de)"
+  },
+  "beitragssaetze": {
+    "kv_allgemein": 14.60,
+    "kv_ermaessigt": 14.00,
+    "kv_an_anteil": 7.30,
+    "kv_ag_anteil": 7.30,
+    "kv_zusatz_durchschnitt": 2.90,
+    "rv_gesamt": 18.60,
+    "rv_an": 9.30,
+    "rv_ag": 9.30,
+    "rv_minijob_pauschal": 15.00,
+    "rv_minijob_an_anteil": 3.60,
+    "av_gesamt": 2.60,
+    "av_an": 1.30,
+    "av_ag": 1.30,
+    "pv_grundsatz_an": 1.80,
+    "pv_grundsatz_ag": 1.80,
+    "pv_zuschlag_kinderlose": 0.60,
+    "pv_abschlag_pro_kind": 0.25,
+    "pv_abschlag_max_kinder": 5,
+    "pv_sachsen_ag_anteil": 1.30,
+    "pv_sachsen_an_anteil_plus": 0.50,
+    "quelle": "TK/vdek Beitragssätze 2026; PV-Zuschlag/-Abschlag §55 SGB XI"
+  },
+  "minijob": {
+    "grenze_monat": 603.0,
+    "grenze_jahr": 7236.0,
+    "quelle": "Bundesanzeige 20.11.2025, §8 Abs. 1a SGB IV (Mindestlohn 13,90 € × 130/3 aufgerundet)",
+    "pauschal": {
+      "kv": 13.0,
+      "rv": 15.0,
+      "rv_an_anteil_befreit": 3.6,
+      "pauschsteuer": 2.0,
+      "insolvenzgeldumlage": 0.15,
+      "umlage_u1": 0.8,
+      "umlage_u2": 0.22,
+      "quelle": "AOK/Minijob-Zentrale 2026"
+    }
+  },
+  "midijob": {
+    "untergrenze": 603.01,
+    "obergrenze": 2000.0,
+    "gsvbs_prozent": 42.30,
+    "faktor_f": 0.6619,
+    "pauschalabgaben_prozent": 28.0,
+    "an_freistellung_wert": 2000.0,
+    "mindestbemessung_an_anteil": 170.0,
+    "quelle": "Bundesanzeige 18.12.2025 (GSVBS 42,3 %, F 0,6619); §20 Abs. 2a SGB IV Formel (lohn-info.de/gleitzone, DRV)",
+    "min_bemessung": 538.0,
+    "ag_faktor": {
+      "kv": 1.2512,
+      "pv": 1.2293,
+      "rv": 1.1812,
+      "av": 1.2512,
+      "quelle": "Geringfügigkeitsrichtlinien 2026 Anlage 2 (Faktoren für AG-Anteil, gerundet); exakte Werte werden aus Formel berechnet"
+    }
+  },
+  "umlagen": {
+    "u1": {
+      "grundlage": "Entgeltfortzahlung bei Krankheit",
+      "erstattungssatz_standard_prozent": 80.0,
+      "satz_standard": 2.1,
+      "saetze_nach_erstattung": [
+        {"erstattung": 80.0, "satz": 2.1},
+        {"erstattung": 70.0, "satz": 1.4},
+        {"erstattung": 60.0, "satz": 0.7}
+      ],
+      "hoehstentgelt_bezug": "bbg.kv_pv_monat",
+      "quelle": "TK Umlagen 2026 (2,1 % bei 80 % Erstattung); Zuordnung nach BAG-Urteil"
+    },
+    "u2": {
+      "grundlage": "Entgeltfortzahlung Mutterschaft/Elternzeit-Beeinträchtigung",
+      "satz": 0.44,
+      "hoehstentgelt_bezug": "bbg.kv_pv_monat",
+      "quelle": "TK/vdek Umlagen 2026 (0,44 %)"
+    },
+    "ugl": {
+      "grundlage": "Insolvenzgeldumlage",
+      "satz": 0.15,
+      "hoehstentgelt_bezug": "bbg.rv_av_monat",
+      "quelle": "TK/AOK 2026 (0,15 %, SGB III)"
+    }
+  },
+  "pap": {
+    "quelle": "BMF PAP 2026 Stand 2025-10-23 ITZBund; identisch MarcelLehmann/Lohnsteuer Lohnsteuer2026.java",
+    "grundfreibetrag": 12348.0,
+    "solzfrei_grundtarif": 20350.0,
+    "w1stkl5": 14071.0,
+    "w2stkl5": 34939.0,
+    "w3stkl5": 222260.0,
+    "arbeitnehmer_pauschbetrag": 1230.0,
+    "sonderausgaben_pauschbetrag": 36.0,
+    "efa_alleinerziehend": 4260.0,
+    "kfb_pro_kind_stkl123": 9756.0,
+    "kfb_pro_kind_stkl4": 4878.0,
+    "anp_versorgung_102": 102.0,
+    "anp_1230": 1230.0,
+    "vsp_hb_stkl3": 3000.0,
+    "vsp_hb_sonst": 1900.0,
+    "rv_an_satz": 0.093,
+    "av_an_satz": 0.013,
+    "kv_an_grundanteil": 0.07,
+    "pv_an_grundsatz": 0.018,
+    "pv_an_sachsen": 0.023,
+    "pv_zuschlag_kinderlose": 0.006,
+    "pv_abschlag_kind_faktor": 0.0025,
+    "tarif": {
+      "zone1_ende": 17800.0,
+      "zone2_start_basis": 17799.0,
+      "zone2_ende": 69879.0,
+      "zone3_ende": 277826.0,
+      "zone1_y_faktor": 914.51,
+      "zone1_y_addend": 1400.0,
+      "zone2_y_faktor": 173.1,
+      "zone2_y_addend": 2397.0,
+      "zone2_st_addend": 1034.87,
+      "zone3_mult": 0.42,
+      "zone3_sub": 11135.63,
+      "zone4_mult": 0.45,
+      "zone4_sub": 19470.38
+    }
+  },
+  "lohnsteuer_2025_hinweis": {
+    "grundfreibetrag": 12096.0,
+    "bbg_kv_pv": 66150.0,
+    "bbg_rv": 96600.0,
+    "solzfrei": 19950.0,
+    "w1stkl5": 13785.0,
+    "w2stkl5": 34240.0,
+    "hinweis": "Historischer Anker 2025 (PAP 2025); für Rückrechnungen kann eine 2025.json ergänzt werden."
+  }
+}

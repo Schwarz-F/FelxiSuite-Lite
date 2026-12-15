@@ -1,0 +1,192 @@
+"""PDF-Vorschau für Dokumentvorlagen (ohne Qt-Abhängigkeiten).
+
+Word-Vorschauen werden *vor* dem zeitaufwendigen Füllen/Word-Export
+anhand aller Eingaben und der aktuellen Vorlagendatei gecacht.
+"""
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+_CACHE_VERSION = 2
+_CACHE_MAX = 100
+
+
+def vorschau_schluessel(auftrag):
+    """Stabiler Schlüssel. Vorlagenänderungen invalidieren stets den Cache."""
+    if auftrag.get("engine") == "reportlab":
+        return None  # globaler reportlab-Zustand; vorsichtshalber nicht cachen
+    vorlage = auftrag.get("vorlage")
+    if not vorlage or not os.path.isfile(vorlage):
+        return None
+    try:
+        h = hashlib.sha256(b"sortware-vorschau-v2")
+        h.update(str(_CACHE_VERSION).encode("ascii"))
+        with open(vorlage, "rb") as fh:
+            for block in iter(lambda: fh.read(128 * 1024), b""):
+                h.update(block)
+        # Nicht nur das DOCX-Ergebnis: der Cache vermeidet den teuren
+        # python-docx-Füllprozess komplett, wenn nichts verändert wurde.
+        beleg_daten = {k: v for k, v in auftrag.items() if k != "vorlage"}
+        h.update(json.dumps(beleg_daten, sort_keys=True, ensure_ascii=False,
+                            default=str).encode("utf-8"))
+        return h.hexdigest()
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _cache_pfad(key):
+    return os.path.join(tempfile.gettempdir(), "felxisuite-vorlagen-preview",
+                        key + ".pdf")
+
+
+def _cache_aktualisieren(quelle, ziel):
+    """Sichtbar atomar veröffentlichen; Fehler dürfen Preview nie verhindern."""
+    if not os.path.isfile(quelle) or os.path.getsize(quelle) < 100:
+        return
+    try:
+        os.makedirs(os.path.dirname(ziel), exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=os.path.dirname(ziel), suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as out, open(quelle, "rb") as inp:
+                shutil.copyfileobj(inp, out)
+            os.replace(temp, ziel)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        liste = []
+        for entry in os.scandir(os.path.dirname(ziel)):
+            if entry.name.endswith(".pdf"):
+                liste.append((entry.stat().st_mtime_ns, entry.path))
+        if len(liste) > _CACHE_MAX:
+            for _, datei in sorted(liste)[:-_CACHE_MAX]:
+                try:
+                    os.unlink(datei)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _demo_record(auftrag):
+    """Demo-Beleg für die Vorlagen-Vorschau (Werte decken alle
+    Platzhalter-Varianten der System-Vorlagen ab)."""
+    firma = auftrag["firma"]
+    empf = auftrag["empfaenger"]
+    items = auftrag["items"]
+    nr = auftrag["meta"].get("nummer", "X-000001")
+    demo = {"typ": auftrag["titel"], "rechnungsnummer": nr,
+            "datum": datetime.now().strftime("%Y-%m-%d"),
+            "empfaenger": empf, "items": items,
+            "gesamtbetrag": sum(i["menge"] * i["preis"] for i in items),
+            "zahlung": {"methoden": ["Überweisung"],
+                        "konten": firma.get("konten") or []},
+            "firma_snapshot": {"name": firma.get("name", "")},
+            "anrede": "Sehr geehrte Damen und Herren",
+            "lieferung": {"datum": "01.10.2026",
+                          "methode": "Paketversand",
+                          "tracking": "DEMO-123456"},
+            "abo": {"intervall": "monatlich", "abrechnung_tag": 1},
+            "spendenquittung": True,
+            "dokumente": [{"typ": "Rechnung",
+                           "rechnungsnummer": "R-000042"}],
+            "verlauf": [{"zeit": "01.10.2026 09:12",
+                         "text": "Bestellung erstellt"}],
+            "abbruch_grund": "Kunde zurückgetreten"}
+    if auftrag.get("name") == "reisekostenabrechnung":
+        from core.formular_schema import beispiel_reisekosten, form_werte
+        _, felder = beispiel_reisekosten()
+        werte = form_werte(felder, {
+            "reise.beginn_datum": "07.10.2026",
+            "reise.beginn_uhrzeit": "08:30",
+            "reise.ende_datum": "09.10.2026",
+            "reise.ende_uhrzeit": "18:00",
+            "reise.ziel": "Berlin",
+            "reise.zweck": "Projektbesprechung",
+            "reise.kosten.fahrt": "85,40",
+            "reise.kosten.uebernachtung": "220,00",
+            "reise.kosten.verpflegung": "56,00",
+        })
+        werte.update({
+            "mitarbeiter.name": "Erika Muster",
+            "mitarbeiter.personalnummer": "M-1007",
+            "mitarbeiter.abteilung": "Vertrieb",
+        })
+        demo["formular_werte"] = werte
+    return demo
+
+
+def _vorlage_pdf_erzeugen_uncached(auftrag, ziel_pdf, app=None):
+    """Vorlage füllen + in PDF konvertieren (blockierend).
+
+    Headless-testbar: nimmt den Auftrag aus
+    DesignVorlagenPanel._vorlage_render_auftrag (oder ein gleich
+    aufgebautes Dict) und schreibt ziel_pdf. Rückgabe: ziel_pdf oder
+    None (Konvertierung nicht verfügbar).
+
+    engine 'reportlab': dieselbe Vorlagen-Weiche wie der spätere
+    Beleg-Export (documents.dispatcher.reportlab_vorlage) — die
+    Beispiel-PDFs laufen damit über GENAU die Builder, die dieser Typ
+    später auch benutzt, statt pauschal über den A4-Block."""
+    rec = _demo_record(auftrag)
+    if auftrag.get("engine") == "reportlab":
+        from pdfs import a4
+        from documents.dispatcher import reportlab_vorlage
+        meta = dict(auftrag["meta"])
+        alt = dict(a4.DESIGN)
+        a4.DESIGN.clear()
+        a4.DESIGN.update(auftrag.get("design") or {})
+        try:
+            reportlab_vorlage(
+                ziel_pdf, auftrag.get("name") or "standard",
+                auftrag["firma"], auftrag.get("empfaenger") or {},
+                meta, auftrag.get("items") or [],
+                auftrag.get("footer", "") or "",
+                app=app, rec=rec)
+        finally:
+            a4.DESIGN.clear()
+            a4.DESIGN.update(alt)
+        return ziel_pdf
+
+    from documents.fill import fuelle_docx
+    from services.docx2pdf import konvertiere
+    docx = str(ziel_pdf) + ".vorlage.docx"
+    try:
+        fuelle_docx(auftrag["vorlage"], docx, rec, auftrag["firma"],
+                    auftrag["meta"],
+                    footer_notes="",
+                    global_footer=auftrag.get("footer", ""),
+                    design=auftrag.get("design"))
+        if not konvertiere(docx, ziel_pdf):
+            return None
+        return ziel_pdf
+    finally:
+        try:
+            os.remove(docx)
+        except OSError:
+            pass
+
+
+def _vorlage_pdf_erzeugen(auftrag, ziel_pdf, app=None):
+    """Word-Vorschau wiederverwenden, wenn Vorlage und Belegdaten identisch sind.
+
+    Eine geänderte Word-Datei erzeugt automatisch einen neuen Cache-Key.
+    """
+    key = vorschau_schluessel(auftrag)
+    if key:
+        cache = _cache_pfad(key)
+        if os.path.isfile(cache) and os.path.getsize(cache) >= 100:
+            try:
+                shutil.copyfile(cache, ziel_pdf)
+                return ziel_pdf
+            except OSError:
+                pass
+    pdf = _vorlage_pdf_erzeugen_uncached(auftrag, ziel_pdf, app)
+    if pdf and key:
+        _cache_aktualisieren(pdf, _cache_pfad(key))
+    return pdf
+
+

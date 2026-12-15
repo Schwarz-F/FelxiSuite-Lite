@@ -1,0 +1,112 @@
+"""Dynamische Freigaberegeln für Stammdaten ohne Datensatzduplikate.
+
+Eine Ja/Nein-Eigenschaft im Quellbereich kann Datensätze zusätzlich in
+anderen Stammdatenbereichen ALS REFERENZ auswählbar machen. Gemappte Werte
+werden beim Lesen aus der Quelle erzeugt; die Ursprungsdaten bleiben an
+einer Stelle. Das ist bewusst kein Hintergrundsync kopierter Datensätze.
+"""
+import re
+
+_KEY = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_]{0,79}$')
+_VERBOTEN = {'id', 'version', 'kundennr', 'artikelnr', 'persnr',
+              'quelle_firma', 'quelle_bereich', 'quelle_id'}
+# Ohne separate Sichtberechtigungsprüfung keine unkontrollierte
+# Freigabe hochsensibler Daten zwischen Stammdatenbereichen.
+_VERTRAULICHE_QUELLEN = {'passwort', 'password', 'passwort_hash', 'token',
+                        'steuer_id', 'sv_nr', 'iban', 'bic', 'bankname',
+                        'geburtsdatum', 'konten', 'kreditkarte', 'login'}
+
+
+def pruefe_mapping(mapping):
+    if not isinstance(mapping, dict) or len(mapping) > 25:
+        raise ValueError('Ungültige Feldzuordnung')
+    for quelle, ziel in mapping.items():
+        if not isinstance(quelle, str) or not isinstance(ziel, str) or not _KEY.fullmatch(quelle) or not _KEY.fullmatch(ziel) or ziel in _VERBOTEN or quelle in _VERTRAULICHE_QUELLEN:
+            raise ValueError('Ungültige oder geschützte Zielspalte in Feldzuordnung')
+    return dict(mapping)
+
+
+def _quelle_laden(bereich):
+    from core import storage
+    if bereich == 'firmen': return storage.load_profiles()
+    if bereich == 'kunden': return storage.load_kunden()
+    if bereich == 'artikel': return storage.load_artikelstamm()
+    if bereich == 'personal':
+        from core.payroll.daten import load_mitarbeiter
+        return load_mitarbeiter()
+    if bereich == 'lieferanten':
+        # Nicht load_lieferanten() verwenden: Diese ruft selbst den
+        # Freigabedienst auf. Nur ursprüngliche Lieferanten sind Quelle.
+        return storage._load(storage.LIEFERANTEN_PATH, 'lieferanten')
+    from core.stammdaten_bereiche import datensaetze
+    return datensaetze(bereich)
+
+
+def _ursprung_id(bereich, rec):
+    feld = {'firmen': 'profil_name', 'kunden': 'kundennr',
+            'artikel': 'artikelnr', 'personal': 'persnr',
+            'lieferanten': 'lieferantennr'}.get(bereich, 'id')
+    return str(rec.get('id') or rec.get(feld) or '')
+
+
+def _wert(rec, key):
+    return rec.get(key, (rec.get('formular_werte') or {}).get(key))
+
+
+def _aktiv(value):
+    if isinstance(value, str):
+        return value.strip().casefold() not in ('', '0', 'false', 'nein', 'no', 'off', 'aus')
+    return bool(value)
+
+
+def virtuelle_datensaetze(ziel, *, vorhanden=()):
+    """Gültige referenzierte Datensätze für einen Zielbereich.
+
+    Keine Schreiboperation und kein zweiter persistierter Datensatz.
+    """
+    from core.stammdaten_bereiche import alle
+    from core.stammdaten_eigenschaften import laden
+    from core.stammdaten_feldkatalog import editor_konfiguration
+    belegte_ids = {str(x.get('id')) for x in vorhanden if isinstance(x, dict)}
+    ergebnis = []
+    for quellbereich, _name in alle():
+        if quellbereich == ziel:
+            continue
+        cfg = editor_konfiguration(quellbereich, laden(quellbereich))
+        regel_felder = [(f['key'], f['freigabe']) for f in cfg.get('felder', [])
+                        if f.get('typ') == 'Ja/Nein' and isinstance(f.get('freigabe'), dict)
+                        and f['freigabe'].get('ziel') == ziel]
+        if not regel_felder:
+            continue
+        for rec in _quelle_laden(quellbereich):
+            if not isinstance(rec, dict):
+                continue
+            ursprung = _ursprung_id(quellbereich, rec)
+            if not ursprung:
+                continue
+            ident = ('firma:' if quellbereich == 'firmen' else quellbereich + ':') + ursprung
+            if ident in belegte_ids:
+                continue
+            for key, regel in regel_felder:
+                if not _aktiv(_wert(rec, key)):
+                    continue
+                mapping = pruefe_mapping(regel.get('zuordnungen', {}))
+                mapped = {dst: _wert(rec, src) for src, dst in mapping.items()}
+                titel = str(rec.get('name') or rec.get('profil_name') or
+                    (rec.get('formular_werte') or {}).get('name') or ursprung)
+                result = {'id': ident, 'name': titel, 'status': 'Aktiv',
+                          'quelle_bereich': quellbereich, 'quelle_id': ursprung,
+                          'formular_werte': dict(mapped)}
+                result.update(mapped)
+                if quellbereich == 'firmen':
+                    anschrift=rec.get('adresse_zeilen') or []
+                    result.update(quelle_firma=ursprung,
+                        firmenprofil=rec.get('profil_name', ''),
+                        lieferantennr='F-'+ursprung[:10],
+                        strasse=(anschrift[0] if isinstance(anschrift, list) and anschrift else ''),
+                        telefon=mapped.get('telefon', rec.get('telefon','')),
+                        email=mapped.get('email',rec.get('email','')))
+                ergebnis.append(result)
+                belegte_ids.add(ident)
+                break
+    return ergebnis

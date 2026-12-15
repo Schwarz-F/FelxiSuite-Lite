@@ -1,0 +1,138 @@
+"""ReportLab-Gegenstücke werden ausschließlich aus den echten Word-Layouts abgeleitet."""
+from .vendor.sortware_library import _lock, _write_atomic
+
+VORLAGEN = {"Rechnung": "Rechnung",
+            "Angebot": "Angebot", "Lieferschein": "Lieferschein"}
+
+
+def systemvorlage(dokumenttyp, design=None):
+    from services.docx_reportlab_import import docx_als_spec
+    from documents.layouts import word_template_path, KNOWN_VORLAGEN
+    key={"Rechnung":"rechnung_kompakt","Angebot":"angebot","Lieferschein":"lieferschein"}.get(dokumenttyp,dokumenttyp)
+    source=word_template_path(key)
+    if not source: raise ValueError("Word-Systemvorlage nicht gefunden: "+str(key))
+    title = KNOWN_VORLAGEN.get(key, key)
+    from .standard_layout import ist_systemquelle, kompakter_systemstil
+    spec = docx_als_spec(source, "Word-Gegenstück – " + title)
+    return kompakter_systemstil(spec, key) if ist_systemquelle(source, key) else spec
+
+
+def vorlage_in_bibliothek_uebernehmen(bibliothek, dokumenttyp, unternehmen="", *, design=None, eigentuemer=""):
+    spec=systemvorlage(dokumenttyp,design)
+    return bibliothek.anlegen(spec["name"],dokumenttyp=dokumenttyp,spec=spec,eigentuemer=eigentuemer)
+
+
+def alle_systemvorlagen_sichern(bibliothek):
+    """Jede Word-Vorlage einmal ableiten, unveränderte Ableitungen aktualisieren.
+
+    Frühere generische Systemkopien werden archiviert. Bearbeitete Versionen
+    und eigene Vorlagen bleiben erhalten; das Archiv ist wiederherstellbar.
+    """
+    from documents.layouts import registrierte_vorlagen, word_template_path
+    from services.docx_reportlab_import import VERSION
+    import hashlib
+    from pathlib import Path
+    bibliothek.konvertierungsfehler = {}
+    entries=bibliothek.liste(include_archived=True)
+    legacy=[]
+    for meta in entries:
+        if meta.get("archiviert") or meta.get("word_counterpart"): continue
+        generated = bool(meta.get("system_key"))
+        if not generated and meta.get("name") in (
+                "Rechnung – Sortware-Systemlayout", "Angebot – Sortware-Systemlayout", "Lieferschein – Sortware-Systemlayout"):
+            old_spec = bibliothek.hole(meta["id"])["spec"]
+            generated = "sw_company" in old_spec.get("styles", {}) and not old_spec.get("word_import")
+        if generated and int(meta.get("revision",1))==1:
+            bibliothek.archivieren(meta["id"])
+            legacy.append(meta["id"])
+    if legacy:
+        for mapping_key,ident in bibliothek.zuordnungen().items():
+            if ident in legacy:
+                typ=mapping_key.split("\n",1)[0]
+                bibliothek.zuordnen(None,typ)
+    existing={x.get("word_counterpart"):x for x in entries if x.get("word_counterpart") and not x.get("archiviert")}
+    result=[]
+    for key,title in registrierte_vorlagen("word").items():
+        fingerprint=hashlib.sha256(Path(word_template_path(key)).read_bytes()).hexdigest()
+        meta=existing.get(key)
+        if meta and meta.get("word_hash")==fingerprint and meta.get("converter_version")==VERSION:
+            # One-time, non-destructive upgrade of unedited system templates.
+            # Editable user versions are never silently rewritten.
+            if (key in ('rechnung_kompakt', 'standard') and
+                    int(meta.get('revision', 1)) <= int(meta.get('generated_revision', 1))):
+                from .document_output import _girocode_im_layout
+                old_spec = bibliothek.hole(meta['id'])['spec']
+                updated = _girocode_im_layout(old_spec, '')
+                if updated != old_spec:
+                    meta = bibliothek.speichern(meta['id'], updated,
+                                               erwartet=meta['revision'])
+                    with _lock(bibliothek.root):
+                        catalog = bibliothek._catalog()
+                        meta['generated_revision'] = meta['revision']
+                        catalog['vorlagen'][meta['id']].update(meta)
+                        _write_atomic(bibliothek.root / 'katalog.json', catalog)
+            result.append(meta); continue
+        # Eine bearbeitete Ableitung nicht still überschreiben.
+        if meta and int(meta.get("revision",1)) > int(meta.get("generated_revision", 1)):
+            result.append(meta); continue
+        try:
+            spec = systemvorlage(key)
+        except (ValueError, OSError) as exc:
+            bibliothek.konvertierungsfehler[key] = str(exc)
+            continue
+        if meta:
+            meta=bibliothek.speichern(meta["id"],spec,erwartet=meta["revision"])
+        else:
+            meta=bibliothek.anlegen(spec["name"],dokumenttyp=key,spec=spec)
+        with _lock(bibliothek.root):
+            catalog=bibliothek._catalog()
+            meta.update(word_counterpart=key, word_hash=fingerprint, converter_version=VERSION,
+                        generated_revision=meta["revision"])
+            catalog["vorlagen"][meta["id"]].update(meta)
+            _write_atomic(bibliothek.root/"katalog.json",catalog)
+        result.append(meta)
+    compact = next((meta["id"] for meta in result if meta.get("word_counterpart") == "rechnung_kompakt"), None)
+    old_invoice = existing.get("standard")
+    if compact and old_invoice and old_invoice.get("revision", 1) <= old_invoice.get("generated_revision", 1):
+        with _lock(bibliothek.root):
+            mappings = bibliothek.zuordnungen()
+            updated = {key: (compact if key.split("\n", 1)[0] == "Rechnung"
+                       and ident == old_invoice["id"] else ident) for key, ident in mappings.items()}
+            if updated != mappings:
+                _write_atomic(bibliothek.root / "zuordnungen.json", updated)
+    # Zusätzlich ein echtes DIN-Brief-Layout anbieten. Bereits selbst
+    # bearbeitete Vorlagen niemals überschreiben.
+    if not any(e.get('name') == 'DIN 5008 – Brief mit Fenster (Form B)'
+               and not e.get('archiviert') for e in bibliothek.liste(include_archived=True)):
+        try:
+            spec = brief_din5008_vorlage()
+            result.append(bibliothek.anlegen(spec['name'], dokumenttyp='brief', spec=spec))
+        except (OSError, ValueError) as exc:
+            bibliothek.konvertierungsfehler['din5008'] = str(exc)
+    return result
+
+
+def brief_din5008_vorlage():
+    """Native DIN-window-letter designer preset, available in the palette.
+
+    No conversion from Word tables is used here because their flow heights
+    cannot accurately express the physical position of an envelope window.
+    """
+    from .vendor.sortware_library import blank_spec
+    spec = blank_spec('DIN 5008 – Brief mit Fenster (Form B)')
+    spec['page']['margins'] = {'top':'105mm', 'right':'20mm',
+                               'bottom':'20mm', 'left':'25mm'}
+    spec['decorations']['first'].append({
+        'id':'din5008_empfaenger', 'type':'din_address', 'children':[],
+        'props': {'form':'B', 'sender':'{{firma.name}} · {{firma.adresse}}',
+                  'recipient_name':'{{kunde.name}}',
+                  'recipient_address':'{{kunde.adresse}}', 'showGuide':False}})
+    spec['story'] = [
+        {'id':'brief_title', 'type':'heading', 'props':{'text':'{{beleg.titel}}',
+                                                 'level':0},'children':[]},
+        {'id':'brief_body', 'type':'paragraph', 'props':{'text':'{{beleg.intro_text}}'},
+         'children':[]},
+        {'id':'brief_note', 'type':'paragraph', 'props':{'text':'{{beleg.bemerkung}}'},
+         'children':[]},
+    ]
+    return spec

@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReportLab Document Designer</title>
+<link rel="icon" type="image/png" href="/static/favicon.png">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<!-- ============================================================ Icons -->
+<svg class="icon-defs" aria-hidden="true">
+  <symbol id="i-logo" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v5h5"/><path d="M8.5 13h7M8.5 16.5h5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M4 9h10a5 5 0 0 1 0 10h-4"/><path d="M7.5 5.5L4 9l3.5 3.5"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M20 9H10a5 5 0 0 0 0 10h4"/><path d="M16.5 5.5L20 9l-3.5 3.5"/></symbol>
+  <symbol id="i-pdf" viewBox="0 0 24 24"><path d="M6 3h9l4 4v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v5h5"/><path d="M8.5 14h2a1.5 1.5 0 0 0 0-3h-2v6"/><path d="M13.5 17v-6h1.5a3 3 0 0 1 0 6z"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 8L4.5 12l4 4M15.5 8l4 4-4 4M13.5 5l-3 14"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5a1 1 0 0 1 1-1h5a2 2 0 0 1 2 2v13a2 2 0 0 0-2-2H5a1 1 0 0 1-1-1z"/><path d="M20 5a1 1 0 0 0-1-1h-5a2 2 0 0 0-2 2v13a2 2 0 0 1 2-2h5a1 1 0 0 0 1-1z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="15" cy="18" r="1.3"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-zoomin" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M15.5 15.5L20 20M11 8.5v5M8.5 11h5"/></symbol>
+  <symbol id="i-zoomout" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M15.5 15.5L20 20M8.5 11h5"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.7"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v10M8 10.5l4 4 4-4M4.5 19.5h15"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4.5M12 17.2v.3"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13.5l9 5 9-5"/></symbol>
+  <symbol id="i-new" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h4"/><path d="M12 11.5v5M9.5 14h5"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M3 8a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v1"/><path d="M3.2 9.2h17.1l-1.9 7a1 1 0 0 1-1 .8H5.6a1 1 0 0 1-1-.8z"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M4.5 4h11L20 8.5V19a1 1 0 0 1-1 1H5.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M8 4v5h7V4"/><path d="M8 14h8v6H8z"/></symbol>
+</svg>
+
+<!-- ========================================================== Topbar -->
+<header class="topbar">
+  <div class="brand">
+    <svg class="ico"><use href="#i-logo"></use></svg>
+    <span class="brand-text">ReportLab <b>Document Designer</b></span>
+  </div>
+
+  <input id="docName" class="docname" type="text" spellcheck="false"
+         title="Name des Dokuments" value="Ohne Namen">
+
+  <span class="divider"></span>
+
+  <div class="filebar">
+    <button class="btn ghost filebtn" id="btnNew"
+            title="Neues leeres Dokument anlegen">
+      <svg class="ico"><use href="#i-new"></use></svg><span class="lbl">Neu</span>
+    </button>
+    <button class="btn ghost filebtn" id="btnOpen"
+            title="Vorlage aus einer JSON-Datei öffnen (Strg+O)">
+      <svg class="ico"><use href="#i-open"></use></svg><span class="lbl">Öffnen</span>
+    </button>
+    <button class="btn secondary filebtn" id="btnSave"
+            title="Vorlage als JSON-Datei speichern (Strg+S)">
+      <svg class="ico"><use href="#i-save"></use></svg><span class="lbl">Speichern</span>
+    </button>
+  </div>
+
+  <span class="divider"></span>
+
+  <button class="btn ghost" id="btnExample">
+    <svg class="ico"><use href="#i-folder"></use></svg>Systemvorlagen
+  </button>
+  <button class="btn ghost" id="btnValidate">
+    <svg class="ico"><use href="#i-check"></use></svg>Prüfen
+  </button>
+
+  <span class="flex"></span>
+
+  <span class="divider"></span>
+  <button class="btn primary" id="btnRender" title="Fertiges ReportLab-PDF im Standardbrowser öffnen">
+    <svg class="ico"><use href="#i-eye"></use></svg>Vorschau
+  </button>
+</header>
+
+<!-- ======================================================== Workspace -->
+<main class="workspace">
+
+  <!-- --------------------------------------------------- linke Seite -->
+  <aside class="side left">
+    <nav class="tabs" data-group="left">
+      <button class="tab" data-pane="sortware" id="sortwareTab">Sortware-Daten</button>
+      <button class="tab active" data-pane="palette">Bausteine</button>
+      <button class="tab" data-pane="page">Seite</button>
+      <button class="tab" data-pane="styles">Stile</button>
+    </nav>
+
+    <section class="pane active" id="pane-palette">
+      <div class="pane-hint">Elemente in den Satzspiegel ziehen – jedes „Neue Seite“
+        eröffnet ein weiteres Blatt.</div>
+      <div id="palette"></div>
+    </section>
+
+    <section class="pane" id="pane-page">
+      <div class="form-section" id="formMeta"></div>
+      <div class="form-section" id="formPage"></div>
+      <div class="form-section" id="formBuild"></div>
+      <div class="form-section" id="formFonts"></div>
+      <div class="form-section" id="formDecoTabs"></div>
+    </section>
+
+    <section class="pane" id="pane-sortware">
+      <div class="pane-hint">Felder doppelklicken, um sie einzufügen. Die PDF-Vorschau
+      verwendet Beispieldaten; im echten Beleg erscheinen die tatsächlichen Werte.</div>
+      <div class="form-section" id="sortwareNewFields">
+        <h3>Eigenes Dokumentfeld anlegen</h3>
+        <div class="pane-hint">Feld-ID festlegen, ohne Platzhalter-Code eingeben zu müssen.
+          Die Sortware-Dokumenttypen erkennen diese Felder automatisch.</div>
+        <input class="input" id="swFieldId" placeholder="z. B. unterschrift oder projektnummer" maxlength="80"/>
+        <div class="row gap" style="margin-top:6px">
+          <button class="btn secondary small" type="button" id="swAddText">+ Textfeld</button>
+          <button class="btn secondary small" type="button" id="swAddImage">+ Bildfeld</button>
+        </div>
+      </div>
+      <div id="sortwareFields"></div>
+      <div class="pane-hint">Dynamische Positionstabelle: Baustein „Tabelle“ einfügen,
+      dann unter Eigenschaften → Sortware-Daten „Belegpositionen“ wählen.</div>
+    </section>
+
+    <section class="pane" id="pane-styles">
+      <div class="row gap">
+        <button class="btn secondary small" id="btnAddStyle">
+          <svg class="ico"><use href="#i-plus"></use></svg>Neuer Stil
+        </button>
+        <span class="flex"></span>
+        <select id="stylePicker" class="input"></select>
+      </div>
+      <div id="styleEditor"></div>
+    </section>
+  </aside>
+
+  <div class="splitter" data-side="left"
+       title="Ziehen: linke Seite anpassen · Doppelklick: Standardbreite"></div>
+
+  <!-- ------------------------------------------------------ Mitte -->
+  <section class="center">
+    <div class="canvasbar">
+      <span class="chip" id="chipPage">A4 · 595 × 842 pt</span>
+      <span class="chip output-coordinate-chip" id="chipCoords" hidden aria-live="off"></span>
+      <button class="chip" id="chipZoom" type="button"
+              title="Anzeigemaßstab · Klick setzt 100 % (1 px = 1 pt)">100 %</button>
+      <button class="btn ghost icon" id="btnZoomOut" title="Verkleinern – auch mit Strg + Mausrad">
+        <svg class="ico"><use href="#i-zoomout"></use></svg>
+      </button>
+      <button class="btn ghost icon" id="btnZoomIn" title="Vergrößern – auch mit Strg + Mausrad">
+        <svg class="ico"><use href="#i-zoomin"></use></svg>
+      </button>
+      <span class="flex"></span>
+      <button class="btn ghost small" id="btnDecoToggle">
+        <svg class="ico"><use href="#i-layers"></use></svg>Dekoration
+      </button>
+      <button class="btn ghost small" id="btnBoundToggle">
+        <svg class="ico"><use href="#i-eye"></use></svg>Ränder
+      </button>
+    </div>
+
+    <div class="canvas" id="canvas">
+      <div class="stack" id="stack"></div>
+    </div>
+  </section>
+
+  <div class="splitter" data-side="right"
+       title="Ziehen: rechte Seite anpassen · Doppelklick: Standardbreite"></div>
+
+  <!-- --------------------------------------------------- rechte Seite -->
+  <aside class="side right">
+    <nav class="tabs" data-group="right">
+      <button class="tab active" data-pane="props">Eigenschaften</button>
+      <button class="tab" data-pane="problems">Befunde</button>
+    </nav>
+
+    <section class="pane active" id="pane-props">
+      <div id="propsEmpty" class="empty">
+        <svg class="ico big"><use href="#i-grip"></use></svg>
+        <p>Element im Satzspiegel auswählen,<br>dann hier bearbeiten.</p>
+      </div>
+      <div id="propsForm" hidden></div>
+    </section>
+
+    <section class="pane" id="pane-preview" hidden>
+      <div class="row gap pad">
+        <button class="btn primary small" id="btnPreview">
+          <svg class="ico"><use href="#i-pdf"></use></svg>Vorschau bauen
+        </button>
+        <span class="flex"></span>
+        <span class="meta" id="previewMeta">noch nicht erzeugt</span>
+      </div>
+      <!-- pdf.js rendert die Seiten selbst – QtWebEngine (Desktop-Shell) und
+           Electron besitzen keinen eingebauten PDF-Betrachter. -->
+      <div id="previewPages" class="preview pages" hidden></div>
+      <iframe id="previewFrame" class="preview" title="PDF-Vorschau" hidden></iframe>
+    </section>
+
+    <section class="pane" id="pane-problems">
+      <div id="problems" class="problems"></div>
+    </section>
+  </aside>
+</main>
+
+<!-- ======================================================= Statusbar -->
+<footer class="statusbar">
+  <span id="statDoc">Kein Dokument</span>
+  <span class="dot"></span>
+  <span id="statElements">0 Elemente</span>
+  <span class="dot"></span>
+  <span id="statWarn">0 Befunde</span>
+  <span class="flex"></span>
+  <span id="statSave" class="meta">bereit</span>
+</footer>
+
+<!-- ========================================================== Modals -->
+<div class="modal-root" id="modalRoot" hidden>
+  <div class="modal-backdrop" data-close="1"></div>
+  <div class="modal" role="dialog" aria-modal="true">
+    <header class="modal-head">
+      <svg class="ico"><use href="#i-code"></use></svg>
+      <h2 id="modalTitle">Titel</h2>
+      <span class="flex"></span>
+      <button class="btn ghost icon" data-close="1" title="Schließen">
+        <svg class="ico"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="modal-body" id="modalBody"></div>
+    <footer class="modal-foot" id="modalFoot"></footer>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<input type="file" id="fileOpen" accept=".json,application/json" hidden>
+
+<script src="/static/vendor/pdfjs/pdf.min.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/native_editor.js"></script>
+<script src="/static/sortware_ui.js"></script>
+<script src="/static/output_formats.js"></script>
+</body>
+</html>

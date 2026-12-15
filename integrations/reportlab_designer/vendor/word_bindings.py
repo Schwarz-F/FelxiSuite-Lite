@@ -1,0 +1,188 @@
+"""Portable Word-Markerbindung für den isolierten Designer (ohne Sortware-/Qt-Import)."""
+import copy
+import re
+from html import escape
+from decimal import Decimal, InvalidOperation
+
+
+def _conditions(text, values):
+    pattern=re.compile(r"\{\{\s*#([\w.]+)\s*\}\}(.*?)\{\{\s*/\1\s*\}\}",re.S)
+    for _ in range(20):
+        new=pattern.sub(lambda m:m[2] if values.get(m[1]) else "",text)
+        if new==text: return text
+        text=new
+    return text
+
+
+def _values(context, rec):
+    # Produktiv liefert der Host dieselben Werte wie documents.fill. Der
+    # Standalone-Designer benötigt nur eine eigenständige Demo-Abbildung.
+    if isinstance(context.get("word_values"),dict):
+        return context["word_values"],context.get("word_rows",[])
+    firma=context.get("firma",{});kunde=context.get("kunde",{});beleg=context.get("beleg",{})
+    def money(value):
+        try: return Decimal(str(value or 0).replace(",","."))
+        except InvalidOperation: return Decimal(0)
+    values={**(context.get("custom") or {}),**{k:v for k,v in beleg.items() if isinstance(v,(str,int,float))}}
+    values.update({"firma."+k:v for k,v in firma.items() if isinstance(v,(str,int,float))})
+    values.update({"empfaenger."+k:v for k,v in kunde.items() if isinstance(v,(str,int,float))})
+    rows=[];total=Decimal(0);netto=Decimal(0);taxes={}
+    for i,item in enumerate(context.get("positionen",[]),1):
+        qty=money(item.get("menge"));price=money(item.get("preis"));rate=money(item.get("mwst"));gross=qty*price
+        total+=gross;netto+=gross/(1+rate/100)
+        taxes[rate]=taxes.get(rate,Decimal(0))+gross
+        try:
+            from .sortware_bindings import _textposition
+        except ImportError:
+            from sortware_bindings import _textposition
+        note = _textposition(item)
+        rows.append({"item.pos":"" if note else str(i),"item.name":item.get("name",""),"item.beschreibung":item.get("beschreibung",""),
+                     "item.artikelnr":"" if note else item.get("artikelnr","-"),
+                     "item.menge":"" if note else f"{qty:g}",
+                     "item.preis":"" if note else f"{price:.2f} EUR",
+                     "item.gesamt":"" if note else f"{gross:.2f} EUR",
+                     "item.mwst":"" if note else f"{rate:g}%"})
+    values.setdefault("preise_anzeigen","1")
+    values.update(summe_brutto=f"{total:.2f} EUR",summe_netto=f"{netto:.2f} EUR",mwst_summe=f"{total-netto:.2f} EUR")
+    paid=money(beleg.get("bezahlter_betrag"))
+    values.setdefault("summe_bezahlt",f"{paid:.2f} EUR")
+    if beleg.get("typ") == "Rechnung":
+        values.update({
+            "aenderung.fuer": beleg.get("nummer", "R-2026-001"),
+            "aenderung.betrag_vorher": f"{total - 10:.2f} EUR",
+            "aenderung.betrag_nachher": f"{total:.2f} EUR",
+            "aenderung.differenz": "10.00 EUR",
+            "aenderung.details": "Beispiel: Position korrigiert.",
+            "aenderung.aussteller": "Eigener Rechnungsaussteller",
+            "aenderung.hinweis": "",
+        })
+    values.setdefault("saldo",f"{money(beleg.get('gesamtbetrag',total))-paid:.2f} EUR")
+    values.setdefault("zahlung_zeilen",beleg.get("zahlung_info",""))
+    values.setdefault("mwst_zeilen","\n".join(f"{rate:g}%: {gross-gross/(1+rate/100):.2f} EUR MwSt. auf {gross:.2f} EUR" for rate,gross in taxes.items() if rate))
+    values.setdefault("firma.ustid",firma.get("ustid") or firma.get("ust_id", ""))
+    for key in ("intro_text","footer_notes","global_footer","anrede","abbruch_grund"):
+        values.setdefault(key,beleg.get(key,""))
+    try:
+        from .word_fields import word_felder
+    except ImportError:
+        from word_fields import word_felder
+    for feld in word_felder():
+        if not feld["key"].startswith("item."):
+            values.setdefault(feld["key"], "")
+    return values,rows
+
+
+def binde_word_spec(spec, context):
+    """Word-Platzhalter und wiederholte Tabellenzeilen ohne zweite Formularlogik."""
+    try:
+        from .app.spec import table_row_heights
+        from .sortware_bindings import bild_quelle
+    except ImportError:
+        from app.spec import table_row_heights
+        from sortware_bindings import bild_quelle
+    spec=copy.deepcopy(spec)
+    beleg=context.get("beleg") or {}
+    rec={**beleg.get("_word_record",beleg), "empfaenger":context.get("kunde",{}),
+         "items":context.get("positionen",[]),"formular_werte":context.get("custom",{})}
+    values, rows = _values(context, rec)
+    # Hotel blocks use the same flat snapshot keys in the portable designer.
+    values = dict(values)
+    ids = sorted({int(match[1]) for key,value in values.items()
+                  if value and (match := re.fullmatch(r"hotel([1-9][0-9]*)\..+", key))})
+    def repeat_hotels(nodes):
+        start = next((i for i,n in enumerate(nodes) if n.get('props',{}).get('text','').strip() == '{{hotels}}'),None)
+        if start is None:return
+        end = next((i for i in range(start+1,len(nodes)) if nodes[i].get('props',{}).get('text','').strip() == '{{/hotels}}'),None)
+        if end is None:raise ValueError('Hotelblock ohne Endmarke {{/hotels}}')
+        source = nodes[start+1:end]; expanded=[]
+        import json
+        suffixes = set(re.findall(r"\{\{[#/]?hotel\.([A-Za-z_][A-Za-z_0-9]*)\}\}", json.dumps(source)))
+        def rename(node,ident):
+            mapping={}
+            def ids(value):
+                if isinstance(value,dict):
+                    if 'id' in value:mapping[value['id']]=value['id']+'_hotel'+str(ident)
+                    for child in value.values():ids(child)
+                elif isinstance(value,list):
+                    for child in value:ids(child)
+            ids(node)
+            def transform(value):
+                if isinstance(value,dict):return {key:transform(item) for key,item in value.items()}
+                if isinstance(value,list):return [transform(item) for item in value]
+                if isinstance(value,str):
+                    if value=='hotel.foto':return f'hotel{ident}.foto'
+                    value=mapping.get(value,value)
+                    for marker in ('{{hotel.', '{{#hotel.', '{{/hotel.'):
+                        value=value.replace(marker,marker.replace('hotel.',f'hotel{ident}.'))
+                    return value
+                return value
+            return transform(node)
+        for number,ident in enumerate(ids,1):
+            for suffix in suffixes:values.setdefault(f'hotel{ident}.{suffix}','')
+            values[f'hotel{ident}.nummer']=str(number)
+            for node in source:
+                clone=rename(node,ident);expanded.append(clone)
+        nodes[start:end+1]=expanded
+    repeat_hotels(spec['story'])
+    def text(t, extra=None):
+        v={**values,**(extra or {})}
+        # Kompakte Rechnungs-Zeile enthält ein festes Multiplikations-
+        # zeichen zwischen Mengen- und Preis-Marker. Bei Textpositionen
+        # den GANZEN Ausdruck entfernen, nicht nur beide Zahlen.
+        if (extra is not None and extra.get('item.menge') == ''
+                and extra.get('item.preis') == ''):
+            t = re.sub(r'(?:<br\s*/?>\s*)?\{\{item\.menge\}\}\s*[×x]\s*\{\{item\.preis\}\}',
+                       '', t)
+        t=_conditions(t,v)
+        return re.sub(r"\{\{\s*([\w.]+)\s*\}\}",
+                      lambda m: escape(str(v[m[1]])).replace("\n","<br/>") if m[1] in v else m[0], t)
+    def visit(nodes,extra=None):
+        for node in nodes:
+            p=node.get("props",{})
+            if node.get('type') == 'document_header':
+                for key in ('company_text', 'recipient_text', 'details_text', 'sender_text'):
+                    p[key] = text(p.get(key, ''), extra)
+            if node.get("type")=="table" and p.get("wordRepeatRows"):
+                children={x["id"]:x for x in node.get("children",[])}
+                source_rows = p.get("data", [])
+                source_heights = table_row_heights(p.get("rowHeights"), len(source_rows))
+                data=[]; newchildren=[]; indexmap={}; heights=[]
+                for i,row in enumerate(source_rows):
+                    start=len(data)
+                    repeats=rows if i in p["wordRepeatRows"] else [None]
+                    for repeat_index, item in enumerate(repeats):
+                        if source_heights is not None:
+                            heights.append(source_heights[i])
+                        newrow=[]
+                        for cell in row:
+                            if isinstance(cell,dict):
+                                copied=[copy.deepcopy(children[n]) for n in cell.get("nodes",[]) if n in children]
+                                for c in copied: c["id"] = c["id"] + "_row" + str(repeat_index)
+                                visit(copied,item)
+                                newchildren.extend(copied)
+                                newrow.append({"nodes":[c["id"] for c in copied]})
+                            else: newrow.append(text(cell,item) if isinstance(cell,str) else cell)
+                        data.append(newrow)
+                    indexmap[i]=(start,max(start,len(data)-1))
+                p["data"]=data
+                if source_heights is not None:
+                    p["rowHeights"] = heights
+                for cmd in p.get("commands",[]):
+                    if isinstance(cmd,list) and len(cmd)>2:
+                        if cmd[1][1]>=0: cmd[1][1]=indexmap[cmd[1][1]][0]
+                        if cmd[2][1]>=0: cmd[2][1]=indexmap[cmd[2][1]][1]
+                node["children"]=newchildren
+                p.pop("wordRepeatRows",None)
+                continue
+            if node.get("type") == "table" and isinstance(p.get("data"), list):
+                p["data"] = [[text(cell, extra) if isinstance(cell, str) else cell for cell in row]
+                             if isinstance(row, list) else row for row in p["data"]]
+            for key in ("text", "title", "subtitle", "caption"):
+                if isinstance(p.get(key), str):
+                    p[key] = text(p[key], extra)
+            if p.get("sortwareImageId"): p["file"]=bild_quelle(p["sortwareImageId"],context)
+            visit(node.get("children",[]),extra)
+    visit(spec["story"])
+    for nodes in spec.get("decorations",{}).values(): visit(nodes)
+    return spec
+

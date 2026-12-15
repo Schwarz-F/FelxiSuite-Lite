@@ -1,0 +1,335 @@
+"""Outlook-/E-Mail-Anbindung und Mail-Vorlagen."""
+import os
+import json
+import subprocess
+import urllib.parse
+import webbrowser
+import tempfile
+from collections import defaultdict
+
+from core.storage import IS_WINDOWS, IS_MAC
+from core import storage as _S
+from core.berechnung import primary_konto
+
+DEFAULT_MAIL_TEMPLATES = {
+    "Rechnung": {
+        "betreff": "Rechnung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie die Rechnung {nummer} vom {datum} über {betrag} EUR. "
+                 "Bitte begleichen Sie den Betrag bis zum {faellig}.{zahlungshinweis}\n\n"
+                 "Vielen Dank für Ihren Auftrag. Bei Fragen stehen wir Ihnen gerne zur "
+                 "Verfügung.\n\nMit freundlichen Grüßen\n{firma}")},
+    "Reiseplanung": {
+        "betreff": "Ihre Reiseplanung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie die Reiseplanung {nummer} vom {datum} "
+                 "mit den Reise- und Hoteloptionen im PDF.\n\n"
+                 "Bitte prüfen Sie die Vorschläge und teilen Sie uns mit, "
+                 "ob die Planung für Sie passt, Sie absagen möchten oder "
+                 "Änderungswünsche haben. Bei mehreren Hotels nennen Sie "
+                 "bitte Ihre bevorzugte Option.\n\n"
+                 "Alle Preise und Verfügbarkeiten sind unverbindlich; "
+                 "mit einer Rückmeldung wird keine Buchung ausgelöst.\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+    "Quittung": {
+        "betreff": "Ihre Quittung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "vielen Dank für Ihren Einkauf. Anbei erhalten Sie Ihre Quittung {nummer} "
+                 "vom {datum} über {betrag} EUR.\n\n"
+                 "Wir freuen uns, Sie bald wieder begrüßen zu dürfen.\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+    "Kassenbon": {
+        "betreff": "Ihr Beleg {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "vielen Dank für Ihren Einkauf. Anbei erhalten Sie Ihren Beleg {nummer} "
+                 "vom {datum} über {betrag} EUR.\n\n"
+                 "Wir freuen uns, Sie bald wieder begrüßen zu dürfen.\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+    "Anforderung": {
+        "betreff": "Zahlungsanforderung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie die Zahlungsanforderung {nummer} vom {datum} über "
+                 "{betrag} EUR. Bitte begleichen Sie den Betrag bis zum {faellig}."
+                 "{zahlungshinweis}\n\n"
+                 "Bei Fragen stehen wir Ihnen gerne zur Verfügung.\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+    "Storno": {
+        "betreff": "Stornorechnung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie die Stornorechnung {nummer} zum Beleg {storno_fuer} "
+                 "vom {datum}. Der ursprüngliche Beleg wurde vollständig storniert, alle "
+                 "Positionen wurden gegengebucht.\n\n"
+                 "Bereits geleistete Zahlungen werden selbstverständlich erstattet bzw. "
+                 "verrechnet.\n\nBei Fragen stehen wir Ihnen gerne zur Verfügung.\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+    "Mahnung": {
+        "betreff": "{stufe}. Mahnung zur Rechnung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "trotz Fälligkeit konnten wir zur Rechnung {nummer} noch keinen "
+                 "vollständigen Zahlungseingang feststellen. Anbei erhalten Sie die "
+                 "{stufe}. Mahnung.\n\n"
+                 "Bitte begleichen Sie den offenen Betrag von {offen} EUR bis zum "
+                 "{faellig}.{zahlungshinweis}\n\n"
+                 "Sollte sich Ihre Zahlung mit dieser E-Mail überschnitten haben, "
+                 "betrachten Sie diese Nachricht bitte als gegenstandslos.\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+        "Lieferschein": {
+        "betreff": "Lieferschein {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie den Lieferschein {nummer} vom {datum}"
+                 "{bestellbezug}. Bitte prüfen Sie die Lieferung auf "
+                 "Vollständigkeit.\n\nMit freundlichen Grüßen\n{firma}")},
+    "Gutschein": {
+        "betreff": "Ihr Gutschein {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie Ihren Gutschein {nummer} über {betrag} "
+                 "EUR. Der Gutschein ist drei Jahre gültig und bei uns "
+                 "einlösbar.\n\nViel Freude damit!\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+    "Bestellung": {
+        "betreff": "Ihre Bestellung {nummer} – {firma}",
+        "text": ("{anrede}\n\n"
+                 "vielen Dank für Ihre Bestellung {nummer} vom {datum} über "
+                 "{betrag} EUR. Anbei erhalten Sie die zugehörigen "
+                 "Unterlagen.\n\nMit freundlichen Grüßen\n{firma}")},
+    "Bestellung_Komplett": {
+        "betreff": "Ihre Bestellung {nummer} – alle Unterlagen – {firma}",
+        "text": ("{anrede}\n\n"
+                 "anbei erhalten Sie sämtliche Dokumente zu Ihrer "
+                 "Bestellung {nummer} ({dokumente}).\n\n"
+                 "Mit freundlichen Grüßen\n{firma}")},
+}
+
+
+def load_mail_templates():
+    t = {k: dict(v) for k, v in DEFAULT_MAIL_TEMPLATES.items()}
+    saved = _S.load_document(_S.MAIL_PATH, {})
+    for k, v in (saved.items() if isinstance(saved, dict) else ()):
+        if isinstance(k, str) and isinstance(v, dict):
+            # Ein aus alten Versionen wortgleich gespeichertes Rechnungs-
+            # Template ist keine echte Reiseplanungs-Vorlage. Nur diesen
+            # eindeutigen Altfall reparieren; frei verfasste Texte bewahren.
+            if k == "Reiseplanung" and v.get("text") == DEFAULT_MAIL_TEMPLATES["Rechnung"]["text"]:
+                continue
+            # Auch frei konfigurierte Typen und Auftragsarten erhalten
+            # eine persistente Vorlage. Frühere Versionen warfen die
+            # unbekannten Schlüssel beim nächsten Start stillschweigend weg.
+            t.setdefault(k, {}).update({x: str(v.get(x, ""))
+                                        for x in ("betreff", "text") if x in v})
+    return t
+
+
+def save_mail_templates(t):
+    _S.save_document(_S.MAIL_PATH, t)
+
+
+MAIL_TEMPLATES = load_mail_templates()
+
+
+import mimetypes
+from email.message import EmailMessage
+def _write_eml(to, subject, body, attachments=None, *, html_body=None):
+    msg = EmailMessage()
+    msg["To"] = to or ""
+    msg["Subject"] = subject
+    msg["X-Unsent"] = "1"
+    msg.set_content(body)
+    if html_body is not None:
+        msg.add_alternative(html_body, subtype='html')
+    for att in attachments or []:
+        if att and os.path.exists(att):
+            ctype, _ = mimetypes.guess_type(att)
+            maintype, subtype = (ctype or "application/octet-stream").split("/", 1)
+            with open(att, "rb") as f:
+                msg.add_attachment(f.read(), maintype=maintype,
+                                   subtype=subtype,
+                                   filename=os.path.basename(att))
+    fd, path = tempfile.mkstemp(suffix=".eml")
+    with os.fdopen(fd, "wb") as f:
+        f.write(bytes(msg))
+    return path
+
+def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
+                      html_body=None, anhang_erforderlich=False):
+    alle = [a for a in ([attachment] if attachment else [])
+            + list(attachments or []) if a]
+    if anhang_erforderlich and (not alle or not all(os.path.isfile(pfad) for pfad in alle)):
+        return False, 'Der Vertragsanhang fehlt.'
+    if IS_WINDOWS:
+        try:
+            import win32com.client
+            try:
+                outlook = win32com.client.GetActiveObject("Outlook.Application")
+            except Exception:
+                outlook = win32com.client.Dispatch("Outlook.Application")
+            mail = outlook.CreateItem(0)
+            mail.To = to or ""
+            mail.Subject = subject
+            if html_body is None:
+                mail.Body = body
+            else:
+                mail.HTMLBody = html_body
+            for att in alle:
+                if att and os.path.exists(att):
+                    mail.Attachments.Add(os.path.abspath(att))
+            mail.Display(False)
+            return True, None
+        except Exception:
+            pass  # klassisches Outlook fehlt / "New Outlook" ohne COM
+    elif IS_MAC:
+        def _osascript(quelltext, timeout=20):
+            return subprocess.run(
+                ["osascript", "-e", quelltext],
+                capture_output=True, text=True, timeout=timeout)
+
+        # Outlook erkennen: klassisches Office-365-Outlook
+        # (com.microsoft.Outlook) UND das Mac-App-Store-/"Neue"-Outlook
+        # (com.microsoft.Outlook.ForMac) – beide Namen lauten
+        # "Microsoft Outlook", unterscheiden sich aber in der
+        # Automatisierbarkeit.
+        gefunden = None
+        for bundle_id in ("com.microsoft.Outlook",
+                          "com.microsoft.Outlook.ForMac"):
+            try:
+                check = _osascript(
+                    f'id of application id "{bundle_id}"', timeout=8)
+            except Exception:
+                check = None
+            if check is not None and check.returncode == 0 \
+                    and check.stdout.strip():
+                gefunden = bundle_id
+                break
+        if gefunden is None:
+            try:
+                check = _osascript('id of application "Microsoft Outlook"',
+                                   timeout=8)
+                if check.returncode == 0 and check.stdout.strip():
+                    gefunden = "com.microsoft.Outlook"
+            except Exception:
+                pass
+
+        if gefunden == "com.microsoft.Outlook.ForMac":
+            # "Neues" Outlook (App Store) hat kein AppleScript-Framing:
+            # Entwurf als .eml-Datei direkt an Outlook übergeben
+            # (öffnet als Nachricht inkl. Anhang).
+            try:
+                eml = _write_eml(to, subject, body, alle, html_body=html_body)
+                open_ok = subprocess.run(
+                    ["open", "-b", gefunden, eml],
+                    capture_output=True, text=True, timeout=20)
+                if open_ok.returncode == 0:
+                    return True, (
+                        "Neues Outlook (App Store) unterstützt keine "
+                        "Automatisierung – der Entwurf inkl. Anhang "
+                        "wurde in Outlook geöffnet. Bitte prüfen und "
+                        "versenden.")
+            except Exception:
+                pass
+        elif gefunden and html_body is None:
+            # Klassisches Outlook: voller AppleScript-Support
+            def _esc(text):
+                return str(text or "").replace("\\", "\\\\") \
+                    .replace('"', '\\"')
+            anhang_zeilen = ""
+            for att in alle:
+                if att and os.path.exists(att):
+                    anhang_zeilen += (
+                        "make new attachment at end of attachments "
+                        "of theMsg with properties {file: POSIX file "
+                        f'"{_esc(os.path.abspath(att))}"}}\n')
+            skript = (
+                'tell application "Microsoft Outlook"\n'
+                'set theMsg to make new outgoing message with '
+                'properties {subject:"' + _esc(subject) + '", '
+                'content:"' + _esc(body) + '"}\n'
+                + anhang_zeilen
+                + "open theMsg\nactivate\nend tell")
+            try:
+                result = _osascript(skript)
+                if result.returncode == 0:
+                    return True, None
+            except Exception:
+                pass
+    # Fallback 1: EML-Entwurf MIT Anhang – auf dem Mac bevorzugt an
+    # Outlook übergeben (funktioniert auch mit dem App-Store-Outlook),
+    # sonst Standard-Mailprogramm
+    try:
+        eml = _write_eml(to, subject, body, alle, html_body=html_body)
+        if IS_WINDOWS:
+            os.startfile(eml)
+        elif IS_MAC:
+            geoeffnet = False
+            for ziel in ("-b com.microsoft.Outlook.ForMac",
+                         "-b com.microsoft.Outlook"):
+                flags = ziel.split(" ", 1)
+                try:
+                    if subprocess.run(
+                            ["open"] + flags + [eml],
+                            capture_output=True, text=True,
+                            timeout=20).returncode == 0:
+                        geoeffnet = True
+                        break
+                except Exception:
+                    continue
+            if not geoeffnet:
+                subprocess.run(["open", eml])
+        else:
+            subprocess.run(["xdg-open", eml])
+        return True, ("Outlook-Automatisierung nicht verfügbar (evtl. 'Neues "
+                      "Outlook'). Entwurf inkl. Anhang wurde im Standard-"
+                      "Mailprogramm geöffnet.")
+    except Exception:
+        pass
+    if anhang_erforderlich:
+        return False, 'Der E-Mail-Entwurf mit Vertragsanhang konnte nicht geöffnet werden.'
+    # Fallback 2: mailto (ohne Anhang)
+    url = (f"mailto:{urllib.parse.quote(to or '')}"
+           f"?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}")
+    webbrowser.open(url)
+    return False, "Nur mailto-Fallback möglich (ohne Anhang)."
+
+def email_preset_for_record(rec, mahn_stufe=None):
+    """Betreff + Text aus den (personalisierbaren) Vorlagen erzeugen."""
+    typ = "Mahnung" if mahn_stufe else rec.get("typ", "Rechnung")
+    art = str(rec.get("auftragsart") or "")
+    tpl = ((MAIL_TEMPLATES.get("auftrag:" + art) if art else None)
+           or MAIL_TEMPLATES.get(typ)
+           or DEFAULT_MAIL_TEMPLATES.get(typ)
+           or {"betreff": "{typ} {nummer} – {firma}",
+               "text": "{anrede}\n\nanbei erhalten Sie {typ} {nummer} vom {datum}.\n\nMit freundlichen Grüßen\n{firma}"})
+    empf = rec.get("empfaenger") or {}
+    name = empf.get("name", "").strip()
+    anrede = f"Sehr geehrte(r) {name}," if name else "Sehr geehrte Damen und Herren,"
+    zahl_hint = ""
+    prim = primary_konto(rec.get("zahlung"))
+    if prim and prim.get("iban"):
+        zahl_hint = (f"\n\nBankverbindung: {prim.get('bezeichnung', 'Konto')} – "
+                     f"IBAN {prim['iban']}"
+                     + (f", BIC {prim['bic']}" if prim.get("bic") else "")
+                     + f"\nVerwendungszweck: {rec.get('typ', 'Beleg')} "
+                       f"{rec.get('rechnungsnummer', '')}")
+    ctx = defaultdict(str, {
+        "anrede": anrede,
+        "name": name,
+        "nummer": rec.get("rechnungsnummer", ""),
+        "typ": rec.get("typ", ""),
+        "datum": rec.get("datum", ""),
+        "faellig": rec.get("faellig") or "umgehend",
+        "betrag": f"{rec.get('gesamtbetrag', 0.0):.2f}",
+        "offen": f"{rec.get('gesamtbetrag', 0.0) - rec.get('bezahlter_betrag', 0.0):.2f}",
+        "firma": rec.get("firma_snapshot", {}).get("name", ""),
+        "zahlungshinweis": zahl_hint,
+        "stufe": str(mahn_stufe or ""),
+        "storno_fuer": rec.get("storno_fuer", ""),
+        "bestellbezug": (f" zur Bestellung {rec.get('bestellnr')}"
+                         if rec.get("bestellnr") else ""),
+        "dokumente": rec.get("_dokumente_liste", ""),
+    })
+    try:
+        subject = tpl.get("betreff", "").format_map(ctx)
+        body = tpl.get("text", "").format_map(ctx)
+    except Exception:
+        subject = f"{typ} {ctx['nummer']} – {ctx['firma']}"
+        body = (f"{anrede}\n\nanbei erhalten Sie {typ} {ctx['nummer']}.\n\n"
+                f"Mit freundlichen Grüßen\n{ctx['firma']}")
+    return subject, body

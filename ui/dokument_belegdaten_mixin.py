@@ -1,0 +1,503 @@
+"""Unabhaengiger Verantwortungsbereich des Dokumenteditors (BelegdatenEditorMixin).
+Methoden bleiben an derselben öffentlichen API über Mixins erreichbar.
+Die Logik ist bewusst unverändert, um gespeicherte Belege zu schützen."""
+import uuid
+from datetime import datetime, timedelta
+from PySide6.QtCore import QSignalBlocker
+from core.doktypen import doktyp
+from core.auftragstypen import wiederkehrend as _art_wiederkehrend
+
+
+class BelegdatenEditorMixin:
+
+    def _items_final(self):
+        """Positionen einschließlich Textzeilen in Originalreihenfolge speichern."""
+        return [dict(it) for it in self.items
+                if (it.get("leerzeile")
+                    or str(it.get("name", "")).strip()
+                    or str(it.get("beschreibung", "")).strip()
+                    or float(it.get("preis", 0) or 0) != 0)]
+
+
+    def _summe_geaendert(self, *_):
+        """Gutschein: Summenfeld wird zu genau einer Position."""
+        if self.typ != "Gutschein":
+            return
+        try:
+            betrag = round(float(self.e_summe.text().replace(",", ".")), 2)
+        except ValueError:
+            betrag = 0.0
+        if betrag > 0:
+            self.items = [{"name": "Gutschein",
+                           "beschreibung": "",
+                           "menge": 1, "preis": betrag, "mwst": 0.0}]
+        else:
+            self.items = []
+        self._render()
+
+
+    def _rabatt_items_entfernen(self):
+        self.items = [i for i in self.items
+                      if not str(i.get("name", "")).startswith("Rabatt")]
+
+
+    def _rabatt_positionen_geaendert(self, vorher):
+        """Gelöschten oder manuell geänderten Nachlass nicht neu erzeugen."""
+        def nachlaesse(items):
+            return [i for i in items if i.get("rabatt_manuell")
+                    or str(i.get("name", "")).startswith("Rabatt")]
+        alt, neu = nachlaesse(vorher), nachlaesse(self.items)
+        if alt != neu:
+            with QSignalBlocker(self.cb_rabatt), QSignalBlocker(self.e_rabatt_wert):
+                self.cb_rabatt.setChecked(False)
+                self.e_rabatt_wert.clear()
+            for it in neu:
+                it["rabatt_manuell"] = True
+
+    def _rabatt_config(self):
+        """Aktuelle Rabatt-Einstellung als dauerhafter Satz am Record:
+        {'aktiv': bool, 'wert': float, 'einheit': '%'|'EUR'} oder None,
+        wenn der Typ keinen Rabatt erlaubt. Dadurch reproduziert das
+        spätere Bearbeiten den Rabatt exakt (Prozent = von der Basis
+        abgeleitet, EUR = fester Wert)."""
+        if any(it.get("rabatt_manuell") for it in self.items):
+            return None  # Manuell editierter Nachlass hat Vorrang
+        if self.typ == "Gutschein" or self.cfg is None:
+            return None
+        if not self.cfg.get("rabatt_erlaubt"):
+            return None
+        if not self.cb_rabatt.isChecked():
+            return {"aktiv": False, "wert": 0.0, "einheit": "%"}
+        try:
+            wert = float(self.e_rabatt_wert.text().replace(",", "."))
+        except ValueError:
+            return {"aktiv": False, "wert": 0.0, "einheit": "%"}
+        return {"aktiv": True, "wert": wert,
+                "einheit": self.rabatt_einheit.currentText() or "%"}
+
+
+    def _rabatt_sync(self, *_):
+        """Rabattzeile pflegen (wie im POS: in % oder EUR). Nur Typen mit
+        rabatt_erlaubt (z. B. Rechnung, Anforderung, Auftrag/Bestellung)."""
+        if self.typ == "Gutschein" or self.cfg is None:
+            return
+        if not self.cfg.get("rabatt_erlaubt") \
+                or not self.cb_rabatt.isChecked():
+            self._rabatt_items_entfernen()
+            return
+        try:
+            wert = float(self.e_rabatt_wert.text().replace(",", "."))
+        except ValueError:
+            return                      # unvollständige Eingabe: nichts tun
+        self._rabatt_items_entfernen()
+        gesamt = round(sum(i["menge"] * i["preis"] for i in self.items), 2)
+        if self.rabatt_einheit.currentText() == "%":
+            name = f"Rabatt ({wert:g}%)"
+            betrag = round(gesamt * wert / 100, 2)
+        else:
+            name = "Rabatt"
+            betrag = round(wert, 2)
+        betrag = min(betrag, gesamt)    # nie unter 0,00 EUR gesamt
+        if betrag > 0 and gesamt > 0:
+            self.items.append({"name": name,
+                               "beschreibung": "Preisnachlass",
+                               "menge": 1, "preis": -betrag, "mwst": 0.0})
+        self._render()
+
+
+    @staticmethod
+    def _rabatt_aus_items(items):
+        """Rabatt-Konfiguration aus einer vorhandenen Rabatt-Position
+        ableiten (ältere Records ohne rabatt-Feld): 'Rabatt (5%)' ->
+        Prozent, sonst fester EUR-Wert."""
+        for it in items or []:
+            name = str(it.get("name", ""))
+            if it.get("rabatt_manuell") or not name.startswith("Rabatt"):
+                continue
+            preis = float(it.get("preis", 0) or 0)
+            if "(" in name and name.rstrip().endswith("%)"):
+                try:
+                    wert = float(name.split("(", 1)[1].rstrip("%)").strip()
+                                 .replace(",", "."))
+                    return {"aktiv": True, "wert": wert, "einheit": "%"}
+                except ValueError:
+                    pass
+            return {"aktiv": True, "wert": round(-preis, 2),
+                    "einheit": "EUR"}
+        return {"aktiv": False, "wert": 0.0, "einheit": "%"}
+
+
+    def _rabatt_anwenden(self, name, betrag, mwst, basis_gesamt, prozent):
+        """Rabatt aus dem Dialog über die Rabatt-Box einarbeiten (gleicher
+        Mechanismus wie manuell: % oder fester EUR-Wert -> Rabattzeile)."""
+        self.cb_rabatt.setChecked(True)
+        if prozent is not None:
+            self.rabatt_einheit.setCurrentText("%")
+            self.e_rabatt_wert.setText(f"{prozent:g}")
+        else:
+            self.rabatt_einheit.setCurrentText("EUR")
+            self.e_rabatt_wert.setText(f"{betrag:.2f}")
+        self._rabatt_sync()
+
+
+    def _pseudo_record(self):
+        """Aktueller Editorzustand als Pseudo-Beleg, damit die Live-
+        Vorschau die ECHTE Vorlagen-Weiche nutzt (Auftrag, Abonnement,
+        Gutschein, Lieferschein, ... statt Approximation)."""
+        # Pro-Beleg Footer-Override (aus Word adoptiert) hat Vorrang
+        # vor dem globalen Text aus den Einstellungen.
+        footer = (getattr(self, "_word_footer_override", None)
+                  or self.app.get_footer_text())
+        bem = self.t_bemerkung.toPlainText().strip()
+        if bem:
+            footer = bem + ("\n" + footer if footer else "")
+        art = (self.auftragsart.currentText()
+               if self.auftragsart is not None else None)
+        vorher = self.rec or {}
+        pseudo = {**vorher, "typ": self.typ,
+                "formular_werte": self._formular_werte(),
+                "formular_datensaetze": self._formular_datensaetze(),
+                "anhaenge": self.anhaenge_editor.eintraege() if hasattr(self, "anhaenge_editor") else [],
+                "rechnungsnummer": self.e_nummer.text().strip(),
+                "betreff": self.e_betreff.text().strip(),
+                "datum": vorher.get("datum") or datetime.now().strftime("%d.%m.%Y"),
+                "faellig": vorher.get("faellig") if self.rec else self._faelligkeitsdatum(self.cfg),
+                "bestellnr": self.bestellnr,
+                "rechnung_fuer": self.rechnung_fuer,
+                "auftragsart": art,
+                "abo": ({"intervall": self.abo_intervall.currentText(),
+                         "ende": self.e_abo_ende.text().strip() or None,
+                         "abrechnung_tag": (
+                             self.e_abo_tag.value()
+                             if self.e_abo_tag.value() > 0 else None)}
+                        if art and _art_wiederkehrend(art) else None),
+                "empfaenger": (self._reisekosten_empfaenger()
+                               if self.typ == "Reisekostenabrechnung"
+                               else self._empfaenger()),
+                "items": self._items_final(),
+                "footer_notes": footer,
+                "global_footer_override":
+                    getattr(self, "_word_footer_override", None) or "",
+                "pdf_unterschrift": bool(self.cfg.get(
+                    "unterschrift", False)),
+                "pdf_preise": bool(self.cfg.get(
+                    "preise_anzeigen", True)),
+                # In Word geänderter Titel -> auch in der Live-Vorschau
+                # zeigen (pdf_service rendert sonst weiterhin den
+                # Typ-Titel, z. B. 'Brief' statt 'Onkel Best')
+                "pdf_titel_override": (getattr(self, "_word_titel", None)
+                                        or vorher.get("pdf_titel_override")),
+                "zahlung": self._zahlung(),
+                "skonto": self._skonto_config()
+                if self.typ == "Rechnung" else None,
+                "status": vorher.get("status") or "ausgestellt"}
+        if self.typ == "Rechnung":
+            pseudo.update(self._rechnungsangaben_daten(pseudo["rechnungsnummer"]))
+        if self.typ == "Rechnung" and not getattr(self, '_import_modus', False):
+            pseudo['beleg_richtung'] = self.rechnung_richtung.currentData() or 'ausgang'
+            pseudo['buchungsart'] = ('betriebsausgabe' if pseudo['beleg_richtung'] == 'eingang'
+                                    else 'umsatz')
+            if pseudo['beleg_richtung'] == 'eingang':
+                pseudo['originalbelegnummer'] = self.rechnung_originalnr.text().strip()
+        # Dieselben Positionswerte wie in der endgültigen Belegausgabe.
+        # Der Designer wurde zuvor mit leerer Gesamtsumme gestartet,
+        # obwohl die Belegvorschau rechts bereits einen Betrag zeigte.
+        try:
+            pseudo['gesamtbetrag'] = round(sum(
+                float(it.get('menge') or 0) * float(it.get('preis') or 0)
+                for it in pseudo['items']), 2)
+        except (ValueError, TypeError):
+            pseudo['gesamtbetrag'] = 0.0
+        # WICHTIG: Historisches Logo und Firmenanschrift des gespeicherten
+        # Belegs haben Vorrang vor dem aktuell ausgewählten Firmenprofil.
+        # Die Bilddatei wird erst beim Starten des Editors in den Snapshot
+        # übernommen, nicht bei jedem PDF-Vorschau-Refresh eingelesen.
+        if isinstance((self.rec or {}).get('firma_snapshot'), dict):
+            pseudo['firma_snapshot'] = dict(self.rec['firma_snapshot'])
+        for key in ('reportlab_dokument_spec', 'reportlab_original_pdf',
+                    'reportlab_original_pdf_vor_firmenwechsel'):
+            pseudo.pop(key, None)
+        if self._reportlab_dokument_spec is not None:
+            pseudo['reportlab_dokument_spec'] = self._reportlab_dokument_spec
+        native_pdf = getattr(self, '_reportlab_original_pdf', None)
+        if native_pdf and self._reportlab_dokument_spec is None:
+            pseudo['reportlab_original_pdf'] = native_pdf
+        if self.typ == "Reisekostenabrechnung":
+            from core.reisekosten_buchung import reisekosten_betrag
+            pseudo["gesamtbetrag"] = reisekosten_betrag(pseudo["formular_werte"])
+            pseudo["buchungsart"] = "betriebsausgabe"
+            pseudo["faellig"] = None
+        # Brief-Ausgabe: Live-Vorschau zeigt das druckoptimierte
+        # Layout (mit Adressfeld je Umschlag).
+        ausgabe = self._ausgabe_wahl()
+        if ausgabe:
+            pseudo["ausgabe"] = ausgabe
+            if ausgabe.get("art") == "brief":
+                pseudo["umschlag"] = ausgabe.get("umschlag", "din-lang")
+        return pseudo
+
+
+    def _skonto_config(self):
+        """Skonto-Einstellung des Editors (nur Rechnung) oder None."""
+        if self.typ != "Rechnung" or not self.cb_skonto.isChecked():
+            return None
+        try:
+            prozent = float(self.e_skonto_prozent.text()
+                            .replace(",", "."))
+        except ValueError:
+            prozent = 0.0
+        try:
+            tage = int(self.e_skonto_tage.text())
+        except ValueError:
+            tage = 14
+        if prozent <= 0:
+            return None
+        return {"prozent": prozent, "tage": max(tage, 1)}
+
+
+    def _reisekosten_empfaenger(self):
+        """Reisekosten sind eigene Unternehmensausgaben, nicht Kundenumsatz."""
+        fir = self.app.get_company_data() or {}
+        adr = fir.get("adresse_zeilen") or []
+        if not adr:
+            adr = [str(fir.get(k, "")) for k in ("strasse", "plz", "ort") if fir.get(k)]
+        return {"name": fir.get("name", ""), "quelle": "unternehmen",
+                "objekt_id": fir.get("id", ""),
+                "adresse_zeilen": adr, "email": fir.get("email", ""),
+                "telefon": fir.get("telefon", ""), "kundennr": ""}
+
+
+    def _empfaenger(self):
+        quelle = getattr(self, "_empfaenger_quelle", "kunden")
+        return {"name": self.name_combo.currentText().strip(),
+                "quelle": quelle,
+                "objekt_id": (getattr(self, "_empfaenger_auswahl_id", "")
+                              or (self.e_kundennr.text().strip() if quelle == "unternehmen" else "")),
+                "kundennr": ("" if quelle == "unternehmen" else self.e_kundennr.text().strip()),
+                "adresse_zeilen": [l for l in
+                                   self.t_adresse.toPlainText().splitlines()
+                                   if l.strip()],
+                "email": self.e_email.text().strip(),
+                "telefon": self.e_telefon.text().strip()}
+
+
+    def _zahlungsdetails_konten_laden(self):
+        """Alle Firmenkonten zur Auswahl anbieten (auch Bestandsbelege)."""
+        if not hasattr(self, "zahlungs_konto"):
+            return
+        aktuell = self.zahlungs_konto.currentData()
+        vorher = self.rec or {}
+        snapshot = vorher.get("firma_snapshot") or {}
+        try:
+            konten = (snapshot.get("konten") or []) if vorher.get("unternehmen_profil") else self.app._collect_konten()
+        except Exception:
+            konten = []
+        with QSignalBlocker(self.zahlungs_konto):
+            self.zahlungs_konto.clear()
+            for konto in konten:
+                iban = str(konto.get("iban") or "")
+                if iban:
+                    label = (konto.get("name") or konto.get("bank") or "Bankkonto") + " · " + iban[-8:]
+                    self.zahlungs_konto.addItem(label, dict(konto))
+            ziel = str((aktuell or {}).get("iban") or (vorher.get("zahlung") or {}).get("primaer_iban") or "")
+            if ziel:
+                idx = next((i for i in range(self.zahlungs_konto.count())
+                            if (self.zahlungs_konto.itemData(i) or {}).get("iban") == ziel), -1)
+                if idx >= 0:
+                    self.zahlungs_konto.setCurrentIndex(idx)
+
+
+    def _zahlungsdetails_aktualisieren(self, *_):
+        """Zahlungsabhängigkeiten sind pro Dokumenttyp modular konfigurierbar."""
+        if not hasattr(self, "zahlungs_details"):
+            return
+        from core.formular_eingaben import zahlungsregel
+        cfg = self._ausgabe_typ_cfg()
+        aktiv = [m for m, cb in self.method_checks.items() if cb.isChecked()]
+        qr = any(zahlungsregel(cfg, m)["girocode"] for m in aktiv)
+        # Girocode benötigt eine IBAN: Kontoauswahl bei QR automatisch anbieten.
+        konto = qr or any(zahlungsregel(cfg, m)["konto"] for m in aktiv)
+        label = self.zahlungs_details.layout().labelForField(self.zahlungs_konto)
+        self.zahlungs_konto.setVisible(konto)
+        if label is not None:
+            label.setVisible(konto)
+        self.zahlungs_girocode.setVisible(qr)
+        self.zahlungs_details.setVisible(konto or qr)
+
+
+    def _zahlung(self):
+        zahlung_cfg = self._aktive_formular_cfg() if self.typ == "Bestellung" else self.cfg
+        if zahlung_cfg.get("zahlung") == "keine":
+            return None
+        vorher = self.rec or {}
+        methoden = [m for m, cb in self.method_checks.items()
+                    if cb.isChecked()]
+        from core.formular_eingaben import zahlungsregel
+        giro_erlaubt = any(zahlungsregel(zahlung_cfg, m)['girocode'] for m in methoden)
+        konto_gewaehlt = giro_erlaubt or any(zahlungsregel(zahlung_cfg, m)['konto'] for m in methoden)
+        selected = self.zahlungs_konto.currentData() if konto_gewaehlt else None
+        konten_beleg = [selected] if selected and selected.get("iban") else []
+        return {"methoden": methoden, "andere_text": "",
+                "konten": konten_beleg,
+                "primaer_iban": selected.get("iban") if selected else None,
+                "girocode_anzeigen": bool(giro_erlaubt and self.zahlungs_girocode.isChecked()),
+                "qr_auf_bon": bool(giro_erlaubt and self.zahlungs_girocode.isChecked())}
+
+
+    def _faelligkeitsdatum(self, typ_cfg):
+        if typ_cfg.get("faellig_tage") is None:
+            return None
+        try:
+            tage = int(self.e_zahlungsziel.text())
+        except ValueError:
+            tage = 14
+        return (datetime.now() + timedelta(days=tage)).strftime("%d.%m.%Y")
+
+
+    def _build_record(self, typ, nummer, zahlung, status_override=None):
+        from app import company_data_to_storage
+        gesamt = sum(i["menge"] * i["preis"] for i in self.items)
+        if typ == "Reisekostenabrechnung":
+            from core.reisekosten_buchung import reisekosten_betrag
+            gesamt = reisekosten_betrag(self._formular_werte())
+        bezahlt_typen = {"Kassenbon", "Quittung"}
+        typ_cfg = doktyp(typ)
+        faellig = self._faelligkeitsdatum(typ_cfg)
+        bem = self.t_bemerkung.toPlainText().strip()
+        footer = (getattr(self, "_word_footer_override", None)
+                  or self.app.get_footer_text())
+        if bem:
+            footer = bem + ("\n" + footer if footer else "")
+        status = status_override or typ_cfg.get("status_neu", "ausgestellt")
+        record = {"id": uuid.uuid4().hex, "rechnungsnummer": nummer,
+                "betreff": self.e_betreff.text().strip(),
+                "formular_werte": self._formular_werte(),
+                "formular_datensaetze": self._formular_datensaetze(),
+                "anhaenge": list(getattr(self, "_gesicherte_anhaenge", (self.rec or {}).get("anhaenge", []))),
+                "typ": typ,
+                "beleg_richtung": typ_cfg.get("beleg_richtung", "ausgang"),
+                "tse_erforderlich": bool(typ_cfg.get("tse_erforderlich", False)),
+                "firma_snapshot": company_data_to_storage(
+                    self.app.get_company_data()),
+                "empfaenger": (self._reisekosten_empfaenger()
+                               if typ == "Reisekostenabrechnung"
+                               else self._empfaenger()),
+                "items": self._items_final(),
+                "footer_notes": footer, "bemerkung": bem,
+                "freitext": "",   # Textzeilen sind reguläre Positionen
+                "pdf_unterschrift": bool(self.cfg.get(
+                    "unterschrift", False)),
+                "pdf_preise": bool(self.cfg.get(
+                    "preise_anzeigen", True)),
+                "datum": datetime.now().strftime("%d.%m.%Y"),
+                "uhrzeit": datetime.now().strftime("%H:%M:%S"),
+                "faellig": faellig,
+                "buchungsart": ("betriebsausgabe" if typ == "Reisekostenabrechnung" or typ_cfg.get("beleg_richtung") == "eingang" else "umsatz"),
+                "kostenkategorie": ("Reisekosten" if typ == "Reisekostenabrechnung" else ""),
+                "gesamtbetrag": 0.0 if typ == "Lieferschein" else gesamt,
+                "bezahlter_betrag": gesamt if typ in bezahlt_typen
+                else 0.0,
+                "status": status, "mahnstufe": 0, "mahnungen": [],
+                "pdf_pfad": None, "zahlung": zahlung,
+                "skonto": self._skonto_config() if typ == "Rechnung"
+                else None,
+                "rabatt": self._rabatt_config(),
+                "bestellnr": self.bestellnr,
+                "rechnung_fuer": getattr(self, "rechnung_fuer", "") or "",
+                "global_footer_override":
+                    getattr(self, "_word_footer_override", None) or ""}
+        if (self.rec or {}).get("unternehmen_profil"):
+            record["unternehmen_profil"] = self.rec["unternehmen_profil"]
+            record["firma_snapshot"] = self.rec.get("firma_snapshot") or record["firma_snapshot"]
+        if typ == "Rechnung" and not getattr(self, '_import_modus', False):
+            direction = self.rechnung_richtung.currentData() or 'ausgang'
+            record['beleg_richtung'] = direction
+            record['buchungsart'] = 'betriebsausgabe' if direction == 'eingang' else 'umsatz'
+            if direction == 'eingang':
+                record['originalbelegnummer'] = self.rechnung_originalnr.text().strip()
+                record['erfassung_fremdrechnung'] = True
+        # Ausgabe-Art (Digital/Brief+Umschlag) mitführen — steuert das
+        # Brief-Layout beim Rendern UND den Nach-Erstellung-Dialog
+        # (Druck-Option bei Brief-Optimierung).
+        ausgabe = self._ausgabe_wahl()
+        if ausgabe:
+            record["ausgabe"] = ausgabe
+            if ausgabe.get("art") == "brief":
+                record["umschlag"] = ausgabe.get("umschlag", "din-lang")
+        # Word-Roundtrip: in Word geänderter Titel + eingefügte Bilder
+        # mit in den Record geben (nur wenn tatsächlich vorhanden).
+        if getattr(self, "_word_titel", None):
+            record["pdf_titel_override"] = self._word_titel
+        if getattr(self, "_word_bilder", None):
+            from services.word_import import _b64 as _wb64
+            record["bilder"] = [
+                {"name": n,
+                 "daten_b64": d if isinstance(d, str) else _wb64(d),
+                 "typ": "word"}
+                for n, d in self._word_bilder]
+        # Per-document layout is a snapshot, never a global template edit.
+        if self._reportlab_dokument_spec is not None and not (self.cfg or {}).get('bon_only'):
+            record['reportlab_dokument_spec'] = self._reportlab_dokument_spec
+        native_pdf = getattr(self, '_reportlab_original_pdf', None)
+        if native_pdf and not (self.cfg or {}).get('bon_only') and self._reportlab_dokument_spec is None:
+            record['reportlab_original_pdf'] = native_pdf
+        importdaten = getattr(self, "_import_daten", None)
+        if importdaten:
+            record["beleg_richtung"] = importdaten["beleg_richtung"]
+            record["buchungsart"] = "betriebsausgabe" if importdaten["beleg_richtung"] == "eingang" else "umsatz"
+            record["originalbelegnummer"] = importdaten.get("quellnummer", "")
+            record["import_quelle"] = getattr(self, "_gesicherte_importquelle", {})
+            if importdaten.get("e_rechnung"):
+                e_rechnung = importdaten["e_rechnung"]
+                record["e_rechnung_import"] = e_rechnung
+                if typ != "Rechnung":
+                    record["kaeuferreferenz"] = e_rechnung.get("kaeuferreferenz", "")
+                bezahlt = e_rechnung.get("vorauszahlung", 0)
+                if bezahlt > 0 and record["gesamtbetrag"] > 0:
+                    record["bezahlter_betrag"] = bezahlt
+                    record["status"] = "bezahlt" if bezahlt >= record["gesamtbetrag"] else "teilweise"
+            if importdaten.get("datum"):
+                record["datum"] = importdaten["datum"]
+                if typ_cfg.get("faellig_tage") is not None:
+                    record["faellig"] = (datetime.strptime(importdaten["datum"], "%d.%m.%Y") + timedelta(days=int(typ_cfg["faellig_tage"]))).strftime("%d.%m.%Y")
+            if importdaten.get("faellig"):
+                record["faellig"] = importdaten["faellig"]
+        if typ == "Rechnung" and self.typ == "Rechnung":
+            record.update(self._rechnungsangaben_daten(nummer))
+        from core.reisekosten_buchung import normalisiere_finanzbeleg
+        return normalisiere_finanzbeleg(record)
+
+    def _render(self):
+        # Rabattzeile aktuell halten (Mengen-/Positionsänderungen ändern
+        # die Rabattbasis); Guard gegen Rekursion über _rabatt_sync
+        if (getattr(self, "cb_rabatt", None) is not None
+                and self.typ != "Gutschein"
+                and self.cfg is not None
+                and self.cfg.get("rabatt_erlaubt")
+                and self.cb_rabatt.isChecked()
+                and not any(it.get("rabatt_manuell") for it in self.items)
+                and not getattr(self, "_in_rabatt_sync", False)):
+            self._in_rabatt_sync = True
+            try:
+                self._rabatt_sync()
+            finally:
+                self._in_rabatt_sync = False
+        self._pos_render_table()
+        brutto = sum(i["menge"] * i["preis"] for i in self.items)
+        netto = sum(i["menge"] * i["preis"] / (1 + i.get("mwst", 0) / 100)
+                    for i in self.items)
+        mwst_teile = {}
+        for i in self.items:
+            satz = i.get("mwst", 0)
+            anteil = (i["menge"] * i["preis"] * (satz / 100)
+                      / (1 + satz / 100))
+            mwst_teile[satz] = mwst_teile.get(satz, 0) + anteil
+        self.lbl_netto.setText(f"Netto: {netto:.2f} EUR")
+        self.lbl_mwst.setText(
+            "MwSt: " + "  +  ".join(
+                f"{v:.2f} EUR ({s:.0f}%)"
+                for s, v in sorted(mwst_teile.items()))
+            if mwst_teile else "MwSt: 0.00 EUR")
+        self.lbl_total.setText(f"Gesamt: {brutto:.2f} EUR")
+        self._update_preview()
+

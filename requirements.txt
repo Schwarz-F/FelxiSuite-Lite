@@ -1,0 +1,36 @@
+# Desktop-Oberfläche
+PySide6>=6.7,<7
+# Dokumente, PDF, Exporte
+reportlab>=4,<5
+python-docx>=1.1,<2
+lxml>=5,<7
+Pillow>=10,<13
+qrcode>=7,<9
+openpyxl>=3.1,<4
+PyMuPDF>=1.24,<2
+# ECDSA-Schlüssel und Signaturverifikation der SE-API-TESTengine (nicht zertifiziert)
+cryptography>=42,<48
+# OCR unter Windows/Linux: Tesseract; macOS verwendet stattdessen das eingebaute Apple Vision
+pytesseract>=0.3.10,<1; sys_platform != "darwin"
+# Zahlungsanbieter, AD und sicherer Betriebssystem-Schlüsselbund
+httpx>=0.27,<1
+# Vertrauenswürdige HTTPS-Zertifikate: macOS-Schlüsselbund und CA-Bundle
+truststore>=0.10,<1; python_version >= "3.10"
+certifi>=2024.2
+ldap3>=2.9,<3
+keyring>=25,<27
+# Native macOS-Fenstersteuerung (Ampel-Buttons/Fullscreen) benötigt PyObjC.
+pyobjc-core>=10,<12; sys_platform == "darwin"
+pyobjc-framework-Cocoa>=10,<12; sys_platform == "darwin"
+# Optional (Windows): pywin32; Diagnose: psutil
+
+# ReportLab Document Designer (wird erst bei Bedarf als separater Prozess gestartet)
+fastapi>=0.110,<1
+uvicorn>=0.27,<1
+pydantic>=2.6,<3
+PySide6-WebEngine>=6.7,<7
+
+# macOS Vision-OCR über das integrierte Betriebssystem-Framework; kein Homebrew.
+pyobjc-framework-Vision>=10,<12; sys_platform == "darwin"
+# Browser-Pythonbibliothek wird mit Sortware installiert; Chromium selbst lädt sich bei Erstbedarf.
+playwright>=1.50,<2

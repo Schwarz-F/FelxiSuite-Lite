@@ -1,0 +1,226 @@
+"""Gemeinsamer Editor-Zusatz für Positions-Tabellen (Rechnungserstellung
+und Bondruck/Kassenbon).
+
+- ALLE Felder sind direkt in der Tabelle editierbar: Doppelklick (oder
+  F2 / Eingabe / Direkteingabe) auf das jeweilige Feld – der große
+  Positions-Editor öffnet sich NUR noch über den ⛶-Button.
+- Rabatt-Button: fragt Rabatt ab ('10%' oder '5.00', wie im POS) und
+  übergibt ihn an den Host (`_rabatt_anwenden`), der ihn je nach Kontext
+  als Rabatt-Position bzw. über die Rabatt-Box einarbeitet.
+
+Die Host-Klasse stellt bereit:
+- self.items           -> Positionsliste (Liste von Dicts)
+- self.table           -> QTableWidget mit 6 Spalten
+                         (Artikel, Bemerkung, Menge, Preis, MwSt, Summe)
+- self._pos_refresh()  -> nach Änderungen aufräumen (Render + Summen)
+- self._rabatt_anwenden(name, betrag, mwst, basis_gesamt)
+"""
+from PySide6.QtWidgets import (QPushButton, QAbstractItemView, QInputDialog,
+                               QMessageBox, QDialog,
+                               QHeaderView)
+
+from core.positionen_bearbeitung import position_aendern, positions_zahl
+from ui.positionen_tabellen import fuelle_positionstabelle
+
+COL_NAME, COL_BEM, COL_MENGE, COL_PREIS, COL_MWST, COL_SUMME = range(6)
+
+
+def _pos_float(text, extras=""):
+    """Kompatibler alter Importname für die zentrale Zahlenvalidierung."""
+    return positions_zahl(text, extras)
+
+
+class EditablePositionsTable:
+    """Mixin für inline-editierbare Positions-Tabellen (siehe Modul-Doc)."""
+
+    def _pos_setup_table(self, mit_rabatt=True, mit_freitext=True):
+        """Tabelle konfigurieren: Doppelklick editiert das einzelne Feld.
+        mit_rabatt=False lässt den 'Rabatt…'-Eintrag weg (z. B. Lieferschein);
+        mit_freitext=False den Freitext-Eintrag (Text gehört ins Freitext-
+        Feld, nicht in die Tabelle).
+        """
+        self._pos_updating = False
+        self.table.setEditTriggers(
+            QAbstractItemView.DoubleClicked
+            | QAbstractItemView.EditKeyPressed
+            | QAbstractItemView.AnyKeyPressed)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        self.table.itemChanged.connect(self._pos_cell_changed)
+        # Rechtsklick: Zelle/Zeile kopieren + Positions-Aktionen
+        from ui.context_menu import attach_standard_context_menu
+        actions = [
+            ("Artikel hinzufügen…", self._add_item_dialog),
+        ]
+        if mit_freitext:
+            actions.append(("Freitext-Position hinzufügen",
+                            self._add_freitext))
+        actions += [
+            ("Position entfernen", self._remove_item),
+            None,
+            ("Position nach oben", lambda: self._move_item(-1)),
+            ("Position nach unten", lambda: self._move_item(1)),
+        ]
+        if mit_rabatt:
+            actions += [None, ("Rabatt…", self._rabatt_dialog)]
+        actions.append(("Großer Positions-Editor…", self._positions_editor))
+        attach_standard_context_menu(self.table, actions=actions)
+
+    def _pos_cell_changed(self, item):
+        """Bearbeitung über die gemeinsame Qt-freie Positionslogik."""
+        if getattr(self, "_pos_updating", False):
+            return
+        zeile, spalte = item.row(), item.column()
+        if not 0 <= zeile < len(self.items):
+            return
+        felder = ("name", "beschreibung", "menge", "preis", "mwst", None)
+        feld = felder[spalte] if 0 <= spalte < len(felder) else None
+        if feld is None:
+            return
+        # Auch bei ungültigen Werten den angezeigten Originalwert wieder
+        # herstellen, statt einen falschen Text im Editor stehen zu lassen.
+        alter_name = str(self.items[zeile].get("name", ""))
+        ok = position_aendern(self.items[zeile], feld, item.text())
+        if ok and feld == "preis" and self.items[zeile].get("text") == "Freitext" \
+                and float(self.items[zeile].get("preis") or 0) != 0:
+            self.items[zeile].pop("text", None)
+        if ok and feld in ("name", "beschreibung", "preis") and alter_name.startswith("Rabatt"):
+            # UI-Änderungen am Nachlass dürfen nicht beim Rendern von der
+            # automatisch berechneten Rabattvorlage überschrieben werden.
+            self.items[zeile]["rabatt_manuell"] = True
+        self._pos_refresh()
+
+    def _pos_render_table(self):
+        """Positionsliste in einem signalgeschützten Qt-Update anzeigen."""
+        self._pos_updating = True
+        try:
+            fuelle_positionstabelle(self.table, self.items)
+        finally:
+            self._pos_updating = False
+
+    # -------------------------------------------------- Toolbar-Aktionen
+    def _positions_editor(self):
+        """Großer Positions-Editor (Excel-/CSV-Import/Export, Duplizieren,
+        Summenleiste). Hosts können diese Methode überschreiben (z. B.
+        Rechnungserstellung mit eigenem Dialog); Standard ist der
+        gemeinsame ui.positionen_editor.PositionenEditor."""
+        from ui.positionen_editor import PositionenEditor
+        dlg = PositionenEditor(self.items, self)
+        if dlg.exec() == QDialog.Accepted:
+            self.items = [dict(i) for i in dlg.items]
+            self._pos_refresh()
+
+    def _add_freitext(self):
+        """Freitext-Position: reiner Text ohne Betrag (kein Bestand,
+        keine Summe) – für Zwischentexte in Aufstellungen oder Briefe."""
+        self.items.append({"name": "", "beschreibung": "", "menge": 1,
+                           "leerzeile": True, "preis": 0.0, "mwst": 0.0,
+                           "aus_lager": False, "art": "Ware"})
+        self._pos_refresh()
+        try:
+            # Freitext lebt in der Bemerkungs-Spalte (dorthin tippen)
+            self.table.editItem(
+                self.table.item(len(self.items) - 1, COL_BEM))
+        except AttributeError:
+            pass
+
+    def _add_item_dialog(self):
+        """Artikel-Dialog; Freitextzeile bleibt unverändert hängen."""
+        from ui.artikel_dialog import ArtikelHinzufuegenDialog
+        dlg = ArtikelHinzufuegenDialog(self)
+        if dlg.exec() != QDialog.Accepted or not dlg.result_item:
+            return
+        neu = dlg.result_item
+        for it in self.items:
+            if not it.get("leerzeile") and not neu.get("leerzeile") \
+                    and it.get("name") == neu.get("name") \
+                    and abs(it.get("preis", 0) - neu.get("preis", 0)) < 0.005 \
+                    and it.get("mwst") == neu.get("mwst") \
+                    and not it.get("beschreibung") \
+                    and not neu.get("beschreibung"):
+                it["menge"] += neu.get("menge", 1)
+                break
+        else:
+            self.items.append(neu)
+        self._pos_refresh()
+
+    def _remove_item(self):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()},
+                      reverse=True)
+        vorher = list(self.items)
+        for r in rows:
+            if 0 <= r < len(self.items):
+                del self.items[r]
+        hook = getattr(self, "_rabatt_positionen_geaendert", None)
+        if hook is not None:
+            hook(vorher)
+        self._pos_refresh()
+
+    def _move_item(self, delta):
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if len(rows) != 1:
+            return
+        r = rows[0]
+        n = r + delta
+        if 0 <= n < len(self.items):
+            self.items[r], self.items[n] = self.items[n], self.items[r]
+            self._pos_refresh()
+            self.table.selectRow(n)
+
+    def _rabatt_button(self, text="%"):
+        """Rabatt-Button für die Toolbar erzeugen (Host merkt sich ihn,
+        um ihn je nach Dokumenttyp ein-/auszublenden)."""
+        b = QPushButton(text)
+        b.setProperty("class", "secondary")
+        b.setFixedWidth(40)
+        b.setMinimumHeight(28)
+        b.setToolTip("Rabatt auf die Summe aller Positionen "
+                     "('10%' oder '5.00')")
+        b.clicked.connect(self._rabatt_dialog)
+        self.btn_rabatt = b
+        return b
+
+    # -------------------------------------------------- Rabatt-Dialog
+    def _rabatt_dialog(self):
+        if getattr(self, "_rabatt_offen", False):
+            return
+        self._rabatt_offen = True
+        try:
+            items = [i for i in self.items if i.get("preis", 0) > 0]
+            gesamt = round(sum(i["menge"] * i["preis"] for i in items), 2)
+            if gesamt <= 0:
+                return QMessageBox.information(
+                    self, "Rabatt", "Keine Positionen vorhanden.")
+            text, ok = QInputDialog.getText(
+                self, "Rabatt",
+                "Rabatt eingeben (z. B. '10%' oder '5.00'):")
+            if not ok or not text.strip():
+                return
+            text = text.strip().replace(",", ".")
+            try:
+                if text.endswith("%"):
+                    prozent = float(text[:-1])
+                    if not 0 < prozent <= 100:
+                        raise ValueError
+                    betrag = round(gesamt * prozent / 100, 2)
+                    name = f"Rabatt ({prozent:g}%)"
+                    prozent = round(prozent, 2)
+                else:
+                    betrag = round(float(text), 2)
+                    name = "Rabatt"
+                    prozent = None
+            except ValueError:
+                return QMessageBox.warning(self, "Rabatt",
+                                           "Ungültige Eingabe.")
+            if betrag <= 0 or betrag - gesamt > 0.005:
+                return QMessageBox.warning(self, "Rabatt",
+                                           "Ungültiger Rabattbetrag.")
+            mwst_text, ok = QInputDialog.getItem(
+                self, "Rabatt", "MwSt-Satz des Rabatts:",
+                ["0", "7", "19"], 0, False)
+            if not ok:
+                return
+            self._rabatt_anwenden(name, betrag, float(mwst_text),
+                                  gesamt, prozent)
+        finally:
+            self._rabatt_offen = False
