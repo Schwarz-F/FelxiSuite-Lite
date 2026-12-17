@@ -52,7 +52,7 @@ class ReportLabBibliothekDialog(QDialog):
             # aus Sortware nicht mehr geöffnet werden.
             self.setWindowFlags(Qt.Widget)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
-        self.setWindowTitle("ReportLab Designer – Sortware-Vorlagen")
+        self.setWindowTitle("ReportLab Designer – FelxiSuite Lite Vorlagen")
         if not eingebettet:
             self.resize(1020, 650)
         self._tasks = []

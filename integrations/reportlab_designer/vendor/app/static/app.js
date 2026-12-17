@@ -1704,7 +1704,7 @@ function demoText(value, row = null) {
   if (!S.sortware || !S.sortwareDemo || typeof value !== "string") return value;
   if (S.spec?.word_import) {
     const aliases = {titel:"beleg.titel", typ:"beleg.typ", nummer:"beleg.nummer",
-      nummer_label:"beleg.nummer_label", datum:"beleg.datum", faellig:"beleg.faellig",
+      nummer_label:"beleg.nummer_label", datum:"beleg.datum", bearbeiter:"beleg.bearbeiter", faellig:"beleg.faellig",
       bestellnr:"beleg.bestellnr", summe_brutto:"beleg.gesamt", bemerkung:"beleg.bemerkung",
       intro_text:"beleg.intro_text", footer_notes:"beleg.footer_notes", zahlung_zeilen:"beleg.zahlung_info"};
     const wordValues=S.sortwareDemo.word_values || {};
@@ -2107,7 +2107,7 @@ function headerAlignmentX(align, x, width, pageWidth) {
 function headerText(props, field) {
   return demoText(String(props[field] || '')).split(/<br\s*\/?>|\n/i).filter(line => {
     const plain = line.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
-    return plain && !(field === 'details_text' && ['Referenz:', 'Fällig am:', 'Kundennummer:'].includes(plain));
+    return plain && !(field === 'details_text' && ['Referenz:', 'Fällig am:', 'Kundennummer:', 'Bearbeiter:'].includes(plain));
   }).join('<br/>');
 }
 function headerLogo(p) {

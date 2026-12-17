@@ -4,10 +4,12 @@ from html import escape, unescape
 import re
 
 CONTENT_KEYS = ('company_text', 'recipient_text', 'details_text', 'sender_text')
+LEGACY_DETAILS_TEXT = '{{beleg.nummer_label}}: {{beleg.nummer}}<br/>Datum: {{beleg.datum}}'
+DEFAULT_DETAILS_TEXT = LEGACY_DETAILS_TEXT + '<br/>Bearbeiter: {{beleg.bearbeiter}}'
 DEFAULTS = {
     'company_text': '<b>{{firma.name}}</b><br/>{{firma.adresse}}<br/>{{firma.kontakt}}',
     'recipient_text': '{{kunde.name}}<br/>{{kunde.adresse}}',
-    'details_text': '{{beleg.nummer_label}}: {{beleg.nummer}}<br/>Datum: {{beleg.datum}}',
+    'details_text': DEFAULT_DETAILS_TEXT,
     'sender_text': '{{firma.name}} · {{firma.adresse}}',
     'sortwareImageId': 'firma.logo', 'file': '', 'show_logo': True,
 }
@@ -165,7 +167,7 @@ def header_layout(props, page_width, page_height, *, first=True):
         for line in lines:
             plain = unescape(re.sub(r'<[^>]+>', '', line)).strip()
             if plain and not (field == 'details_text' and plain in
-                              ('Referenz:', 'Fällig am:', 'Kundennummer:')):
+                              ('Referenz:', 'Fällig am:', 'Kundennummer:', 'Bearbeiter:')):
                 cleaned.append(line)
         if not cleaned:
             return 0

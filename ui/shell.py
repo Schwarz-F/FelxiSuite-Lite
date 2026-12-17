@@ -1119,6 +1119,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
 
     def _refresh_commands(self):
         window = self.window()
+        if getattr(window, 'tabs', self) is not self:
+            return
         actions = getattr(window, '_ribbon_aktionen', None)
         if actions is None or self._current < 0:
             return

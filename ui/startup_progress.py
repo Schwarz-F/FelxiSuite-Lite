@@ -30,7 +30,7 @@ class _MigrationWorker(QThread):
 class MigrationsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('Sortware – Altdaten migrieren')
+        self.setWindowTitle('FelxiSuite Lite – Altdaten migrieren')
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowCloseButtonHint)
         self.setMinimumWidth(520)
         self._fehlermeldung = None

@@ -209,6 +209,25 @@ def reiseoptionspreise(root, values):
         parent.insert(pos, deepcopy(table._tbl))
 
 
+def zusatzleistungs_werte(values):
+    from core.reisezusatzleistungen import zusatzleistungen
+    ergebnis = {}
+    angebote = zusatzleistungen(values)
+    for angebot in angebote:
+        prefix = f'leistung{angebot["id"]}.'
+        ergebnis.update({
+            prefix + 'nummer': str(angebot['nummer']),
+            prefix + 'zeitraum_anzeige': angebot['zeitraum'],
+            prefix + 'preis_anzeige': angebot['preis_anzeige'],
+            prefix + 'status_anzeige': angebot['status'],
+        })
+    ergebnis['zusatzvergleich'] = "\n".join(
+        f"{angebot['titel']} · {angebot['zeitraum']} · {angebot['preis_anzeige']}"
+        for angebot in angebote
+    ) or 'Keine Zusatzleistungen eingetragen'
+    return ergebnis
+
+
 def leistungsblock(root, values):
     """Repeat editable {{leistungen}} ... {{/leistungen}} DOCX blocks.
 

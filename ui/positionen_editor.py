@@ -161,12 +161,14 @@ class PositionenWidget(QWidget):
         datum = default_date(self)
         for it in self.items:
             if it.get("leistungsdatum", "") == datum and it["name"] == art.get("name") \
+                    and it.get("artikel_id") == art.get("id") \
                     and not it.get("beschreibung") \
                     and abs(it["preis"] - art.get("vk_preis", 0)) < 0.005:
                 it["menge"] += 1
                 break
         else:
             self.items.append({"leistungsdatum": datum, "name": art.get("name", ""),
+                               "artikel_id": art.get("id"),
                                "artikelnr": art.get("artikelnr", ""),
                                "beschreibung": art.get("beschreibung", ""),
                                "menge": 1,
@@ -271,7 +273,8 @@ class PositionenWidget(QWidget):
         if not 0 <= zeile < len(self.items):
             return
         from ui.positions_dates import change_date
-        if change_date(self, item, 7):
+        if spalte == 7:
+            change_date(self, item, 7)
             self._render()
             return
         felder = ("name", "artikelnr", "beschreibung", "menge", "preis", "mwst", None)
@@ -290,7 +293,11 @@ class PositionenWidget(QWidget):
             render_dates(self, 7)
         finally:
             self._updating = False
-        bd = compute_tax_breakdown(self.items)
+        try:
+            bd = compute_tax_breakdown(self.items)
+        except ValueError as exc:
+            self.lbl_summen.setText(str(exc))
+            return
         brutto = sum(b["brutto"] for b in bd)
         netto = sum(b["netto"] for b in bd)
         mwst = sum(b["mwst"] for b in bd)

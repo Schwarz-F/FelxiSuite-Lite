@@ -250,6 +250,8 @@ def build_reisevergleich_pdf(path, *, company=None, recipient=None, meta=None, r
             picture = _image(h['foto'])
             if picture:
                 elements.append(picture)
+                if h['foto_quelle']:
+                    elements.append(P('Bildquelle: ' + short(h['foto_quelle'], 200), small))
                 elements.append(Spacer(1,5))
             detail_rows = [
                 [P('ZEITRAUM',label), P('PREIS PRO NACHT',label)],

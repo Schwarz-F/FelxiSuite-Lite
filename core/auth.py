@@ -5,7 +5,10 @@ import json
 import hashlib
 import secrets
 import hmac
+import ssl
+import tempfile
 from datetime import datetime
+from pathlib import Path
 
 from core import storage as _S
 from core.storage import _load, _save
@@ -68,6 +71,7 @@ PERMISSIONS = [
     ("akt_personal_plan",     "Aktion: Dienstplan bearbeiten"),
     ("akt_personal_meldungen", "Aktion: Meldewesen exportieren"),
     ("akt_github_release", "Aktion: GitHub-Releases veröffentlichen"),
+    ("akt_update_installieren", "Aktion: Softwareupdates installieren"),
     ("akt_personal_bescheinigungen", "Aktion: Bescheinigungen/Überweisungsliste"),
 ]
 ALL_PERMISSION_KEYS = [k for k, _ in PERMISSIONS]
@@ -335,7 +339,8 @@ RECHTE_KATEGORIEN = [
       "akt_personal_meldungen", "akt_personal_bescheinigungen",
       "akt_lohn"]),
     ("Einstellungen & Admin",
-     ["tab_einstellungen", "akt_benutzer_verwalten", "akt_systemvorlagen_bearbeiten", "akt_github_release"]),
+     ["tab_einstellungen", "akt_benutzer_verwalten", "akt_systemvorlagen_bearbeiten",
+      "akt_update_installieren", "akt_github_release"]),
 ]
 
 # Konsistenz-Wächte: Alle Rechte müssen genau EINEM Ordner zugeordnet
@@ -347,7 +352,7 @@ assert sorted(k for _kat, keys in RECHTE_KATEGORIEN for k in keys) \
 # Rechte, die nur 'admin' unabhängig von Gruppen IMMER besitzt
 # (Schutz kritischer Bereiche auch bei fehlkonfigurierten Gruppen).
 ADMIN_IMMER = {"akt_benutzer_verwalten", "tab_einstellungen",
-               "akt_systemvorlagen_bearbeiten"}
+               "akt_systemvorlagen_bearbeiten", "akt_update_installieren"}
 
 DEFAULT_GRUPPEN = {
     "Administratoren": {"rechte": list(ALL_PERMISSION_KEYS), "ad_gruppe": ""},
@@ -392,7 +397,7 @@ def save_benutzer(b):
 # bleiben unangetastet.
 # Stand 2: 'akt_wws_lieferanten' (neues Band der Unterseite Lieferanten)
 # wurde zu den Default-Rechten der Administratoren-Gruppe ergänzt.
-RECHTE_MIGRATIONSSTAND = 2
+RECHTE_MIGRATIONSSTAND = 3
 
 
 def load_gruppen_cfg():
@@ -400,8 +405,11 @@ def load_gruppen_cfg():
     if not g:
         g = json.loads(json.dumps(DEFAULT_GRUPPEN))
         _save(_personal_path(), "gruppen", g)
-    elif _migriere_gruppen_rechte(g):
-        save_gruppen_cfg(g)
+    elif _load(_personal_path(), "rechte_migrationsstand", 0) < RECHTE_MIGRATIONSSTAND:
+        with _S.transaction():
+            g = _load(_personal_path(), "gruppen", {})
+            if _migriere_gruppen_rechte(g):
+                save_gruppen_cfg(g)
     return g
 
 
@@ -411,14 +419,23 @@ def _migriere_gruppen_rechte(g):
     if stand >= RECHTE_MIGRATIONSSTAND:
         return False
     geaendert = False
-    for name, standard in DEFAULT_GRUPPEN.items():
-        eintrag = g.get(name)
+    if stand < 2:
+        for name, standard in DEFAULT_GRUPPEN.items():
+            eintrag = g.get(name)
+            if not isinstance(eintrag, dict):
+                continue
+            vorhanden = set(eintrag.get("rechte", []))
+            ergaenz = [k for k in standard.get("rechte", []) if k not in vorhanden
+                       and k != "akt_update_installieren"]
+            if ergaenz:
+                eintrag["rechte"] = list(eintrag.get("rechte", [])) + ergaenz
+                geaendert = True
+    for eintrag in g.values():
         if not isinstance(eintrag, dict):
             continue
-        vorhanden = set(eintrag.get("rechte", []))
-        ergaenz = [k for k in standard.get("rechte", []) if k not in vorhanden]
-        if ergaenz:
-            eintrag["rechte"] = list(eintrag.get("rechte", [])) + ergaenz
+        rechte = eintrag.get("rechte") or []
+        if "akt_github_release" in rechte and "akt_update_installieren" not in rechte:
+            eintrag["rechte"] = [*rechte, "akt_update_installieren"]
             geaendert = True
     _save(_personal_path(), "rechte_migrationsstand", RECHTE_MIGRATIONSSTAND)
     return geaendert
@@ -443,34 +460,31 @@ def ensure_admin():
     Das Passwort wird nur beim Erzeugen in einer lokal geschützten
     Einrichtungsdatei abgelegt; diese muss der Betreiber danach löschen.
     """
-    benutzer = load_benutzer()
-    if benutzer:
-        return
-    from pathlib import Path
-    # Login darf erst bereitgestellt werden, nachdem ein sicheres
-    # individuelles Geheimnis existiert. Windows-ACLs sind Sache der
-    # Installation; unter POSIX wird der Zugriff auf den Nutzer begrenzt.
     setup_path = Path(_S.data_dir()) / "ADMIN_ERSTEINRICHTUNG.txt"
-    kennwort = secrets.token_urlsafe(24)
-    fd = os.open(setup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            out.write("Sortware Ersteinrichtung\n"
-                      "Benutzer: admin\n"
-                      f"Einmalpasswort: {kennwort}\n"
-                      "Nach der Einrichtung dieses Passwort ändern "
-                      "und diese Datei löschen.\n")
-            out.flush()
-            os.fsync(out.fileno())
-    except Exception:
-        setup_path.unlink(missing_ok=True)
-        raise
-    salt, h = _hash_pw(kennwort)
-    benutzer.append({"login": "admin", "name": "Administrator",
-                     "salt": salt, "hash": h, "aktiv": True,
-                     "gruppen": ["Administratoren"], "quelle": "lokal",
-                     "passwortwechsel_erforderlich": True})
-    save_benutzer(benutzer)
+    with _S.transaction():
+        if load_benutzer():
+            return
+        kennwort = secrets.token_urlsafe(24)
+        salt, h = _hash_pw(kennwort)
+        fd, vorlaeufig = tempfile.mkstemp(prefix=".admin-einrichtung-", dir=setup_path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write("FelxiSuite Lite – Ersteinrichtung\n"
+                          "Benutzer: admin\n"
+                          f"Einmalpasswort: {kennwort}\n"
+                          "Nach der Einrichtung dieses Passwort ändern und diese Datei löschen.\n")
+                out.flush()
+                os.fsync(out.fileno())
+            # Bei einer Unterbrechung vor dem Commit kann der nächste Start
+            # eine verwaiste Datei ersetzen. Der DB-Schreiblock serialisiert
+            # die Einrichtung auch zwischen mehreren Prozessen.
+            os.replace(vorlaeufig, setup_path)
+            save_benutzer([{"login": "admin", "name": "Administrator",
+                            "salt": salt, "hash": h, "aktiv": True,
+                            "gruppen": ["Administratoren"], "quelle": "lokal",
+                            "passwortwechsel_erforderlich": True}])
+        finally:
+            Path(vorlaeufig).unlink(missing_ok=True)
     return str(setup_path)
 
 
@@ -636,16 +650,19 @@ def login_ldap(login, passwort):
     if not cfg.get("aktiv"):
         return None
     try:
-        from ldap3 import Server, Connection, ALL
+        from ldap3 import Server, Connection, Tls, NONE, AUTO_BIND_NO_TLS, AUTO_BIND_TLS_BEFORE_BIND
         from ldap3.utils.conv import escape_filter_chars
     except ImportError:
         return None
     try:
-        server = Server(cfg["server"], port=int(cfg.get("port", 389)),
-                        use_ssl=bool(cfg.get("use_ssl")), get_info=ALL)
+        ldaps = bool(cfg.get("use_ssl"))
+        tls = Tls(validate=ssl.CERT_REQUIRED)
+        server = Server(cfg["server"], port=int(cfg.get("port", 636 if ldaps else 389)),
+                        use_ssl=ldaps, tls=tls, get_info=NONE, connect_timeout=5)
         bind_dn = cfg["bind_user_template"].format(login=login)
         conn = Connection(server, user=bind_dn, password=passwort,
-                          auto_bind=True)
+                          auto_bind=AUTO_BIND_NO_TLS if ldaps else AUTO_BIND_TLS_BEFORE_BIND,
+                          receive_timeout=10)
         conn.search(cfg["base_dn"],
                     f"(|(sAMAccountName={escape_filter_chars(login)})(uid={escape_filter_chars(login)}))",
                     attributes=["displayName", cfg.get("gruppen_attribut",

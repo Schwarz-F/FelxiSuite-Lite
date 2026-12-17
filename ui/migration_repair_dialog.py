@@ -55,7 +55,7 @@ class MigrationsReparaturDialog(QDialog):
 
     def __init__(self, fehlermeldung='', parent=None):
         super().__init__(parent)
-        self.setWindowTitle('Migration reparieren – Sortware')
+        self.setWindowTitle('Migration reparieren – FelxiSuite Lite')
         self.resize(1120, 760)
         self.setMinimumSize(800, 550)
         self.fixes = None

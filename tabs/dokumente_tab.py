@@ -657,7 +657,7 @@ class DokumenttypenPanel(QWidget):
         self.table.setRowCount(len(zeilen))
         for r, (name, cfg) in enumerate(zeilen):
             # Typ (mit Präfix-Badge)
-            typ_item = QTableWidgetItem(name)
+            typ_item = QTableWidgetItem(name if name.strip() else "Unbenannter Alt-Dokumenttyp (inaktiv)")
             typ_item.setData(Qt.UserRole, name)
             self.table.setItem(r, 0, typ_item)
             self.table.setItem(r, 1, QTableWidgetItem(cfg.get("prefix", "")))
@@ -1233,7 +1233,11 @@ class DokumenttypenPanel(QWidget):
         # Bestehende Datei wird nicht gelöscht (Altbestände bleiben rekonstruierbar).
         cfg["docx_vorlage"] = ""
         daten[name] = cfg
-        save_doktypen(daten)
+        try:
+            save_doktypen(daten)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Dokumenttyp", str(exc))
+            return
         self.kategorie_editor.speichern(name, "dokument")
         # Bon-Design des Typs persistieren (aus dem Bon-Druck-Tab)
         if getattr(self, "bon_designer", None) is not None:

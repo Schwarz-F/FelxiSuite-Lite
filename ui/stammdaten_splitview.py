@@ -35,7 +35,12 @@ def splitter_absichern(splitter, *, minimum=300, table_minimum=0, detail_minimum
     def moved(_pos, _index):
         if splitter.orientation() != Qt.Horizontal or not splitter.isVisible():
             return
-        width = splitter.width() - splitter.handleWidth()
+        sizes = splitter.sizes()
+        if len(sizes) != 2:
+            return
+        # QSplitter verteilt die Größen innerhalb seines Inhaltsrechtecks.
+        # Die Außenränder gehören nicht zum Platz, den die Kinder teilen.
+        width = sum(sizes)
         # Auch die anfangs sichtbare Position muss nach dem Ziehen
         # wieder erreichbar bleiben. Starre 800-px-Grenzen und eine
         # 42-Prozent-Sperre verhinderten dies insbesondere bei Personal.
@@ -49,14 +54,12 @@ def splitter_absichern(splitter, *, minimum=300, table_minimum=0, detail_minimum
         rechts_min = max(grenze, min(detail_minimum, round(width * 0.30)))
         if width < links_min + rechts_min:
             return
-        sizes = splitter.sizes()
-        if len(sizes) != 2 or (sizes[0] >= links_min and sizes[1] >= rechts_min):
+        if sizes[0] >= links_min and sizes[1] >= rechts_min:
             return
         splitter.blockSignals(True)
         try:
             left = max(links_min, min(width - rechts_min, sizes[0]))
-            if abs(left - sizes[0]) > 2:
-                splitter.setSizes([left, width - left])
+            splitter.setSizes([left, width - left])
         finally:
             splitter.blockSignals(False)
     splitter.splitterMoved.connect(moved)
@@ -545,6 +548,7 @@ class SplitDetailManager(QObject):
             self.dialog.activateWindow()
             return True
         self._before_dialog_sizes = list(self.splitter.sizes())
+        self._groessen_merken()
         self.dialog = DetailFenster(self)
         self.detail.setParent(None)
         self.dialog.scroll.setWidget(self.detail)

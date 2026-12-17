@@ -11,6 +11,8 @@ import os
 import json
 import copy
 import logging
+import shutil
+import tempfile
 from core import database as _db
 import platform
 import sys
@@ -354,15 +356,23 @@ def append_beleg(record):
     append_array_item(BELEGE_PATH, "belege", record)
 
 
-def store_mandat_file(src_path, kunden_name):
+def store_mandat_file(src_path, kunden_name, kunden_id=None):
     """Kopiert die Mandatsdatei in die lokale Ablage, liefert den neuen Pfad."""
     ext = os.path.splitext(src_path)[1].lower() or ".pdf"
     safe = "".join(c for c in kunden_name if c.isalnum() or c in "-_ ")
-    safe = safe.strip().replace(" ", "_")
-    dest = os.path.join(MANDATE_DIR,
-                        f"{safe}_{datetime.now().strftime('%Y%m%d%H%M%S')}{ext}")
-    with open(src_path, "rb") as fsrc, open(dest, "wb") as fdst:
-        fdst.write(fsrc.read())
+    safe = safe.strip().replace(" ", "_")[:64] or "Mandat"
+    ident = "".join(c for c in str(kunden_id or "") if c.isalnum())[:36]
+    with open(src_path, "rb") as fsrc:
+        fd, dest = tempfile.mkstemp(prefix=f"{safe}_{ident + '_' if ident else ''}",
+                                    suffix=ext, dir=MANDATE_DIR)
+        try:
+            with os.fdopen(fd, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+                fdst.flush()
+                os.fsync(fdst.fileno())
+        except BaseException:
+            os.unlink(dest)
+            raise
     return dest
 
 

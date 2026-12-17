@@ -91,19 +91,21 @@ def binde_word_spec(spec, context):
     values = dict(values)
     ids = sorted({int(match[1]) for key,value in values.items()
                   if value and (match := re.fullmatch(r"hotel([1-9][0-9]*)\..+", key))})
-    def repeat_hotels(nodes):
-        start = next((i for i,n in enumerate(nodes) if n.get('props',{}).get('text','').strip() == '{{hotels}}'),None)
+    def repeat_block(nodes, gruppe, singular, id_liste):
+        begin, finish = '{{' + gruppe + '}}', '{{/' + gruppe + '}}'
+        start = next((i for i,n in enumerate(nodes) if n.get('props',{}).get('text','').strip() == begin),None)
         if start is None:return
-        end = next((i for i in range(start+1,len(nodes)) if nodes[i].get('props',{}).get('text','').strip() == '{{/hotels}}'),None)
-        if end is None:raise ValueError('Hotelblock ohne Endmarke {{/hotels}}')
+        end = next((i for i in range(start+1,len(nodes)) if nodes[i].get('props',{}).get('text','').strip() == finish),None)
+        if end is None:
+            raise ValueError(f'Wiederholungsblock ohne Endmarke {finish}')
         source = nodes[start+1:end]; expanded=[]
         import json
-        suffixes = set(re.findall(r"\{\{[#/]?hotel\.([A-Za-z_][A-Za-z_0-9]*)\}\}", json.dumps(source)))
+        suffixes = set(re.findall(r"\{\{[#/]?" + singular + r"\.([A-Za-z_][A-Za-z_0-9]*)\}\}", json.dumps(source)))
         def rename(node,ident):
             mapping={}
             def ids(value):
                 if isinstance(value,dict):
-                    if 'id' in value:mapping[value['id']]=value['id']+'_hotel'+str(ident)
+                    if 'id' in value:mapping[value['id']]=value['id']+'_'+singular+str(ident)
                     for child in value.values():ids(child)
                 elif isinstance(value,list):
                     for child in value:ids(child)
@@ -112,20 +114,25 @@ def binde_word_spec(spec, context):
                 if isinstance(value,dict):return {key:transform(item) for key,item in value.items()}
                 if isinstance(value,list):return [transform(item) for item in value]
                 if isinstance(value,str):
-                    if value=='hotel.foto':return f'hotel{ident}.foto'
+                    if value == singular + '.foto':
+                        return f'{singular}{ident}.foto'
                     value=mapping.get(value,value)
-                    for marker in ('{{hotel.', '{{#hotel.', '{{/hotel.'):
-                        value=value.replace(marker,marker.replace('hotel.',f'hotel{ident}.'))
+                    for prefix in ('{{', '{{#', '{{/'):
+                        value = value.replace(f'{prefix}{singular}.', f'{prefix}{singular}{ident}.')
                     return value
                 return value
             return transform(node)
-        for number,ident in enumerate(ids,1):
-            for suffix in suffixes:values.setdefault(f'hotel{ident}.{suffix}','')
-            values[f'hotel{ident}.nummer']=str(number)
+        for number,ident in enumerate(id_liste,1):
+            for suffix in suffixes:values.setdefault(f'{singular}{ident}.{suffix}','')
+            values[f'{singular}{ident}.nummer']=str(number)
             for node in source:
                 clone=rename(node,ident);expanded.append(clone)
         nodes[start:end+1]=expanded
-    repeat_hotels(spec['story'])
+    repeat_block(spec['story'], 'hotels', 'hotel', ids)
+    service_ids = sorted(int(match[1]) for key, value in values.items()
+                         if value and (match := re.fullmatch(r"leistung([1-9][0-9]*)\.nummer", key)))
+    repeat_block(spec['story'], 'leistungen', 'leistung', service_ids)
+    values.setdefault('zusatzvergleich', 'Keine Zusatzleistungen eingetragen')
     def text(t, extra=None):
         v={**values,**(extra or {})}
         # Kompakte Rechnungs-Zeile enthält ein festes Multiplikations-

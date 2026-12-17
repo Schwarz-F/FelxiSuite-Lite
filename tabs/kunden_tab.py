@@ -1593,7 +1593,11 @@ class KundenTab(QWidget):
             "PDF / Bilder (*.pdf *.png *.jpg *.jpeg)")
         if not path:
             return
-        self._mandat_datei = store_mandat_file(path, name)
+        try:
+            self._mandat_datei = store_mandat_file(
+                path, name, self._original_nr or self.e_kundennr.text().strip())
+        except OSError as exc:
+            return QMessageBox.warning(self, "Mandat", f"Mandat konnte nicht abgelegt werden: {exc}")
         self.lbl_mandat.setText(os.path.basename(self._mandat_datei))
         self.cb_sepa.setChecked(True)
 
@@ -1602,6 +1606,13 @@ class KundenTab(QWidget):
 
     def _open_mandat(self):
         if self._mandat_datei and os.path.exists(self._mandat_datei):
+            mandat = os.path.normcase(os.path.realpath(self._mandat_datei))
+            if any(k.get("kundennr") != self._original_nr and k.get("mandat_datei")
+                   and os.path.normcase(os.path.realpath(k["mandat_datei"])) == mandat
+                   for k in load_kunden()):
+                return QMessageBox.warning(self, "Mandat",
+                    "Diese Mandatsdatei ist mehreren Kunden zugeordnet. "
+                    "Bitte das Original prüfen und dem richtigen Kunden erneut zuordnen.")
             self.app._open_file(self._mandat_datei)
         else:
             QMessageBox.information(self, "Mandat",

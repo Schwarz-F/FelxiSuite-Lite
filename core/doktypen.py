@@ -608,19 +608,30 @@ def load_doktypen():
                 and "editor_felder" in cfg:
             daten[name]["editor_felder"] = list(cfg["editor_felder"])
             geaendert = True
+    for name, cfg in daten.items():
+        if not name.strip() and isinstance(cfg, dict) and cfg.get("aktiv", True):
+            cfg["aktiv"] = False
+            geaendert = True
     if geaendert:
         speichern = dict(daten)
         speichern["_version"] = _VERSION
-        save_doktypen(speichern)
+        save_doktypen(speichern, _migration=True)
         sig = _datei_signatur()      # Signatur nach dem Self-Heal-Schreiben
     _cache = (sig, deepcopy(daten), time.monotonic())
     return daten
 
 
-def save_doktypen(daten):
+def save_doktypen(daten, *, _migration=False):
     global _cache, _registry_revision
     os.makedirs(_data_dir(), exist_ok=True)
-    speichern = dict(daten)
+    speichern = deepcopy(daten)
+    legacy = _S.load_document(_path(), {})
+    for name, cfg in speichern.items():
+        if not name.strip():
+            if name not in legacy:
+                raise ValueError("Dokumenttyp benötigt eine Bezeichnung")
+            if isinstance(cfg, dict):
+                cfg["aktiv"] = False
     speichern.pop("Eingangsrechnung", None)
     speichern.pop("Änderungsrechnung", None)
     speichern.pop("Kassenbon", None)
@@ -629,6 +640,10 @@ def save_doktypen(daten):
             bearbeiten_storno_pflicht=False,
             aenderungsdokument_erstellen=True,
             aenderungsdokument_typ="Rechnungskorrektur")
+    if not _migration:
+        neu = _registry_fehler(speichern) - _registry_fehler(legacy)
+        if neu:
+            raise ValueError("\n".join(sorted(neu)))
     speichern["_version"] = _VERSION
     _S.save_document(_path(), speichern)
     # Fremde Aufrufer können alte/unvollständige Konfigurationen speichern.
@@ -636,6 +651,39 @@ def save_doktypen(daten):
     # Selbstheilung durchlaufen, bevor erneut kurzzeitig gecacht werden darf.
     _cache = None
     _registry_revision += 1
+
+
+def _registry_fehler(daten):
+    fehler = set()
+    namen = {}
+    ids = {}
+    gueltige_typen = {key for key, cfg in daten.items()
+                     if isinstance(cfg, dict) and key.strip()}
+    for name, cfg in daten.items():
+        if name == "_version":
+            continue
+        if not isinstance(cfg, dict):
+            fehler.add(f"Ungültige Konfiguration für Dokumenttyp {name!r}")
+            continue
+        normalisiert = name.strip().casefold()
+        if not normalisiert:
+            continue
+        namen.setdefault(normalisiert, []).append(name)
+        typ_id = str(cfg.get("id") or "").strip()
+        if typ_id:
+            ids.setdefault(typ_id, []).append(name)
+        folge = cfg.get("folgetypen") or []
+        if not isinstance(folge, list):
+            fehler.add(f"Folgetypen für {name!r} müssen eine Liste sein")
+        else:
+            for ziel in folge:
+                if not isinstance(ziel, str) or ziel not in gueltige_typen:
+                    fehler.add(f"Unbekannter Folgetyp {ziel!r} für {name!r}")
+    for gruppen, bezeichnung in ((namen, "Bezeichnung"), (ids, "ID")):
+        for typen in gruppen.values():
+            if len(typen) > 1:
+                fehler.add(f"Doppelte Dokumenttyp-{bezeichnung} für {', '.join(sorted(typen))}")
+    return fehler
 
 
 def doktyp(name):
@@ -698,7 +746,7 @@ def ist_aktiv(typ):
         # Verkäufe erstellen ausschließlich Quittungen.
         return False
     cfg = load_doktypen().get(typ)
-    return True if cfg is None else bool(cfg.get("aktiv", True))
+    return isinstance(cfg, dict) and bool(cfg.get("aktiv", True))
 
 
 def folgetypen(typ):

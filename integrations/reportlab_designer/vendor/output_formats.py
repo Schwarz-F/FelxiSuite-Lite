@@ -5,10 +5,10 @@ import math
 import re
 try:
     from .sortware_library import Bibliothek, VorlagenFehler, blank_spec, _lock
-    from .document_header import DEFAULTS
+    from .document_header import DEFAULTS, DEFAULT_DETAILS_TEXT, LEGACY_DETAILS_TEXT
 except ImportError:
     from sortware_library import Bibliothek, VorlagenFehler, blank_spec, _lock
-    from document_header import DEFAULTS
+    from document_header import DEFAULTS, DEFAULT_DETAILS_TEXT, LEGACY_DETAILS_TEXT
 
 
 def format_spec(name='Neuer Ausgabetyp', *, art='digital', umschlag='din-lang'):
@@ -92,7 +92,19 @@ class Ausgabetypen(Bibliothek):
             self._defaults()
 
     def _defaults(self):
-        keys={self._read_builtin(m) for m in self.liste(include_archived=True)}
+        entries = [(self._read_builtin(meta), meta) for meta in self.liste(include_archived=True)]
+        keys = {key for key, _ in entries}
+        # Unveränderte mitgelieferte Kopfzeilen erhalten eine neue Revision.
+        # Individuelle Änderungen und gebundene Beleg-Snapshots bleiben unangetastet.
+        for key, meta in entries:
+            if not key or meta.get('archiviert') or meta['revision'] != 1:
+                continue
+            spec = self.hole(meta['id'])['spec']
+            header = next((node for node in spec['decorations']['all']
+                           if node.get('id') == 'output_header'), None)
+            if header and header['props'].get('details_text') == LEGACY_DETAILS_TEXT:
+                header['props']['details_text'] = DEFAULT_DETAILS_TEXT
+                self.speichern(meta['id'], spec, erwartet=1)
         defaults=[('digital','Digital','digital','din-lang'),
                   ('brief-din-lang','Brief (DIN lang (Fenster links))','brief','din-lang'),
                   ('brief-c6-5','Brief (C6/5 (Fenster oben))','brief','c6-5'),

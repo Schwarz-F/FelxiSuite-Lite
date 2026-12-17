@@ -767,7 +767,7 @@ class AuftragsDatenpflegePanel(QWidget):
             "erhalten. Das ist kein Storno und führt keine Lagerkorrektur "
             "durch. Bereits ausgestellte Geschäftsunterlagen dürfen nur "
             "unter Beachtung der Aufbewahrungspflichten gelöscht werden. "
-            "Vor jeder Änderung erstellt Sortware eine vollständige "
+            "Vor jeder Änderung erstellt FelxiSuite Lite eine vollständige "
             "SQLite-Datenbanksicherung.")
         hinweis.setWordWrap(True)
         inner.addWidget(hinweis)
@@ -1268,7 +1268,7 @@ class BondruckerPanel(QWidget):
         from core.etikettendruck import etiketten_bytes
         from core.drucker import send_raw_windows, send_raw_cups
         try:
-            data = etiketten_bytes("Testetikett Sortware", 9.90, "TEST-001",
+            data = etiketten_bytes("Testetikett FelxiSuite Lite", 9.90, "TEST-001",
                                    settings=self.owner.settings)
             if platform.system() == "Windows":
                 send_raw_windows(printer, data)

@@ -151,8 +151,9 @@ class UmlagerungDialog(_BuchungsDialog):
         art_id = node.data(0, Qt.UserRole)
         name = node.data(1, Qt.UserRole)
         stamm = load_artikel()
-        return next((a for a in stamm if a.get("id") == art_id), None) \
-            or next((a for a in stamm if a.get("name") == name), None)
+        if art_id:
+            return next((a for a in stamm if a.get("id") == art_id), None)
+        return next((a for a in stamm if a.get("name") == name), None)
 
     def _filter(self):
         q = self.suche.text().strip().lower()
@@ -204,6 +205,7 @@ class UmlagerungDialog(_BuchungsDialog):
         try:
             LagerbewegungService().umlagern(
                 art["name"], von, nach, menge,
+                artikel_id=art.get("id"),
                 von_name=self.von.currentText(), nach_name=self.nach.currentText())
         except (ValueError, RuntimeError) as exc:
             return QMessageBox.warning(self, "Umlagerung", str(exc))
@@ -337,6 +339,7 @@ class WareneingangDialog(_BuchungsDialog):
             LagerbewegungService().bewegung(
                 art['name'] if art else name, menge, self.loc.currentData(),
                 typ='Eingang', info=self.lieferant.text().strip(),
+                artikel_id=art.get("id") if art else None,
                 ort_name=self.loc.currentText(), ek_preis=ek,
                 unbegrenzt_umstellen=umstellen, neu_anlegen=neu)
         except (ValueError, RuntimeError) as exc:

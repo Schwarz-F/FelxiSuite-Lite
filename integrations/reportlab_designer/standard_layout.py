@@ -41,6 +41,7 @@ def kompakter_systemstil(spec, key):
             '{{#nummer}}{{nummer_label}}: {{nummer}}{{/nummer}}'
             '{{#datum}}<br/>Datum: {{datum}}{{/datum}}'
             '{{#empfaenger.kundennr}}<br/>Kundennummer: {{empfaenger.kundennr}}{{/empfaenger.kundennr}}'
+            '{{#bearbeiter}}<br/>Bearbeiter: {{bearbeiter}}{{/bearbeiter}}'
             '{{#referenz}}<br/>Referenz: {{referenz}}{{/referenz}}'
             '{{#leistungsinfo}}<br/>{{leistungsinfo}}{{/leistungsinfo}}'
             '{{#faellig}}<br/>Fällig am: {{faellig}}{{/faellig}}'
@@ -76,6 +77,7 @@ def kompakter_systemstil(spec, key):
         props['details_text'] = (
             'Datum: {{datum}}'
             '{{#empfaenger.kundennr}}<br/>Kundennummer: {{empfaenger.kundennr}}{{/empfaenger.kundennr}}'
+            '{{#bearbeiter}}<br/>Bearbeiter: {{bearbeiter}}{{/bearbeiter}}'
             '{{#referenz}}<br/>Referenz: {{referenz}}{{/referenz}}'
             '{{#leistungsinfo}}<br/>{{leistungsinfo}}{{/leistungsinfo}}'
             '{{#faellig}}<br/>Fällig am: {{faellig}}{{/faellig}}'

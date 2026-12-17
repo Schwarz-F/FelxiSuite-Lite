@@ -3,6 +3,9 @@
 import os
 import sys
 import time
+import json
+from contextlib import ExitStack
+from pathlib import Path
 
 # Fruehester Python-Messpunkt. Die Zeit VOR dem Interpreterstart kann
 # Python nicht selbst erfassen; sie ist bei Windows-Startproblemen separat
@@ -91,6 +94,52 @@ def _baum_aufnehmen(win, ziel, layout_pfad):
 
 
 def main():
+    with ExitStack() as laufzeit:
+        _main(laufzeit)
+
+
+def _main(laufzeit):
+    from core import storage
+    from core.profilsperre import ProfilBelegt, profilsperre
+
+    update_marker = os.environ.pop("FELXI_UPDATE_HEALTH", "")
+    update_profil = os.environ.pop("FELXI_UPDATE_DATA_DIR", "")
+    hauptfenster_test = "--felxi-update-hauptfenster" in sys.argv
+    if hauptfenster_test and not update_marker:
+        raise SystemExit("Die Hauptfenster-Startprüfung benötigt ein laufendes Update.")
+    profil, profilfehler = _argv_wert("--datenprofil")
+    if profilfehler:
+        raise SystemExit(profilfehler)
+    pending = Path(__file__).resolve().parent / ".felxi-update-pending.json"
+    if pending.exists():
+        state = json.loads(pending.read_text(encoding="utf-8"))
+        work = Path(state["work"])
+        if not update_marker or Path(update_marker).resolve() != work / "started":
+            app = QApplication(sys.argv)
+            QMessageBox.critical(None, "Update unterbrochen",
+                                 f"Die Installation benötigt eine Wiederherstellung. Sicherung: {work}")
+            sys.exit(2)
+        # Der Worker schreibt die Start-PID direkt nach Popen. Bis dahin
+        # darf der Neustart keine Profildaten öffnen oder migrieren.
+        ablauf = time.monotonic() + 10
+        while state.get("app_pid") != os.getpid():
+            if state.get("app_pid") or time.monotonic() >= ablauf:
+                raise RuntimeError("Der Update-Worker hat diesen Neustart nicht bestätigt.")
+            time.sleep(0.05)
+            state = json.loads(pending.read_text(encoding="utf-8"))
+    elif update_marker:
+        raise RuntimeError("Zu dieser Update-Startprüfung fehlt der Installationsstatus.")
+    aktivprofil = update_profil if update_marker else profil
+    profilpfad = aktivprofil or storage.data_dir()
+    if not update_marker:
+        try:
+            laufzeit.enter_context(profilsperre(profilpfad))
+        except ProfilBelegt as exc:
+            app = QApplication(sys.argv)
+            QMessageBox.critical(None, "Datenprofil vorübergehend gesperrt", str(exc))
+            sys.exit(2)
+    if aktivprofil:
+        storage.setze_datenverzeichnis(aktivprofil)
     # Vollstaendige Startdiagnose: getrennte Zeiten vor/nach dem Login,
     # damit die Eingabezeit des Menschen NICHT als Ladezeit erscheint.
     # Nur statische Phasennamen + Millisekunden, niemals Kundendaten.
@@ -152,7 +201,7 @@ def main():
     from ui.startbildschirm import StartBildschirm, aktiver_startbildschirm
     splash = StartBildschirm()
     from core.github_updates import VERSION
-    splash.start(f"FelxiSuite Lite {VERSION} wird vorbereitet")
+    splash.start("Module werden vorbereitet")
     # Die Migration nutzt bereits einen echten Worker und einen eigenen
     # Fortschrittsdialog. Währenddessen nicht zwei Ladefenster zeigen.
     from core.database import migration_required
@@ -195,30 +244,39 @@ def main():
     start_log.record("05b Qt-Stylesheet anwenden und Fenster-Icon",
                      (time.perf_counter() - start_qss) * 1000)
     _startphase("05 Theme und Anwendungsdesign")
-    from core.root_cleanup import clean
-    try:
-        clean(__import__("pathlib").Path(__file__).resolve().parent)
-    except OSError:
-        import logging
-        logging.exception("Altstruktur konnte nicht archiviert werden")
-    splash.phase(f"Version {VERSION} – Anmeldung wird vorbereitet")
+    if hauptfenster_test:
+        splash.stop()
+        _hauptfenster_pruefen(app)
+        return
+    splash.phase("Anmeldung wird vorbereitet")
     from ui.login_dialog import LoginDialog
     splash.stop()
-    if os.environ.get("FELXI_UPDATE_HEALTH"):
-        from pathlib import Path
-        marker = Path(os.environ.pop("FELXI_UPDATE_HEALTH"))
-        marker.touch()
-        try:
-            from core.local_updates import cleanup_started_patch
-            cleanup_started_patch(marker.parent)
-        except Exception:
-            pass
     _startphase("06 Anmeldungskomponenten vorbereiten")
 
     # Abmelden (Benutzer-Menü oben rechts) führt zurück zum Login:
     # Bei _logged_out wird die Event-Loop neu gestartet.
     while True:
         dlg = LoginDialog()
+        if update_marker:
+            from core.local_updates import bestaetige_start
+            dlg.setEnabled(False)
+            dlg.show()
+            app.processEvents()
+            bestaetige_start(update_marker, dlg)
+            ablauf = time.monotonic() + 10
+            while True:
+                if time.monotonic() >= ablauf:
+                    raise RuntimeError("Update wurde nicht abschließend bestätigt.")
+                if not pending.exists():
+                    try:
+                        laufzeit.enter_context(profilsperre(profilpfad))
+                        break
+                    except ProfilBelegt:
+                        pass
+                app.processEvents()
+                time.sleep(0.05)
+            dlg.setEnabled(True)
+            update_marker = ""
         _startphase("07 Anmeldedialog aufbauen")
         start_log.record("Vor Login gesamt", (time.perf_counter() - vorm_login_start) * 1000)
         # Keine Log-Datei vor der Anmeldung schreiben: auf langsamen
@@ -303,6 +361,19 @@ def main():
         # Hauptfenster in die Messung des Anmeldedialogs einbeziehen.
         etappe_start = vorm_login_start = time.perf_counter()
     sys.exit(0)
+
+
+def _hauptfenster_pruefen(app):
+    from app import BelegApp
+    from shiboken6 import delete
+
+    fenster = BelegApp(startpruefung=True)
+    try:
+        if fenster.centralWidget() is None or fenster.pdf_service is None:
+            raise RuntimeError("Hauptfenster oder Ausgabedienste fehlen.")
+        app.processEvents()
+    finally:
+        delete(fenster)
 
 
 if __name__ == "__main__":

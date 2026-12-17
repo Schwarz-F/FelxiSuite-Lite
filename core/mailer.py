@@ -301,7 +301,10 @@ def email_preset_for_record(rec, mahn_stufe=None):
     name = empf.get("name", "").strip()
     anrede = f"Sehr geehrte(r) {name}," if name else "Sehr geehrte Damen und Herren,"
     zahl_hint = ""
-    prim = primary_konto(rec.get("zahlung"))
+    zahlung = rec.get("zahlung") or {}
+    methoden = zahlung.get("methoden") or []
+    firma = rec.get("firma_snapshot") if not methoden or "Überweisung" in methoden else None
+    prim = primary_konto(zahlung, firma)
     if prim and prim.get("iban"):
         zahl_hint = (f"\n\nBankverbindung: {prim.get('bezeichnung', 'Konto')} – "
                      f"IBAN {prim['iban']}"

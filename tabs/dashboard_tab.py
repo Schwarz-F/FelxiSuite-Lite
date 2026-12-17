@@ -171,7 +171,6 @@ class DashboardTab(QWidget):
         self._eigene_liste_stand = None
         self._header_keys = ('gruss', 'umsatz', 'offen', 'ueberfaellig',
                              'kosten', 'zu_bezahlen', 'kasse', 'rechnung', 'kunde', 'kasse_button')
-        self._designer_base = self.ZEILE_BASIS
         # Eigene Kacheln aus ui_layout.json (Phase 3) - leer, solange
         # der Nutzer keine im Designer angelegt hat. WICHTIG: vor
         # _build_ui()/refresh() initialisiert, sonst greift refresh().
@@ -648,8 +647,6 @@ class DashboardTab(QWidget):
         return body
 
     # --------------------------------------------- Eigene Kacheln (Layout)
-    ZEILE_BASIS = 5      # erste freie Rasterzeile (feste Kacheln: 0..4)
-
     def eigene_kacheln_anwenden(self, kacheln):
         """Eigene Kacheln aus ui_layout.json ins Raster hängen.
 
@@ -664,25 +661,13 @@ class DashboardTab(QWidget):
         """
         from tabs.eigene_kacheln import kacheln_bauen
         kacheln = list(kacheln or [])
-        neu_keys = [str(k.get("key") or "") for k in kacheln]
-        alt_keys = [k.key for k in self._eigene_kacheln]
-        if neu_keys == alt_keys:
-            return                                   # schon eingehängt
+        if kacheln == [k.kachel for k in self._eigene_kacheln]:
+            return
         self._eigene_kacheln_entfernen()
         neu, probleme = kacheln_bauen(self.app, kacheln)
         self._eigene_kacheln = neu
 
-        belegt = set()          # (zeile, spalte) - Kollisionen vermeiden
-        for k in neu:
-            spalte = _grenze(k.kachel.get("spalte"), 0, 0, 1)
-            span = _grenze(k.kachel.get("span_x"), 1, 1, 2 - spalte)
-            zeile = self._designer_base + _grenze(k.kachel.get("zeile"), 0, 0, 24)
-            while any((zeile, c) in belegt
-                      for c in range(spalte, spalte + span)):
-                zeile += 1          # Slot belegt: eine Zeile tiefer
-            for c in range(spalte, spalte + span):
-                belegt.add((zeile, c))
-            self._grid.addWidget(k, zeile, spalte, 1, span)
+        self._arrange_grid()
 
         if probleme:
             # Sichtbar machen, nicht stillschlucken (Projektregel).
@@ -974,6 +959,8 @@ class DashboardTab(QWidget):
             span = self._grid_widths.get(key, 1)
             if isinstance(frame, UserWidget):
                 span = self._grid_widths.get(key) or frame.spec.get('span', 1)
+            elif key.startswith('designer_'):
+                span = _grenze(frame.kachel.get('span_x'), 1, 1, columns)
             span = max(1, min(columns, span))
             if current and span_used + span > columns:
                 rows.append((current, row_height))
@@ -1008,7 +995,6 @@ class DashboardTab(QWidget):
                 if frame.minimumHeight() != natural:
                     frame.setMinimumHeight(natural)
                     self._fit_timer.start(0)
-        self._designer_base = len(self._overview_pages[self._overview_page])
         for column in range(3):
             self._grid.setColumnStretch(column, 1 if column < columns else 0)
         if hasattr(self, 'overview_prev'):

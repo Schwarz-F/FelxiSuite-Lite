@@ -347,7 +347,6 @@ def _body(rec, company, bilder=None):
         if preise:
             rows = [["Pos", "Artikel / Beschreibung", "Menge",
                      "Einzelpreis", "MwSt", "Betrag"]]
-            netto = mwst_s = brutto = 0.0
             for i, it in enumerate(pos, 1):
                 menge = float(it.get("menge", 1) or 0)
                 preis = float(it.get("preis", 0) or 0)
@@ -360,9 +359,11 @@ def _body(rec, company, bilder=None):
                     "" if rein_text else _money(preis),
                     "" if rein_text else f"{float(it.get('mwst', 0) or 0):.0f}%",
                     "" if rein_text else _money(menge * preis)])
-                netto += menge * preis / (1 + float(it.get("mwst", 0) or 0) / 100)
-                mwst_s += menge * preis - menge * preis / (1 + float(it.get("mwst", 0) or 0) / 100)
-                brutto += menge * preis
+            from core.berechnung import compute_tax_breakdown
+            steuer = compute_tax_breakdown(pos)
+            netto = sum(gruppe["netto"] for gruppe in steuer)
+            mwst_s = sum(gruppe["mwst"] for gruppe in steuer)
+            brutto = sum(gruppe["brutto"] for gruppe in steuer)
             b.append(_table(rows, [5, 40, 9, 16, 10, 20]))
             b.append(_p(" ", space_after=60))
             b.append(_p(f"Netto: {_money(netto)}", size=20, align="right",

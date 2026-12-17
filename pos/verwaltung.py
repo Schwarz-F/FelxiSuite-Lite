@@ -1100,8 +1100,9 @@ class SammelgruppenPanel(QWidget):
         cur = self.kunde_combo.currentText()
         self.kunde_combo.clear()
         self.kunde_combo.addItem("")
-        self.kunde_combo.addItems([k.get("name", "")
-                                   for k in _load(_S.KUNDEN_PATH, "kunden")])
+        for label, daten in self._kundenoptionen().items():
+            if label:
+                self.kunde_combo.addItem(label, daten)
         self.kunde_combo.setEditText(cur)
         self.tree.clear()
         total = 0.0
@@ -1139,13 +1140,23 @@ class SammelgruppenPanel(QWidget):
             item = item.parent()
         return item.data(0, Qt.UserRole)
 
+    @staticmethod
+    def _kundenoptionen():
+        optionen = {"": {"kunde": "", "kundennr": ""}}
+        for k in _load(_S.KUNDEN_PATH, "kunden"):
+            name, nr = k.get("name", ""), k.get("kundennr", "")
+            if name and nr:
+                optionen[f"{name} · {nr}"] = {"kunde": name, "kundennr": nr}
+        return optionen
+
     def _anlegen(self):
         name = self.e_name.text().strip()
         if not name:
             return QMessageBox.warning(self, "Fehler",
                                        "Bitte Namen eingeben.")
         SammelgruppenService().anlegen({"id": uuid.uuid4().hex, "name": name,
-                        "kunde": self.kunde_combo.currentText().strip(),
+                        **self._kundenoptionen().get(self.kunde_combo.currentText(),
+                            {"kunde": self.kunde_combo.currentText().strip(), "kundennr": ""}),
                         "zahlungsmethode": self.methode_combo.currentText(),
                         "items": [],
                         "permanent": self.cb_permanent.isChecked(),
@@ -1164,10 +1175,14 @@ class SammelgruppenPanel(QWidget):
         if not g:
             return
         revision = SammelgruppenService().hole(gid)[1]
-        kunden = [""] + [k.get("name", "")
-                         for k in _load(_S.KUNDEN_PATH, "kunden")]
-        idx = kunden.index(g.get("kunde", "")) \
-            if g.get("kunde", "") in kunden else 0
+        optionen = self._kundenoptionen()
+        bisher = g.get("kunde", "")
+        aktuell = next((label for label, daten in optionen.items()
+                        if g.get("kundennr") and daten["kundennr"] == g["kundennr"]), bisher)
+        if aktuell not in optionen:
+            optionen[aktuell] = {"kunde": bisher, "kundennr": g.get("kundennr", "")}
+        kunden = list(optionen)
+        idx = kunden.index(aktuell)
         kunde, ok = QInputDialog.getItem(self, "Kunde", "Kunde:",
                                          kunden, idx, True)
         if not ok:
@@ -1181,7 +1196,8 @@ class SammelgruppenPanel(QWidget):
             return
         try:
             SammelgruppenService().aendern(
-                gid, {"kunde": kunde.strip(), "zahlungsmethode": methode},
+                gid, {**optionen.get(kunde, {"kunde": kunde.strip(), "kundennr": ""}),
+                      "zahlungsmethode": methode},
                 erwartet=revision)
         except (ValueError, RuntimeError) as exc:
             QMessageBox.warning(self, "Gruppe wurde geändert", str(exc))

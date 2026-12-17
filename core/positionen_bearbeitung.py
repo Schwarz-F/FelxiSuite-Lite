@@ -45,6 +45,8 @@ def position_aendern(position: dict, feld: str | None, eingabe: str) -> bool:
         return False
     if feld == "menge" and zahl <= 0:
         return False
+    if feld == "mwst" and zahl < 0:
+        return False
     position[feld] = zahl
     if feld == 'preis':
         position['preis_eingegeben'] = True
@@ -91,11 +93,14 @@ def position_aus_dialog(name, beschreibung, menge_text, preis_text,
         raise ValueError('Menge, Preis und MwSt müssen gültige Zahlen sein.') from None
     if menge <= 0:
         raise ValueError('Die Menge muss größer als null sein.')
+    if mwst < 0:
+        raise ValueError('Der Steuersatz darf nicht negativ sein.')
     art = dict(artikel or {})
     art_ware = art.get('art')
     if art_ware not in ('Ware', 'Dienstleistung'):
         art_ware = 'Ware'
     return {'name': name, 'artikelnr': art.get('artikelnr', ''),
+            **({'artikel_id': art['id']} if art.get('id') else {}),
             'beschreibung': beschreibung, 'menge': menge, 'preis': preis,
             'mwst': mwst, 'aus_lager': bool(artikel), 'art': art_ware,
             'preis_eingegeben': True}

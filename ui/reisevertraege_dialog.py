@@ -40,7 +40,7 @@ class ReisevertraegeDialog(QDialog):
             self.port.setValue(konfig.get('port', 993))
             self.benutzer = QLineEdit(konfig.get('benutzer', ''))
             self.passwort = QLineEdit()
-            self.automatisch = QCheckBox('Bei geöffnetem Sortware automatisch abrufen')
+            self.automatisch = QCheckBox('Bei geöffneter Anwendung automatisch abrufen')
             self.automatisch.setChecked(konfig.get('automatisch', True))
             self.passwort.setEchoMode(QLineEdit.Password)
             self.passwort.setPlaceholderText('Passwort oder App-Passwort')

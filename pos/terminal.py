@@ -160,7 +160,7 @@ def lade_terminals():
     global _terminal_cache, _terminal_cache_key
     echte = []
     try:
-        k = sumup_api.load_konfig()
+        k = sumup_api.load_konfig(include_secrets=False)
     except Exception:
         k = {}
     reader_liste = [r for r in (k.get("readers") or [])

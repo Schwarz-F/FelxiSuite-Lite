@@ -11,6 +11,9 @@ class ArtikelRepository:
     def hole(self, name):
         return records.hole(storage.ARTIKEL_PATH, "artikel", "name", str(name))
 
+    def hole_id(self, artikel_id):
+        return records.hole(storage.ARTIKEL_PATH, "artikel", "id", str(artikel_id))
+
     def gleicher_name(self, name):
         return records.finde_gleich_ohne_datensatzliste(
             storage.ARTIKEL_PATH, 'artikel', 'name', name, strip=True)
@@ -35,6 +38,10 @@ class ArtikelRepository:
     def aendern(self, vorheriger_name, artikel, erwartet=None):
         return records.ersetze(storage.ARTIKEL_PATH, "artikel", "name",
                                vorheriger_name, artikel, erwartet)
+
+    def aendern_id(self, artikel_id, artikel, erwartet):
+        return records.ersetze(storage.ARTIKEL_PATH, "artikel", "id",
+                               str(artikel_id), artikel, erwartet)
 
     def loeschen(self, name, erwartet=None):
         return records.entferne(storage.ARTIKEL_PATH, "artikel", "name", name, erwartet)

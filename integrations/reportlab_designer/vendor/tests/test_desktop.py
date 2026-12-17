@@ -163,16 +163,21 @@ def test_klassensymbol_wird_in_die_fensterklasse_eingetragen():
         ]
 
     user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                                      ctypes.c_size_t, ctypes.c_size_t]
-    user32.DefWindowProcW.restype = ctypes.c_size_t
-    hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+                                      ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    modul = ctypes.WinDLL("kernel32", use_last_error=True).GetModuleHandleW
+    modul.argtypes = [ctypes.c_wchar_p]
+    modul.restype = ctypes.c_void_p
+    hinst = modul(None)
     klasse = "DesignSymbolTest"
 
     wc = WNDCLASSW()
     wc.hInstance = hinst
     wc.lpfnWndProc = ctypes.cast(user32.DefWindowProcW, ctypes.c_void_p)
     wc.lpszClassName = klasse
-    user32.RegisterClassW(ctypes.byref(wc))          # 1410 = bereits vorhanden
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterClassW.restype = ctypes.c_ushort
+    assert user32.RegisterClassW(ctypes.byref(wc)), ctypes.WinError(ctypes.get_last_error())
     user32.CreateWindowExW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p,
                                        ctypes.c_wchar_p, ctypes.c_uint,
                                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -182,16 +187,20 @@ def test_klassensymbol_wird_in_die_fensterklasse_eingetragen():
     hwnd = user32.CreateWindowExW(0, klasse, "DesignSymbolTestFenster",
                                   0x80000000, 0, 0, 100, 100,          # WS_POPUP
                                   None, None, hinst, None)
-    if not hwnd:
-        pytest.skip("Win32-Fenster nicht anlegbar")
     try:
+        assert hwnd, ctypes.WinError(ctypes.get_last_error())
         assert klassensymbol_setzen(int(hwnd)) is True
         user32.GetClassLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
         user32.GetClassLongPtrW.restype = ctypes.c_void_p
         assert user32.GetClassLongPtrW(hwnd, -14), "GCLP_HICON ist leer"
         assert user32.GetClassLongPtrW(hwnd, -34), "GCLP_HICONSM ist leer"
     finally:
-        user32.DestroyWindow(hwnd)
+        user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+        user32.DestroyWindow.restype = ctypes.c_int
+        user32.UnregisterClassW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
+        user32.UnregisterClassW.restype = ctypes.c_int
+        if hwnd:
+            user32.DestroyWindow(hwnd)
         user32.UnregisterClassW(klasse, hinst)
 
 
@@ -278,7 +287,7 @@ def test_speicherpfad_ist_zeichenkette():
 
 _FENSTER_PRUEFUNG = r'''
 import json, os, sys, tempfile
-os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["QT_QPA_PLATFORM"] = os.environ.get("FELXI_DESIGNER_TEST_PLATFORM", "offscreen")
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = "--disable-gpu"
 
 from PySide6.QtCore import QCoreApplication, QSettings
@@ -293,6 +302,9 @@ from desktop.window import DesignerFenster, MARKE, TITEL
 
 app = QApplication(sys.argv)
 fenster = DesignerFenster("http://127.0.0.1:1/")
+if os.environ["QT_QPA_PLATFORM"] != "offscreen":
+    fenster.show()
+    app.processEvents()
 
 menues = [a.text() for a in fenster.menuBar().actions()]
 aktionen = {}
@@ -346,17 +358,20 @@ print("ERGEBNIS:" + json.dumps(out, ensure_ascii=False))
 def test_fenster_menue_und_statusmenue():
     """Fenster baut Menü auf – Tastenkürzel der Seite bleiben Hinweise,
     die Statusmeldung lebt im Untermenü statt in einer Statusleiste."""
-    res = subprocess.run(
-        [sys.executable, "-c", _FENSTER_PRUEFUNG],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=240,
-        encoding="utf-8", errors="replace",
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-    )
-    if res.returncode != 0:
-        if "QtWebEngine" in res.stderr or "WebEngine" in res.stderr:
-            pytest.skip(f"Chromium-Ansicht im Offscreen-Modus nicht verfügbar: "
-                        f"{res.stderr.strip().splitlines()[-1]}")
-        pytest.fail(f"Fenster-Subprozess fehlgeschlagen:\n{res.stderr}")
+    with tempfile.TemporaryDirectory(prefix="designer-webengine-test-") as profil:
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "DESIGNER_TEST_PROFILE": profil}
+        env.update(LOCALAPPDATA=profil, APPDATA=profil, XDG_CACHE_HOME=profil,
+                   XDG_DATA_HOME=profil, XDG_CONFIG_HOME=profil)
+        # Der Offscreen-Test lädt nur eine lokale Testadresse. So bleibt der
+        # Test auch in verschachtelten, eingeschränkten CI-Prozessen ausführbar.
+        if env.get("FELXI_DESIGNER_TEST_PLATFORM", "offscreen") == "offscreen":
+            env["QTWEBENGINE_DISABLE_SANDBOX"] = "1"
+        res = subprocess.run(
+            [sys.executable, "-X", "faulthandler", "-c", _FENSTER_PRUEFUNG],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+            encoding="utf-8", errors="replace", env=env,
+        )
+    assert res.returncode == 0, f"Fenster-Subprozess {res.returncode:#x}:\n{res.stderr}"
 
     zeile = [z for z in res.stdout.splitlines() if z.startswith("ERGEBNIS:")]
     assert zeile, f"keine Prüfergebnisse: {res.stdout}"

@@ -1607,7 +1607,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.act_support_ticket = self.menu_file.addAction(
             "Support-Ticket / Fehler melden …")
         self.act_support_ticket.setToolTip(
-            "Fehlermeldung oder Supportanfrage direkt in Sortware einreichen")
+            "Fehlermeldung oder Supportanfrage direkt in FelxiSuite Lite einreichen")
         self.act_support_ticket.triggered.connect(self._open_support_ticket)
         self.menu_file.addSeparator()
         self.menu_file.addAction(
@@ -2025,18 +2025,12 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         und Ränder und unterschreitet den echten Font-Bedarf mitunter um
         wenige Pixel - schon das hätte bisher die Senkrechte Scrollleiste
         im Band ausgelöst."""
-        bedarf = 0
         host = body["lay"].parentWidget()
         from ui.responsive_ribbon import presentation
-        if presentation(self) != 'klassisch':
-            body['lay'].activate()
-            return max(36, host.minimumSizeHint().height(), host.sizeHint().height())
-        if host is not None:
-            body["lay"].activate()          # sizeHint neu rechnen lassen
-            bedarf = max(bedarf,
-                         host.sizeHint().height(),
-                         host.minimumSizeHint().height())
-        return bedarf
+        modus_minimum = 0 if presentation(self) == 'klassisch' else 36
+        grundhoehe = max(modus_minimum, self._band_mindest or 0)
+        body['lay'].activate()
+        return max(grundhoehe, host.minimumSizeHint().height(), host.sizeHint().height())
 
     def bandhoehe_anpassen(self, *, nur_aktiv=False):
         """Inaktive Körper bei Bedarf messen, aber nur den aktiven einpassen."""

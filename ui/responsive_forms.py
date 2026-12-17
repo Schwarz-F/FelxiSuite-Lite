@@ -1,4 +1,5 @@
 """Vertical scrolling with real form row heights, including Windows DPI styles."""
+from shiboken6 import isValid
 from PySide6.QtCore import QObject, QEvent, QTimer, Qt
 from PySide6.QtWidgets import QFormLayout, QScrollArea, QFrame, QHBoxLayout, QBoxLayout, QLabel
 
@@ -29,7 +30,6 @@ class _FormHeight(QObject):
                 form.setRowWrapPolicy(QFormLayout.WrapLongRows)
             if form.fieldGrowthPolicy() != QFormLayout.AllNonFixedFieldsGrow:
                 form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        layout = widget.layout()
         width = self.scroll.viewport().width()
         for label in widget.findChildren(QLabel):
             if (label.minimumSizeHint().width() > width - 40
@@ -38,11 +38,11 @@ class _FormHeight(QObject):
         # Long action/filter rows must wrap vertically rather than enlarge
         # the scroll content. Preserve their natural width for restoration.
         for row in widget.findChildren(QHBoxLayout):
-            if row.property("responsiveFixedRow"):
+            # A preceding layout change may synchronously rebuild this form.
+            if not isValid(row) or row.property("responsiveFixedRow"):
                 continue
-            required = row.property('responsiveNaturalWidth')
-            if required is None:
-                required = row.minimumSize().width()
+            natural_width = row.property('responsiveNaturalWidth')
+            required = natural_width if natural_width is not None else row.minimumSize().width()
             budget = width
             ancestor = row.parentWidget()
             while ancestor is not None:
@@ -55,12 +55,21 @@ class _FormHeight(QObject):
                 if ancestor is widget:
                     break
                 ancestor = ancestor.parentWidget()
-            if required > max(80, budget):
+            if not isValid(row):
+                continue
+            if required > max(80, budget) and row.direction() != QBoxLayout.TopToBottom:
                 row.setProperty('responsiveNaturalWidth', required)
-                row.setDirection(QBoxLayout.TopToBottom)
-            elif row.property('responsiveNaturalWidth') is not None:
-                row.setDirection(QBoxLayout.LeftToRight)
+                if isValid(row):
+                    row.setDirection(QBoxLayout.TopToBottom)
+            elif required <= max(80, budget) and natural_width is not None:
                 row.setProperty('responsiveNaturalWidth', None)
+                if isValid(row):
+                    row.setDirection(QBoxLayout.LeftToRight)
+        if not isValid(widget) or self.scroll.widget() is not widget:
+            return
+        layout = widget.layout()
+        if layout is None:
+            return
         height = max(layout.minimumSize().height(), layout.heightForWidth(width))
         if widget.minimumHeight() != height:
             widget.setMinimumHeight(height)

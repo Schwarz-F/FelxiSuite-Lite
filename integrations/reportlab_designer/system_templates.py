@@ -36,24 +36,33 @@ def alle_systemvorlagen_sichern(bibliothek):
     entries=bibliothek.liste(include_archived=True)
     legacy=[]
     for meta in entries:
-        if meta.get("archiviert") or meta.get("word_counterpart"): continue
+        if meta.get("word_counterpart"): continue
         generated = bool(meta.get("system_key"))
-        if not generated and meta.get("name") in (
+        if not generated and not meta.get("archiviert") and meta.get("name") in (
                 "Rechnung – Sortware-Systemlayout", "Angebot – Sortware-Systemlayout", "Lieferschein – Sortware-Systemlayout"):
             old_spec = bibliothek.hole(meta["id"])["spec"]
             generated = "sw_company" in old_spec.get("styles", {}) and not old_spec.get("word_import")
         if generated and int(meta.get("revision",1))==1:
-            bibliothek.archivieren(meta["id"])
+            if not meta.get("archiviert"):
+                bibliothek.archivieren(meta["id"])
             legacy.append(meta["id"])
     if legacy:
-        for mapping_key,ident in bibliothek.zuordnungen().items():
-            if ident in legacy:
-                typ=mapping_key.split("\n",1)[0]
-                bibliothek.zuordnen(None,typ)
+        with _lock(bibliothek.root):
+            mappings = bibliothek.zuordnungen()
+            updated = {key: ident for key, ident in mappings.items() if ident not in legacy}
+            if updated != mappings:
+                _write_atomic(bibliothek.root / "zuordnungen.json", updated)
     existing={x.get("word_counterpart"):x for x in entries if x.get("word_counterpart") and not x.get("archiviert")}
     result=[]
     for key,title in registrierte_vorlagen("word").items():
-        fingerprint=hashlib.sha256(Path(word_template_path(key)).read_bytes()).hexdigest()
+        try:
+            quelle = word_template_path(key)
+            if not quelle:
+                raise FileNotFoundError("Word-Systemvorlage fehlt: " + key)
+            fingerprint = hashlib.sha256(Path(quelle).read_bytes()).hexdigest()
+        except OSError as exc:
+            bibliothek.konvertierungsfehler[key] = str(exc)
+            continue
         meta=existing.get(key)
         if meta and meta.get("word_hash")==fingerprint and meta.get("converter_version")==VERSION:
             # One-time, non-destructive upgrade of unedited system templates.
@@ -102,8 +111,11 @@ def alle_systemvorlagen_sichern(bibliothek):
                 _write_atomic(bibliothek.root / "zuordnungen.json", updated)
     # Zusätzlich ein echtes DIN-Brief-Layout anbieten. Bereits selbst
     # bearbeitete Vorlagen niemals überschreiben.
-    if not any(e.get('name') == 'DIN 5008 – Brief mit Fenster (Form B)'
-               and not e.get('archiviert') for e in bibliothek.liste(include_archived=True)):
+    din_brief = next((e for e in bibliothek.liste()
+                      if e.get('name') == 'DIN 5008 – Brief mit Fenster (Form B)'), None)
+    if din_brief:
+        result.append(din_brief)
+    else:
         try:
             spec = brief_din5008_vorlage()
             result.append(bibliothek.anlegen(spec['name'], dokumenttyp='brief', spec=spec))

@@ -16,7 +16,7 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import (QDialog, QVBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                QCheckBox, QGroupBox, QMessageBox, QSplitter,
                                QLayout, QWidget, QSizePolicy)
 
@@ -563,8 +563,9 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
 
     def closeEvent(self, event):
         """Fenster-X und Abbrechen folgen derselben Entwurfsentscheidung."""
-        event.ignore()
-        self.reject()
+        QDialog.closeEvent(self, event)
+        if event.isAccepted():
+            self._vorschau_bei_dialogende_stoppen(self.result())
 
     # ------------------------------------------------- Blickfang-Hinweis
     def showEvent(self, event):

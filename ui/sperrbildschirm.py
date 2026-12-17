@@ -23,7 +23,7 @@ class Sperrbildschirm(QWidget):
         self._fehler = 0
         self._bis = 0.0
         self._tastatur_filter_aktiv = False
-        self.setWindowTitle("Sortware – Gesperrt")
+        self.setWindowTitle("FelxiSuite Lite – Gesperrt")
         # Echte eingebettete Sperrfläche: kein eigenes Betriebssystemfenster
         # und insbesondere KEIN WindowStaysOnTopHint. Der Desktop bleibt nutzbar.
         self.setWindowFlags(Qt.Widget)

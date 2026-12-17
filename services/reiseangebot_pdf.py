@@ -581,7 +581,11 @@ def _listing_hotels(doc, source):
     for idx, page in enumerate(doc):
         raw = page.get_text('text')
         if len(raw) < 200 and idx < _MAX_OCR_PAGES:
-            raw = _ocr(page)
+            try:
+                raw = _ocr(page)
+            except RuntimeError:
+                if not raw.strip():
+                    raise
         for name in _hotel_candidates_in_ocr(raw):
             key = re.sub(r'[^a-z0-9äöü]+', '', name.casefold())
             if key in seen:

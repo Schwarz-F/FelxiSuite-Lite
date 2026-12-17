@@ -1,1 +1,52 @@
-# FelxiSuite-Lite
+# FelxiSuite Lite
+
+Die zentrale Arbeitsumgebung für digitale Geschäftsprozesse.
+
+<!-- felxisuite:version:start -->
+![Version 0.3.1](https://img.shields.io/badge/FelxiSuite_Lite-0.3.1-green)
+
+**Version:** 0.3.1 · Stabile Version
+<!-- felxisuite:version:end -->
+
+## Funktionsbereiche
+
+Aufträge und Rechnungen, Kunden und Firmen, Warenwirtschaft, POS, Personal,
+Dokumentvorlagen und ReportLab Designer, Benutzerrechte und GitHub-Updates.
+
+## Installation
+
+Python-Umgebung erstellen, `python -m pip install -r requirements.txt` ausführen
+und die Anwendung mit `python main.py` starten. Windows ist die primäre Testplattform.
+
+## Updates
+
+FelxiSuite Lite prüft Ed25519-signierte ZIP-Patches gegen einen getrennt
+bereitgestellten öffentlichen Herausgeberschlüssel. Das signierte Manifest
+enthält die SHA-256-Prüfsummen der Nutzdateien. Für den direkten Umstieg von
+0.2.9 und 0.3.0-beta.2 steht das Prüf- und Installationswerkzeug
+`tools/install_signed_update.py` zur Verfügung.
+
+## Projektstruktur
+
+- `application/`, `core/`, `domain/` und `repositories/` enthalten Fachlogik,
+  Datenspeicherung und SQLite-Migrationen.
+- `ui/`, `tabs/`, `pos/` und `wws/` enthalten die PySide6-Oberfläche und die
+  Bedienabläufe.
+- `documents/`, `pdfs/` und `services/` erzeugen und verarbeiten Dokumente.
+- `tests/` und `docs/` enthalten Regressionstests und Entwicklungsberichte.
+
+## Lokale Freigabe
+
+Der lokale Quellstand ist 0.3.1. Die
+[Änderungen zu 0.3.1](core/release_payload/patchnotes-0.3.1.md) stehen im Changelog.
+Der private Herausgeberschlüssel gehört nicht in das Projekt oder ein ZIP.
+Andere Installationen benötigen den passenden öffentlichen Prüfschlüssel auf
+einem getrennten, vertrauenswürdigen Weg.
+
+Die Testabhängigkeit `pytest` wird separat installiert. Die Tests lassen sich
+mit der Qt-Plattform `offscreen` in einem separaten Datenprofil ausführen.
+
+## Datenschutz und Lizenz
+
+Keine Geschäftsdaten oder Zugangsdaten veröffentlichen. Die TSE-Testumgebung
+ist nicht zertifiziert. Es gelten die ausdrücklich festgelegten Lizenzbedingungen.

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QPushButton, QAbstractItemView, QInputDialog,
                                QMessageBox, QDialog,
                                QHeaderView)
 
-from core.positionen_bearbeitung import position_aendern, positions_zahl
+from core.positionen_bearbeitung import ist_textposition, position_aendern, positions_zahl
 from ui.positionen_tabellen import fuelle_positionstabelle
 
 COL_NAME, COL_BEM, COL_MENGE, COL_PREIS, COL_MWST, COL_SUMME = range(6)
@@ -74,8 +74,11 @@ class EditablePositionsTable:
         if not 0 <= zeile < len(self.items):
             return
         from ui.positions_dates import change_date
-        if change_date(self, item, 6):
-            self._pos_refresh()
+        if spalte == 6:
+            if change_date(self, item, 6):
+                self._pos_refresh()
+            else:
+                self._pos_render_table()
             return
         felder = ("name", "beschreibung", "menge", "preis", "mwst", None)
         feld = felder[spalte] if 0 <= spalte < len(felder) else None
@@ -83,7 +86,8 @@ class EditablePositionsTable:
             return
         # Auch bei ungültigen Werten den angezeigten Originalwert wieder
         # herstellen, statt einen falschen Text im Editor stehen zu lassen.
-        alter_name = str(self.items[zeile].get("name", ""))
+        vorher = dict(self.items[zeile])
+        alter_name = str(vorher.get("name", ""))
         ok = position_aendern(self.items[zeile], feld, item.text())
         if ok and feld == "preis" and self.items[zeile].get("text") == "Freitext" \
                 and float(self.items[zeile].get("preis") or 0) != 0:
@@ -92,7 +96,10 @@ class EditablePositionsTable:
             # UI-Änderungen am Nachlass dürfen nicht beim Rendern von der
             # automatisch berechneten Rabattvorlage überschrieben werden.
             self.items[zeile]["rabatt_manuell"] = True
-        self._pos_refresh()
+        if self.items[zeile] != vorher:
+            self._pos_refresh()
+        else:
+            self._pos_render_table()
 
     def _pos_render_table(self):
         """Positionsliste in einem signalgeschützten Qt-Update anzeigen."""
@@ -138,11 +145,14 @@ class EditablePositionsTable:
             return
         neu = dlg.result_item
         from ui.positions_dates import default_date
-        if default_date(self): neu["leistungsdatum"] = default_date(self)
+        datum = default_date(self)
+        if datum and not ist_textposition(neu):
+            neu["leistungsdatum"] = datum
         for it in self.items:
             if not it.get("leerzeile") and not neu.get("leerzeile") \
                     and it.get("leistungsdatum", "") == neu.get("leistungsdatum", "") \
                     and it.get("name") == neu.get("name") \
+                    and it.get("artikel_id") == neu.get("artikel_id") \
                     and abs(it.get("preis", 0) - neu.get("preis", 0)) < 0.005 \
                     and it.get("mwst") == neu.get("mwst") \
                     and not it.get("beschreibung") \

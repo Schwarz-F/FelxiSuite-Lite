@@ -67,10 +67,10 @@ class AnpassungenPanel(QWidget):
         outer.addStretch()
 
     def exportieren(self):
-        name = f"Sortware_Anpassungen_{datetime.now():%Y-%m-%d_%H-%M}.zip"
+        name = f"FelxiSuite_Lite_Anpassungen_{datetime.now():%Y-%m-%d_%H-%M}.zip"
         pfad, _ = QFileDialog.getSaveFileName(
-            self, "Sortware-Anpassungen exportieren", name,
-            "Sortware-Anpassungen (*.zip)")
+            self, "Anpassungen exportieren", name,
+            "FelxiSuite Lite Anpassungen (*.zip)")
         if not pfad:
             return
         try:
@@ -86,8 +86,8 @@ class AnpassungenPanel(QWidget):
 
     def importieren(self):
         pfad, _ = QFileDialog.getOpenFileName(
-            self, "Sortware-Anpassungen importieren", "",
-            "Sortware-Anpassungen (*.zip)")
+            self, "Anpassungen importieren", "",
+            "FelxiSuite Lite Anpassungen (*.zip)")
         if not pfad:
             return
         try:
@@ -114,9 +114,9 @@ class AnpassungenPanel(QWidget):
         except Exception as exc:
             QMessageBox.critical(self, "Import fehlgeschlagen", str(exc))
             return
-        self.status.setText("Anpassungen importiert. Bitte Sortware neu starten.")
+        self.status.setText("Anpassungen importiert. Bitte FelxiSuite Lite neu starten.")
         QMessageBox.information(self, "Import abgeschlossen",
             f"{ergebnis['konfigurationen']} Konfigurationen und "
             f"{ergebnis['vorlagendateien']} Vorlagendateien übernommen.\n\n"
             f"Sicherung:\n{ergebnis['sicherung']}\n\n"
-            "Bitte Sortware neu starten, um alle Änderungen anzuwenden.")
+            "Bitte FelxiSuite Lite neu starten, um alle Änderungen anzuwenden.")

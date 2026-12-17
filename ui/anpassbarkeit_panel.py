@@ -29,7 +29,7 @@ class AnpassbarkeitPanel(QWidget):
         layout.setContentsMargins(14, 12, 14, 14)
         layout.setSpacing(10)
 
-        titel = QLabel("Sortware anpassen")
+        titel = QLabel("FelxiSuite Lite anpassen")
         titel.setStyleSheet("font-size: 17px; font-weight: 600;")
         layout.addWidget(titel)
         hinweis = QLabel(

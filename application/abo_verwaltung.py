@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
 """Abonnements: Terminplanung, Abrechnung und Versand.
 
-Die fachlichen Methoden bleiben unverändert; die Hauptfensterklasse erbt
-sie über AboVerwaltungMixin. Dieses Modul benötigt kein Qt und ist daher
-unabhängig von der Oberfläche prüfbar.
+Die Hauptfensterklasse verwendet diese Termin- und Abrechnungslogik über
+AboVerwaltungMixin.
 """
+from copy import deepcopy
 from datetime import date, datetime, timedelta
+import logging
 import uuid
 
+from application.beleg_batch_service import BelegKonflikt
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
-from core.storage import save_belege
+from core.berechnung import brutto_summe
+from core.normalized_store import _digest
+from core.storage import load_belege, save_belege, transaction
 
 
 class AboVerwaltungMixin:
@@ -173,7 +177,7 @@ class AboVerwaltungMixin:
                 except (ValueError, TypeError):
                     ende = None
             items = best.get("items", [])
-            betrag = round(sum(i["menge"] * i["preis"] for i in items), 2)
+            betrag = brutto_summe(items)
             intv = (abo.get("intervall") or "monatlich").capitalize()
             guard = 0
             while ziel and ziel <= horizont \
@@ -223,7 +227,7 @@ class AboVerwaltungMixin:
         naechster = self._abo_termin_fuer_monat(ziel.year,
                                                 ziel.month + monate, tag)
         items = [dict(it) for it in best.get("items", [])]
-        gesamt = round(sum(i["menge"] * i["preis"] for i in items), 2)
+        gesamt = brutto_summe(items)
         faellig = (heute + timedelta(days=14)).strftime("%d.%m.%Y")
         nummer = self._make_belegnr("Rechnung")
         notiz = (f"Abonnements-Abrechnung: jeweils zum {tag}. des Monats "
@@ -248,6 +252,9 @@ class AboVerwaltungMixin:
             "bestellnr": best.get("rechnungsnummer", ""),
             "abo_rechnung": True,
         }
+        session = getattr(self, "session", None)
+        if session:
+            rec["ersteller"] = rec["bearbeiter"] = session.name or session.login
         self.belege_records.append(rec)
         best.setdefault("abo", {})
         best["abo"]["abrechnung_tag"] = tag
@@ -268,12 +275,28 @@ class AboVerwaltungMixin:
 
         still=True erzeugt keinen Hinweis-Dialog (für Tests)."""
         heute = datetime.now().date()
-        erstellte = []
-        for best in list(self.belege_records):
-            if self._abo_ist_faellig(best, heute):
-                erstellte.append(self._abrechnung_fuer_abo(best, heute))
+        faellige = [best for best in self.belege_records if self._abo_ist_faellig(best, heute)]
+        if not faellige:
+            return []
+        alte_liste = self.belege_records[:]
+        alte_auftragsstaende = [(best, deepcopy(best)) for best in faellige]
+        try:
+            with transaction():
+                if _digest(load_belege()) != _digest(alte_liste):
+                    raise BelegKonflikt("Belegbestand wurde zwischenzeitlich geändert.")
+                erstellte = [self._abrechnung_fuer_abo(best, heute) for best in faellige]
+                save_belege(self.belege_records)
+        except Exception as exc:
+            for auftrag, alt in alte_auftragsstaende:
+                auftrag.clear()
+                auftrag.update(alt)
+            self.belege_records[:] = alte_liste
+            if still:
+                raise
+            logging.getLogger(__name__).exception("Abonnementabrechnung fehlgeschlagen")
+            self.info("Abonnementabrechnung fehlgeschlagen", str(exc))
+            return []
         if erstellte:
-            save_belege(self.belege_records)
             self.refresh_belege_view()
             if not still:
                 nrs = "\n".join(

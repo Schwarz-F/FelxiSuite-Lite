@@ -1,8 +1,28 @@
 """Standalone updater with a visible progress window and rollback."""
+import contextlib
+import hashlib
 import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
+if __package__:
+    from . import update_sicherung as sicherung
+    from .profilsperre import profilsperre
+    from .update_signatur import manifest_verifizieren
+else:
+    import update_sicherung as sicherung
+    from profilsperre import profilsperre
+    from update_signatur import manifest_verifizieren
+
+PENDING = ".felxi-update-pending.json"
+
+
+class _RollbackErfolgt(RuntimeError):
+    pass
+
+
 def alive(pid):
+    if pid <= 0:
+        return False
     if os.name=='nt':
         import ctypes
         k=ctypes.windll.kernel32; k.OpenProcess.restype=ctypes.c_void_p
@@ -13,49 +33,211 @@ def alive(pid):
     try: os.kill(pid,0); return True
     except ProcessLookupError: return False
 
-def main(work, report=lambda *a:None):
-    plan=json.loads((work/'plan.json').read_text()); root=Path(plan['root']); backup=work/'backup'; changed=[]; files=plan['files']; total=len(files)
-    report('Warte auf Programmende',0,0,'')
+@contextlib.contextmanager
+def installationssperre(root):
+    with (root / ".felxi-update.lock").open("a+b") as sperre:
+        sperre.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(sperre.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(sperre, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError("Für diese Installation läuft bereits ein Update") from None
+        yield
+
+
+def _archiv_bereinigen(plan):
+    if not plan.get("archive") or not plan.get("downloads"):
+        return
+    archiv = Path(plan["archive"])
+    if archiv.parent.resolve() != Path(plan["downloads"]) or archiv.is_symlink() or not archiv.is_file():
+        return
+    with archiv.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    if digest.hexdigest() == plan["archive_hash"]:
+        archiv.unlink()
+
+
+def _plan_laden(work):
+    return json.loads((work / "plan.json").read_text(encoding="utf-8"))
+
+
+def _unterbrechung(root):
+    return root / PENDING
+
+
+@contextlib.contextmanager
+def _profile_exklusiv(pfade):
+    with contextlib.ExitStack() as stack:
+        for profil in sorted({Path(pfad).resolve() for pfad in pfade}):
+            stack.enter_context(profilsperre(profil, exklusiv=True))
+        yield
+
+
+def _alte_version_starten(root, plan):
+    programm = str(root / "main.py")
+    profil = plan.get("active_data_dir")
+    if profil:
+        # Auch vor 0.3.0 gab es setze_datenverzeichnis, aber noch kein
+        # Startargument für einen normalen Start mit abweichendem Profil.
+        bootstrap = (
+            "import runpy, sys; from core.storage import setze_datenverzeichnis; "
+            "skript, profil = sys.argv[1:]; setze_datenverzeichnis(profil); "
+            "sys.argv = [skript, '--datenprofil', profil]; runpy.run_path(skript, run_name='__main__')"
+        )
+        return subprocess.Popen([plan["python"], "-c", bootstrap, programm, profil], cwd=root)
+    return subprocess.Popen([plan["python"], programm], cwd=root)
+
+
+def recover(work, report=lambda *a: None):
+    work = Path(work).resolve()
+    plan = _plan_laden(work)
+    root = Path(plan["root"]).resolve()
+    with installationssperre(root):
+        pending = _unterbrechung(root)
+        state = json.loads(pending.read_text(encoding="utf-8")) if pending.is_file() else {}
+        if state.get("work") != str(work):
+            raise RuntimeError("Dieser Arbeitsordner gehört zu keinem unterbrochenen Update.")
+        if state.get("app_pid") and alive(state["app_pid"]):
+            raise RuntimeError("Bitte den noch laufenden FelxiSuite-Prozess vor der Wiederherstellung schließen.")
+        bestand = json.loads((work / "rollback.json").read_text(encoding="utf-8"))
+        with _profile_exklusiv(p["pfad"] for p in bestand["profile"]):
+            sicherung.wiederherstellen(work, root, bestand, report)
+            pending.unlink()
+    if plan.get("active_data_dir") and plan.get("python"):
+        _alte_version_starten(root, plan)
+
+
+def main(work, report=lambda *a: None):
+    work = Path(work).resolve()
+    plan = _plan_laden(work)
+    manifest = json.loads((work / "signed-manifest.json").read_text(encoding="utf-8"))
+    manifest_verifizieren(manifest)
+    if (manifest["version"] != plan["version"] or manifest["files"] != plan["file_hashes"]
+            or list(manifest["files"]) != plan["files"] or manifest.get("notes", "") != plan.get("notes", "")):
+        raise ValueError("Installationsplan stimmt nicht mit dem signierten Manifest überein.")
+    root = Path(plan["root"]).resolve()
+    with installationssperre(root):
+        pending = _unterbrechung(root)
+        if pending.exists():
+            raise RuntimeError(f"Eine frühere Updateinstallation erfordert Wiederherstellung: {pending}")
+        return _installieren(work, plan, root, pending, report)
+
+
+def _installieren(work, plan, root, pending, report):
+    report("Warte auf Programmende", 0, 0, "")
     for _ in range(120):
-        if not alive(plan['pid']): break
+        if not alive(plan["pid"]):
+            break
         time.sleep(1)
-    else: raise RuntimeError('Programm wurde nicht beendet')
+    else:
+        raise RuntimeError("Programm wurde nicht beendet")
     try:
-        for i,name in enumerate(files,1):
-            dest=root/name
-            if not dest.resolve().is_relative_to(root.resolve()): raise ValueError('Pfad außerhalb der Installation')
-            if dest.exists():
-                b=backup/name; b.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(dest,b)
-            report('Datensicherung',i,total,name)
-        for i,name in enumerate(files,1):
-            dest=root/name; dest.parent.mkdir(parents=True,exist_ok=True); changed.append(name)
-            tmp=dest.with_name(dest.name+'.update-tmp'); shutil.copy2(work/'payload'/name,tmp); os.replace(tmp,dest)
-            report('Programmdateien installieren',i,total,name)
-        marker=work/'started'; env=dict(os.environ,FELXI_UPDATE_HEALTH=str(marker))
-        report('Neustart und Startprüfung',0,0,'')
-        p=subprocess.Popen([plan['python'],str(root/'main.py')],cwd=root,env=env)
-        for _ in range(90):
+        with _profile_exklusiv(plan.get("data_dirs", ())):
+            return _umstellen(work, plan, root, pending, report)
+    except _RollbackErfolgt as exc:
+        if plan.get("active_data_dir") or (root / "main.py").is_file():
+            try:
+                _alte_version_starten(root, plan)
+            except OSError as startfehler:
+                raise RuntimeError(f"{exc}. Wiederhergestellt, Neustart fehlgeschlagen: {startfehler}") from startfehler
+        raise exc.__cause__ from None
+
+
+def _umstellen(work, plan, root, pending, report):
+    files = plan["files"]
+    total = len(files)
+    for name in files:
+        quellpfad = sicherung.sichere_datei(work / "payload", name)
+        digest = plan.get("file_hashes", {}).get(name)
+        if digest:
+            with quellpfad.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError(f"Update-Nutzdaten wurden verändert: {name}")
+    if shutil.disk_usage(root).free < sum((work / "payload" / name).stat().st_size for name in files):
+        raise RuntimeError("Zu wenig Speicherplatz für die Installation")
+    bestand = sicherung.erstellen(work, root, plan, report)
+    sicherung.atomar_schreiben(pending, json.dumps({"work": str(work)}).encode("utf-8"))
+
+    p = None
+    try:
+        for i, name in enumerate(files, 1):
+            sicherung.atomar_kopieren(work / "payload" / name, sicherung.sichere_datei(root, name))
+            report("Programmdateien installieren", i, total, name)
+        marker = work / "started"
+        env = dict(os.environ, FELXI_UPDATE_HEALTH=str(marker))
+        if plan.get("active_data_dir"):
+            env["FELXI_UPDATE_DATA_DIR"] = plan["active_data_dir"]
+        argumente = [plan["python"], str(root / "main.py")]
+        if "core/profilsperre.py" in files and "main.py" in files:
+            report("Hauptfenster ohne Anmeldung prüfen", 0, 0, "")
+            p = _update_starten(argumente + ["--felxi-update-hauptfenster"], root, env, work, pending)
+            if p.wait(timeout=90) != 0:
+                raise RuntimeError("Startprüfung des Hauptfensters fehlgeschlagen")
+        report("Neustart und Startprüfung", 0, 0, "")
+        p = _update_starten(argumente, root, env, work, pending)
+        for _ in range(120):
             if marker.exists():
-                try:
-                    from PySide6.QtCore import QSettings
-                    prefs=QSettings('FelxiSuite','Updates')
-                    entries=prefs.value('pending_patch_notes',[],type=list)
-                    entry=plan['version']+': '+plan.get('notes','')
-                    if plan.get('notes') and entry not in entries: entries.append(entry)
-                    prefs.setValue('pending_patch_notes',entries); prefs.sync()
-                except Exception: pass
-                report('Installation erfolgreich',1,1,''); return
-            if p.poll() is not None: raise RuntimeError('Neustart fehlgeschlagen')
+                break
+            if p.poll() is not None:
+                raise RuntimeError("Neustart fehlgeschlagen")
             time.sleep(1)
-        p.terminate(); p.wait(timeout=15); raise RuntimeError('Startprüfung fehlgeschlagen')
-    except Exception:
-        for i,name in enumerate(reversed(changed),1):
-            dest=root/name; b=backup/name
-            if b.exists(): shutil.copy2(b,dest)
-            else: dest.unlink(missing_ok=True)
-            report('Vorherige Version wiederherstellen',i,len(changed),name)
-        subprocess.Popen([plan['python'],str(root/'main.py')],cwd=root)
+        else:
+            raise RuntimeError("Startprüfung fehlgeschlagen")
+        pending.unlink()
+    except Exception as fehler:
+        try:
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=15)
+            sicherung.wiederherstellen(work, root, bestand, report)
+            pending.unlink()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"{fehler}\n{exc}\nSicherung: {work}") from exc
+        raise _RollbackErfolgt(str(fehler)) from fehler
+
+    try:
+        from PySide6.QtCore import QSettings
+        notes_path = Path(plan.get("active_data_dir") or root) / "update_notes.ini"
+        prefs = QSettings(str(notes_path), QSettings.Format.IniFormat)
+        entries = prefs.value("pending_patch_notes", [], type=list)
+        entry = plan["version"] + ": " + plan.get("notes", "")
+        if plan.get("notes") and entry not in entries:
+            entries.append(entry)
+        prefs.setValue("pending_patch_notes", entries)
+        prefs.sync()
+        if prefs.status() != QSettings.Status.NoError:
+            raise OSError("Patch Notes konnten nicht gespeichert werden")
+        _archiv_bereinigen(plan)
+    except Exception as exc:
+        report("Installation abgeschlossen. Nachbereitung fehlgeschlagen.", 1, 1, str(exc))
+        return False
+    report("Installation erfolgreich", 1, 1, "")
+    return True
+
+
+def _update_starten(argumente, root, env, work, pending):
+    sicherung.atomar_schreiben(pending, json.dumps({"work": str(work)}).encode("utf-8"))
+    p = subprocess.Popen(argumente, cwd=root, env=env)
+    try:
+        sicherung.atomar_schreiben(pending, json.dumps({
+            "work": str(work), "app_pid": getattr(p, "pid", None),
+        }).encode("utf-8"))
+    except OSError:
+        p.kill()
+        p.wait(timeout=15)
         raise
+    return p
+
 
 def gui(work):
     from PySide6.QtCore import QThread, Signal, Qt, QTimer
@@ -63,19 +245,37 @@ def gui(work):
     app=QApplication(sys.argv[:1]); dialog=QDialog(); dialog.setWindowTitle('FelxiSuite – Updateinstallation'); dialog.resize(520,240); dialog.setWindowFlag(Qt.WindowType.WindowCloseButtonHint,False)
     layout=QVBoxLayout(dialog); label=QLabel('Update wird vorbereitet …'); layout.addWidget(label); bar=QProgressBar(); bar.setRange(0,0); layout.addWidget(bar); detail=QLabel(); detail.setWordWrap(True); layout.addWidget(detail); log=QPlainTextEdit(); log.setReadOnly(True); log.hide(); layout.addWidget(log); toggle=QCheckBox('Technisches Protokoll'); toggle.toggled.connect(log.setVisible); layout.addWidget(toggle); close=QPushButton('Schließen'); close.setEnabled(False); close.clicked.connect(dialog.accept); layout.addWidget(close)
     class Worker(QThread):
-        progress=Signal(str,int,int,str); failure=Signal(str); success=Signal()
+        progress=Signal(str,int,int,str); failure=Signal(str); success=Signal(); warning=Signal(str)
         def run(self):
-            try: main(work,self.progress.emit); self.success.emit()
+            try:
+                aufgeraeumt = main(work, self.progress.emit)
+                if not aufgeraeumt:
+                    self.warning.emit(f"Nachbereitung offen. Protokoll und Sicherung: {work}")
+                    return
+                try:
+                    shutil.rmtree(work)
+                except OSError as exc:
+                    self.warning.emit(f"Temporäres Updateverzeichnis: {exc}")
+                    return
+                self.success.emit()
             except Exception as e: (work/'error.txt').write_text(str(e)); self.failure.emit(str(e))
     worker=Worker()
     def update(stage,i,n,name):
         label.setText(stage); bar.setRange(0,n); bar.setValue(i); detail.setText(f'{i} / {n} · {name}' if n else name); log.appendPlainText(stage+' · '+detail.text())
     def failed(e):
         label.setText('Update fehlgeschlagen'); detail.setText(e); bar.setRange(0,1); bar.setValue(0); close.setEnabled(True)
+    def warning(e):
+        label.setText("Update installiert")
+        detail.setText(e)
+        close.setEnabled(True)
+    worker.warning.connect(warning)
     worker.progress.connect(update); worker.failure.connect(failed); worker.success.connect(lambda:(close.setEnabled(True),QTimer.singleShot(2500,dialog.accept)))
     dialog.show(); worker.start(); dialog.exec(); worker.wait()
 
 if __name__=='__main__':
+    if sys.argv[1] == "--recover":
+        recover(Path(sys.argv[2]))
+        raise SystemExit(0)
     work=Path(sys.argv[1])
     try: gui(work)
     except Exception as e: (work/'error.txt').write_text(str(e))

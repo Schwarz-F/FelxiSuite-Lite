@@ -278,7 +278,7 @@ class BenutzerRechtePanel(QWidget):
         self.cb_ldap.setChecked(bool(c.get("aktiv")))
         self.e_server = QLineEdit(c.get("server", ""))
         self.e_port = QLineEdit(str(c.get("port", 389)))
-        self.cb_ssl = QCheckBox("SSL (LDAPS)")
+        self.cb_ssl = QCheckBox("LDAPS statt StartTLS")
         self.cb_ssl.setChecked(bool(c.get("use_ssl")))
         self.e_base = QLineEdit(c.get("base_dn", ""))
         self.e_bind = QLineEdit(c.get("bind_user_template", "{login}@firma.local"))
@@ -290,7 +290,7 @@ class BenutzerRechtePanel(QWidget):
         form.addRow("Bind-Vorlage:", self.e_bind)
         hint = QLabel("AD-Gruppen werden über das Feld 'AD-Gruppe' im Tab "
                       "'Gruppen & Rechte' auf App-Rechte gemappt. "
-                      "Benötigt 'pip install ldap3'.")
+                      "Die Verbindung erfordert TLS und ein vertrauenswürdiges Serverzertifikat.")
         hint.setStyleSheet("color:#8a8a8a;"); hint.setWordWrap(True)
         form.addRow(hint)
         b = QPushButton("LDAP-Einstellungen speichern")
@@ -299,9 +299,15 @@ class BenutzerRechtePanel(QWidget):
         return w
 
     def _save_ldap(self):
+        try:
+            port = int(self.e_port.text() or (636 if self.cb_ssl.isChecked() else 389))
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            return QMessageBox.warning(self, "LDAP", "Bitte einen Port von 1 bis 65535 eingeben.")
         save_ldap_cfg({"aktiv": self.cb_ldap.isChecked(),
                        "server": self.e_server.text().strip(),
-                       "port": int(self.e_port.text() or 389),
+                       "port": port,
                        "use_ssl": self.cb_ssl.isChecked(),
                        "base_dn": self.e_base.text().strip(),
                        "bind_user_template": self.e_bind.text().strip(),

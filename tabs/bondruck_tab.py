@@ -32,7 +32,7 @@ from core import storage as _S
 from core.storage import IS_WINDOWS, _load, _save, next_bon_nr
 from core.drucker import send_raw_windows, send_raw_cups
 from core.girocode import make_girocode
-from core.berechnung import compute_tax_breakdown, primary_konto
+from core.berechnung import brutto_summe, compute_tax_breakdown, primary_konto
 from bon.builder import build_custom_bon_bytes
 from bon.metrics import max_chars, amount_line, wrap_text, fit_header_font
 from ui.positionen_editor import PositionenEditor
@@ -431,7 +431,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
     def _rabatt_anwenden(self, name, betrag, mwst, basis_gesamt, prozent):
         """Rabatt aus dem Dialog als Rabatt-Position einarbeiten (wie im
         großen Positions-Editor / POS)."""
-        gesamt = sum(i["menge"] * i["preis"] for i in self.items)
+        gesamt = brutto_summe(self.items)
         betrag = min(betrag, max(gesamt, 0.0))
         if betrag <= 0:
             return
@@ -443,7 +443,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
     def _render_pos(self):
         """Tabelle + Summen + Vorschau aus self.items aktualisieren."""
         self._pos_render_table()
-        brutto = sum(i["menge"] * i["preis"] for i in self.items)
+        brutto = brutto_summe(self.items)
         self.lbl_total.setText(f"Gesamt: {brutto:.2f} EUR")
         self.lbl_pos.setText(
             f"{len(self.items)} Positionen – {brutto:.2f} EUR")

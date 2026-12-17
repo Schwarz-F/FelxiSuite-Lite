@@ -108,7 +108,7 @@ DECORATION_ELEMENTS = [
         'Bearbeitbar sind nur die enthaltenen Daten; die Anschrift steht auf der ersten Seite.',
         [prop('company_text', 'Firmenangaben', 'textarea', '<b>{{firma.name}}</b><br/>{{firma.adresse}}'),
          prop('recipient_text', 'Empfänger', 'textarea', '{{kunde.name}}<br/>{{kunde.adresse}}'),
-         prop('details_text', 'Beleginformationen', 'textarea', '{{beleg.nummer_label}}: {{beleg.nummer}}<br/>Datum: {{beleg.datum}}'),
+         prop('details_text', 'Beleginformationen', 'textarea', '{{beleg.nummer_label}}: {{beleg.nummer}}<br/>Datum: {{beleg.datum}}<br/>Bearbeiter: {{beleg.bearbeiter}}'),
          prop('sender_text', 'Rücksendeangabe', 'text', '{{firma.name}} · {{firma.adresse}}'),
          prop('show_logo', 'Firmenlogo anzeigen', 'bool', True)],
         defaults={'props': {'sortwareImageId': 'firma.logo', 'file': ''}},

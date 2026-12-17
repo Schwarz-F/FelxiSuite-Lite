@@ -190,23 +190,6 @@ def _leistungsdatum_im_kopf(spec, leistungsinfo):
     return result
 
 
-def bearbeiter_im_kopf(spec, name):
-    from .vendor.document_header import upgrade_header
-    spec = upgrade_header(spec, allow_bound=True)
-    from copy import deepcopy
-    from html import escape
-    import re
-    result = deepcopy(spec)
-    for section in (result.get('decorations') or {}).values():
-        for node in section:
-            if node.get('type') != 'document_header': continue
-            props = node.setdefault('props', {})
-            details = str(props.get('details_text') or '')
-            details = re.sub(r'(^|<br\s*/?>|\n)Bearbeiter:[^<\n]*', '', details)
-            props['details_text'] = details + (('<br/>' if details else '') + 'Bearbeiter: ' + escape(str(name)) if name else '')
-    return result
-
-
 def dokument_rendern(pdf_path, *, bibliothek, dokumenttyp, unternehmen,
                      firma, empfaenger, beleg, positionen, instanz_spec=None,
                      layout=None, app=None, nachbearbeiten=None):
@@ -254,7 +237,6 @@ def dokument_rendern(pdf_path, *, bibliothek, dokumenttyp, unternehmen,
     # aktuellen Beleg ist auch in individuell editierten Instanzen wirksam.
     if typ == 'Rechnung':
         bound = _leistungsdatum_im_kopf(bound, beleg.get('leistungsinfo'))
-    bound = bearbeiter_im_kopf(bound, beleg.get("bearbeiter"))
     bound = _girocode_im_layout(bound, qr_data)
     # Der Designer rendert seine originale Vorlage. Das nachgeschaltete
     # Drucklayout reserviert die Anschriftzone ohne Eingriff in die Spec.

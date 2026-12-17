@@ -223,24 +223,9 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     empf = rec.get("empfaenger") or {}
     meta = meta or {}
     items = rec.get("items") or []
-    steuer_buckets = {}
-    brutto = 0.0
-    for item in items:
-        try:
-            betrag = float(item.get("menge", 0) or 0) * float(
-                item.get("preis", 0) or 0)
-            rate = float(item.get("mwst", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        brutto += betrag
-        steuer_buckets[rate] = steuer_buckets.get(rate, 0.0) + betrag
-    steuer = []
-    for rate, steuer_brutto in sorted(steuer_buckets.items(), reverse=True):
-        mwst_betrag = (steuer_brutto * rate / (100.0 + rate)
-                       if rate > 0 else 0.0)
-        steuer.append({"rate": rate, "brutto": steuer_brutto,
-                       "mwst": mwst_betrag,
-                       "netto": steuer_brutto - mwst_betrag})
+    from core.berechnung import compute_tax_breakdown, primary_konto
+    steuer = compute_tax_breakdown(items)
+    brutto = sum(t["brutto"] for t in steuer)
     netto = sum(float(t["netto"]) for t in steuer)
     mwst_summe = sum(float(t["mwst"]) for t in steuer)
     rabatt = rec.get("rabatt") or {}
@@ -249,10 +234,7 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     kasse = rec.get("kasse") or {}
     kartendaten = kasse.get("kartendaten") or {}
     zahlung = rec.get("zahlung") or {}
-    konten = zahlung.get("konten") or company.get("konten") or []
-    konto = next((k for k in konten
-                  if k.get("iban") == zahlung.get("primaer_iban")),
-                 konten[0] if konten else {})
+    konto = primary_konto(zahlung, company) or {}
     dokumente = rec.get("dokumente") or []
     verlauf = rec.get("verlauf") or []
     spende_text = ""
@@ -294,6 +276,7 @@ def _werte(rec, company, meta, footer_notes, global_footer):
         "typ": rec.get("typ", ""),
         "titel": meta.get("titel", ""),
         "nummer": meta.get("nummer", ""),
+        "bearbeiter": rec.get("bearbeiter") or meta.get("bearbeiter") or "",
         "nummer_label": meta.get("nummer_label", ""),
         "datum": _datum_formatiert(meta.get("datum", "")),
         "faellig": _datum_formatiert(meta.get("faellig") or ""),
@@ -422,7 +405,9 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     werte.update(word_werte(rec.get("formular_werte") or {}))
     if rec.get("typ") == "Reiseplanung":
         from core.reisegesamtpreis import ausgabevariablen
+        from documents.reiseoptionen import zusatzleistungs_werte
         werte.update(ausgabevariablen(rec.get("formular_werte") or {}))
+        werte.update(zusatzleistungs_werte(werte))
     # Reisekosten: Nur zur Erstattungsart passende Zahlungsdetails ausgeben.
     # Mitarbeiter-Bankdaten stammen ausschließlich aus dem bereits für dieses
     # Dokument autorisierten Formular-Snapshot; kein zusätzlicher Stammdatenzugriff.

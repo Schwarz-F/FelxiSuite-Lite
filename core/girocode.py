@@ -70,7 +70,7 @@ def girocode_for_record(rec):
     z = rec.get("zahlung") or {}
     if not girocode_gewuenscht(z):
         return None, None
-    prim = primary_konto(z)
+    prim = primary_konto(z, rec.get("firma_snapshot"))
     if not prim or not prim.get("iban"):
         return None, None
     firma = rec.get("firma_snapshot", {}).get("name", "")

@@ -27,7 +27,7 @@ FIELD_GROUPS = [
         ("ort", "Ort"), ("email", "E-Mail"), ("telefon", "Telefon") ]},
     {"key": "beleg", "label": "Beleg", "fields": [
         ("titel", "Titel"), ("betreff", "Betreff (dynamisch)"), ("nummer", "Nummer"), ("nummer_label", "Nummernlabel"),
-        ("datum", "Datum"), ("faellig", "Fällig am"),
+        ("datum", "Datum"), ("bearbeiter", "Bearbeiter"), ("faellig", "Fällig am"),
         ("typ", "Dokumenttyp"), ("bestellnr", "Bestellnummer"),
         ("gesamt", "Gesamtsumme"), ("bemerkung", "Bemerkung"),
         ("intro_text", "Einleitung"), ("footer_notes", "Fußnotizen"),
@@ -105,6 +105,7 @@ def beispieldaten():
                   "plz": "54321", "ort": "Beispielstadt", "email": "kunde@beispiel.invalid"},
         "beleg": {"titel": "Rechnung", "nummer": "RE-2026-001", "datum": "18.10.2026",
                   "faellig": "01.11.2026", "typ": "Rechnung", "bestellnr": "A-2026-001",
+                  "bearbeiter": "Mia Beispiel",
                   "leistungsdatum": "17.10.2026",
                   "leistungsinfo": "Liefer-/Leistungsdatum: 17.10.2026",
                   "zahlung_zeilen": ["Zahlung: Überweisung", "IBAN: DE00 0000 0000 0000 0000 00"],

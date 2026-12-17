@@ -73,12 +73,11 @@ def context_fuer_beleg(app, record, *, meta=None, items=None, company=None):
         from documents.dispatcher import _bestellungs_dokumente
         rec['dokumente'] = _bestellungs_dokumente(app, rec)
     meta['_word_record'] = rec
-    total = sum((_money(i.get('menge')) * _money(i.get('preis'))
-                 for i in (items or []) if isinstance(i, dict)), Decimal(0))
+    from core.berechnung import brutto_summe
     explicit = rec.get('gesamtbetrag')
     if explicit is None:
         explicit = rec.get('gesamt')
-    amount = _money(explicit) if explicit is not None else total
+    amount = _money(explicit if explicit is not None else brutto_summe(items or []))
     # Die Ausgabe erwartet einen belegbezogenen Wert; ein fehlender Wert
     # durfte bisher zu einer unsichtbaren Gesamtsumme führen.
     value = f'{amount:,.2f}'.replace(',', 'X').replace('.', ',').replace('X', '.') + ' €'
@@ -86,6 +85,7 @@ def context_fuer_beleg(app, record, *, meta=None, items=None, company=None):
         value = str(meta['gesamt'])
     supply = {
         **meta, 'typ': rec.get('typ') or 'Beleg',
+        'bearbeiter': rec.get('bearbeiter') or meta.get('bearbeiter') or '',
         'gesamt': value, 'gesamtbetrag': float(amount),
         'formular_werte': rec.get('formular_werte') or {},
         'bemerkung': rec.get('bemerkung') or '',

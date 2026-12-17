@@ -43,6 +43,7 @@ class ResponsiveSinglePanel:
         self.breakpoint = breakpoint
         self.dialog = None
         self._narrow = None
+        self._enabled = True
         self._sizes = None
         button.setToolTip('Zweite Ansicht in einem eigenen Fenster öffnen')
         button.clicked.connect(self.open)
@@ -53,22 +54,25 @@ class ResponsiveSinglePanel:
         narrow = (compact_display(self.splitter, width, breakpoint=self.breakpoint)
                   if is_narrow is None else bool(is_narrow))
         self._narrow = narrow
+        self._enabled = enabled
         self.button.setVisible(narrow and enabled)
         if self.dialog is not None:
             return
         self.splitter.setOrientation(Qt.Horizontal)
-        if narrow:
+        if narrow or not enabled:
             if not self.detail.isHidden():
                 sizes = self.splitter.sizes()
                 if len(sizes) == 2 and min(sizes) > 0:
                     self._sizes = sizes
             self.detail.hide()
-        elif enabled:
+        elif self.detail.isHidden():
             self.detail.show()
             if self._sizes:
                 self.splitter.setSizes(self._sizes)
 
     def open(self):
+        if not self._enabled:
+            return
         if self.dialog is not None:
             self.dialog.raise_()
             self.dialog.activateWindow()
@@ -96,7 +100,7 @@ class ResponsiveSinglePanel:
         dlg.scroller.takeWidget()
         self.detail.setParent(None)
         self.splitter.insertWidget(self._index, self.detail)
-        if self._narrow:
+        if self._narrow or not self._enabled:
             self.detail.hide()
         else:
             self.detail.show()

@@ -249,10 +249,17 @@ class BelegBaumModell(QAbstractItemModel):
             return
         view = self._view
         state = view.snapshot_state() if view is not None else None
-        self.beginResetModel()
+        # Sortieren aendert nur die Reihenfolge. Ein Modell-Reset wuerde
+        # die automatischen Spaltenbreiten mit einer anderen Stichprobe messen.
+        self.layoutAboutToBeChanged.emit()
+        alte_indizes = self.persistentIndexList()
         self._sort_items()
         self._sort_dirty = False
-        self.endResetModel()
+        self.changePersistentIndexList(alte_indizes, [
+            self.index_for_item(index.internalPointer(), index.column())
+            for index in alte_indizes
+        ])
+        self.layoutChanged.emit()
         if view is not None and state is not None:
             view.restore_state(state)
 

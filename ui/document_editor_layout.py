@@ -1,5 +1,5 @@
 """Editor-specific density and window sizing in logical display pixels."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtWidgets import QFormLayout, QComboBox, QScrollArea
 from ui.sizing import fit_to_screen
 from ui.tab_style import DOKUMENT_TABS_QSS, DOCUMENT_EDITOR_TABS_QSS
@@ -41,7 +41,8 @@ def setup_editor_window(editor):
     from PySide6.QtCore import QSettings
     prefs = QSettings("FelxiSuite", "Dokumenteditor")
     geometry = prefs.value("geometry_v2")
-    if geometry: editor.restoreGeometry(geometry)
+    if isinstance(geometry, QByteArray) and not geometry.isEmpty():
+        editor.restoreGeometry(geometry)
     editor.finished.connect(lambda _: prefs.setValue("geometry_v2", editor.saveGeometry()))
 
 
@@ -146,8 +147,8 @@ def fit_editor_window_after_show(editor):
     if (target_width, target_height) != (editor.width(), editor.height()):
         editor.resize(target_width, target_height)
     frame = editor.frameGeometry()
-    x = min(max(frame.x(), bounds.left()), bounds.right() - frame.width() + 1)
-    y = min(max(frame.y(), bounds.top()), bounds.bottom() - frame.height() + 1)
+    x = max(bounds.left(), min(frame.x(), bounds.right() - frame.width() + 1))
+    y = max(bounds.top(), min(frame.y(), bounds.bottom() - frame.height() + 1))
     if (x, y) != (frame.x(), frame.y()):
         editor.move(x, y)
     fit_editor_preview(editor)

@@ -1,0 +1,2 @@
+# Optional: öffentlich sichtbare, JavaScript-generierte Hotelangebotsinformationen.
+playwright>=1.50,<2

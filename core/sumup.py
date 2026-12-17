@@ -53,10 +53,10 @@ class SumUpFehler(Exception):
 
 
 # ------------------------------------------------------------- Konfiguration
-def load_konfig():
-    """SumUp-Einstellungen laden (aus settings.json)."""
+def load_konfig(*, include_secrets=True):
+    """Lädt die Reader-Liste und bei Bedarf die SumUp-Zugangsdaten."""
     from settings import load_settings
-    s = load_settings()
+    s = load_settings(include_secrets=include_secrets)
     return {
         "api_key": (s.get("sumup_api_key") or "").strip(),
         "merchant_code": (s.get("sumup_merchant_code") or "").strip(),

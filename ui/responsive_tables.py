@@ -37,6 +37,10 @@ class _DynamischeSpalten(QObject):
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Resize and obj is self.view.viewport():
+            if event.oldSize().width() == event.size().width():
+                # A horizontal scrollbar changes only the height.
+                # Do not undo the current column widths in response.
+                return False
             # Die Breite der View ist jetzt verbindlich. Direkt VOR dem
             # nächsten Paint berechnen, statt die alte Spaltenaufteilung
             # während der Timer-Verzögerung sichtbar stehen zu lassen.

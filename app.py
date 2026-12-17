@@ -45,7 +45,7 @@ def _import_markierung(titel):
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
 from core.storage import (IS_WINDOWS, IS_MAC, load_belege, save_belege,
                           load_kunden, load_artikelstamm,
-                          save_artikelstamm, ensure_kundennrn,
+                          ensure_kundennrn,
                           ensure_artikelnrn, load_profiles,
                           load_last_profile_name, save_last_profile_name)
 from ui.browser_dialogs import install_browser_dialogs
@@ -196,7 +196,7 @@ SEITEN_WERKZEUGE = {
 
 
 class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainWindow):
-    def __init__(self, session=None):
+    def __init__(self, session=None, *, startpruefung=False):
         self.session = session
         self._logged_out = False
         from core.perf_diagnostics import PerformanceLog
@@ -514,6 +514,26 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                 f"Warenwirtschaft-Ansicht nicht anwendbar: {exc}", 8000)
             print(f"Warenwirtschaft-Ansicht nicht anwendbar: {exc}")
 
+        self._reiseabruf_thread = None
+        if not startpruefung:
+            self._hintergrundstarts_planen()
+
+        # F12 = Abmelden (global im Hauptfenster, wie der Benutzer-
+        # Chip oben rechts; POS-Kurzbefehle nutzen F12 nicht)
+        _f12 = QShortcut(QKeySequence(Qt.Key_F12), self)
+        _f12.setContext(Qt.ApplicationShortcut)
+        _f12.activated.connect(self._logout)
+        self._logout_shortcut = _f12
+        self._vollbild_vorher_maximiert = False
+        _f11 = QShortcut(QKeySequence(Qt.Key_F11), self)
+        _f11.setContext(Qt.ApplicationShortcut)
+        _f11.activated.connect(self._vollbild_umschalten)
+        self._vollbild_shortcut = _f11
+        self._perf_log.record('Gesamter Hauptfensteraufbau',
+                              (time.perf_counter() - self._perf_log._start) * 1000)
+        self._perf_log.flush('Programmstart und Module')
+
+    def _hintergrundstarts_planen(self):
         # Fällige Abonnements beim Start automatisch abrechnen
         # (nach dem Anzeigen des Fensters, damit der Hinweis-Dialog
         # nicht das Hochladen blockiert; QTimer am Fenster gekoppelt)
@@ -522,7 +542,6 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         _abo_timer.timeout.connect(self.abonnements_abbuchen)
         _abo_timer.start(0)
 
-        self._reiseabruf_thread = None
         self._reiseabruf_timer = QTimer(self)
         self._reiseabruf_timer.setInterval(120_000)
         self._reiseabruf_timer.timeout.connect(self._reiseantworten_abrufen)
@@ -548,24 +567,6 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         # Verwaiste Word-Roundtrip-Dateien (Belege gelöscht) beim
         # Start ermitteln; Nachfrage-Fenster nach dem Hochfahren.
         QTimer.singleShot(2000, self._word_versionen_pruefen_start)
-
-        # Ribbon: Band-Buttons reagieren über Echte Signale (Auswahl,
-        # Kassen-Status) - siehe _hook_ribbon_signale; kein Poll mehr.
-
-        # F12 = Abmelden (global im Hauptfenster, wie der Benutzer-
-        # Chip oben rechts; POS-Kurzbefehle nutzen F12 nicht)
-        _f12 = QShortcut(QKeySequence(Qt.Key_F12), self)
-        _f12.setContext(Qt.ApplicationShortcut)
-        _f12.activated.connect(self._logout)
-        self._logout_shortcut = _f12
-        self._vollbild_vorher_maximiert = False
-        _f11 = QShortcut(QKeySequence(Qt.Key_F11), self)
-        _f11.setContext(Qt.ApplicationShortcut)
-        _f11.activated.connect(self._vollbild_umschalten)
-        self._vollbild_shortcut = _f11
-        self._perf_log.record('Gesamter Hauptfensteraufbau',
-                              (time.perf_counter() - self._perf_log._start) * 1000)
-        self._perf_log.flush('Programmstart und Module')
 
     def _word_daemon_warmen(self):
         """Warmer Word-Daemon hochfahren (Hintergrund-Thread). Bereit-
@@ -1496,10 +1497,6 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         neuer.before_subpage_change = self._unbearbeitetes_im_bereich
         neuer.currentChanged.connect(self._on_tab_changed)
         alt.deleteLater()
-        # Sidebar has no band to restore local actions via band_visible_changed.
-        # Restore them immediately when returning from the ribbon as well.
-        self._hide_native_buttons_for(False)
-
         # Zuvor aktives Modul wieder wählen
         ziel = neuer.indexOf(aktiv_widget) if aktiv_widget else -1
         if ziel >= 0 and neuer.widget(ziel) is aktiv_widget \
@@ -1515,6 +1512,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                 neuer.setCurrentIndex(0)
         self._ansicht_modus = modus
         self._belegansicht_anwenden()
+        # Bei unverändertem Bandzustand gibt es kein neues Signal. Die
+        # lokalen Aktionen müssen zur jetzt aktiven Shell passen.
+        self._hide_native_buttons_for(self._ribbon_aktions_versteckt())
         for view in (self.uebersicht_tab, getattr(self, "beleg_dokumente_tab", None)):
             if view is not None:
                 view._fit_filters()
@@ -2696,18 +2696,12 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         return f"{prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     # ------------------------------------------------------------- Lager
     def _deduct_stock(self, items):
-        stamm = load_artikelstamm()
-        changed = False
-        for it in items:
-            if it.get("text") == "Freitext" or not str(it.get("name", "")).strip():
-                continue                  # Freitext: kein Artikel, kein Bestand
-            for a in stamm:
-                if a.get("name", "").lower() == it["name"].lower() \
-                        and a.get("bestand") is not None:
-                    a["bestand"] = max(0.0, a["bestand"] - it["menge"])
-                    changed = True
-        if changed:
-            save_artikelstamm(stamm)
+        from application.lagerbewegung_service import LagerbewegungService
+        from warenwirtschaft import verkaufsort_id
+        betroffen = LagerbewegungService().dokument_buchen(
+            items, verkaufsort_id(), info="Dokument",
+            benutzer=self.session.name if self.session else "System")
+        if betroffen:
             f = getattr(self, "refresh_artikelverwaltung", None)
             if callable(f):
                 f()
@@ -2756,6 +2750,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             "bestellnr": orig.get("bestellnr"),
             "beleg_richtung": "eingang" if ist_eingang(orig) else "ausgang",
         }
+        session = getattr(self, "session", None)
+        if session:
+            storno["ersteller"] = storno["bearbeiter"] = session.name or session.login
         return storno
 
     def _create_storno_record(self, orig, export_dialog=True):

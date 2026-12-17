@@ -1,5 +1,6 @@
 from pathlib import Path
 import hashlib
+import shutil
 import tempfile
 from PySide6.QtCore import QThread, Signal, QTimer, QSettings, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -41,7 +42,7 @@ class UpdatePanel(QWidget):
         self.timer=QTimer(self); self.timer.timeout.connect(self.background); self.timer.start(3600000); QTimer.singleShot(5000,self.background)
         self.local_timer=QTimer(self); self.local_timer.timeout.connect(self.scan_local); self.local_timer.start(15000); QTimer.singleShot(3000,self.scan_local)
     def scan_local(self):
-        if not self.can_publish(): return
+        if not self.can_install(): return
         self.local_patch=local.discover(); self.local_button.setVisible(bool(self.local_patch))
         if self.local_patch:
             m,path=self.local_patch
@@ -49,19 +50,28 @@ class UpdatePanel(QWidget):
                 self.offered=str(path)
                 self.install_local()
     def install_local(self):
-        if not self.can_publish() or not self.local_patch: return
+        if not self.can_install() or not self.local_patch: return
         self.install(self.local_patch[1])
     def install(self,path):
+        if not self.can_install():
+            QMessageBox.warning(self, "Softwareupdate", "Berechtigung zur Installation fehlt.")
+            return
         try:
             manifest=local.inspect(path)
             if QMessageBox.question(self, "Patch Notes", str(manifest.get("notes") or "Keine Patch Notes vorhanden.")+"\n\nInstallation starten?") != QMessageBox.StandardButton.Yes: return
-            work=local.prepare(path)
+            work=local.prepare(path, erwartet=manifest)
         except Exception as e: QMessageBox.warning(self,'Update',str(e)); return
-        if self.app.close(): local.launch(work)
+        if self.app.close():
+            local.launch(work)
+        else:
+            shutil.rmtree(work)
 
     def can_publish(self):
         session=getattr(self.app,'session',None)
         return bool(session and session.darf('akt_github_release'))
+    def can_install(self):
+        session = getattr(self.app, "session", None)
+        return bool(session and session.darf("akt_update_installieren"))
     def write_key(self):
         if not self.can_publish(): raise PermissionError('Release-Berechtigung fehlt')
         session=self.app.session
@@ -100,11 +110,10 @@ class UpdatePanel(QWidget):
     def check(self):
         token=get_secret('github_read_token'); beta=self.beta.isChecked(); self.run(lambda progress:gh.latest(token,beta),self.found)
     def found(self,r):
-        self.release=r; self.fetch_button.setEnabled(bool(r)); self.status.setText('Update verfügbar: '+r['tag_name'] if r else 'Keine neuere Version gefunden'); self.notes.setPlainText((r.get('body') or '') if r else ''); self.notes.setVisible(bool(r))
+        self.release=r; self.fetch_button.setEnabled(bool(r) and self.can_install()); self.status.setText('Update verfügbar: '+r['tag_name'] if r else 'Keine neuere Version gefunden'); self.notes.setPlainText((r.get('body') or '') if r else ''); self.notes.setVisible(bool(r))
         if r: self.app.statusBar().showMessage('FelxiSuite-Update verfügbar: '+r['tag_name'],15000)
     def fetch(self):
-        if not self.release: return
-        if QMessageBox.question(self,'Update','Update herunterladen und installieren?')!=QMessageBox.StandardButton.Yes: return
+        if not self.release or not self.can_install(): return
         path=Path(tempfile.mkdtemp(prefix='felxi-download-'))/'update.zip'
         token=get_secret('github_read_token'); r=self.release
         self.run(lambda progress:gh.download(token,r,path,progress),lambda _:self.install(path),True)
@@ -114,6 +123,28 @@ class UpdatePanel(QWidget):
         l.addWidget(QLabel('GitHub · '+gh.REPO+' · '+self.app.session.login))
         self.button(l,'Persönlichen Schreibtoken einrichten',lambda:self.token_dialog(self.write_key(),'Persönlicher Schreibtoken'))
         form=QFormLayout(); l.addLayout(form); tag=QLineEdit(gh.VERSION); form.addRow('Version',tag)
+        key_path = None
+        key_row = QHBoxLayout()
+        key_status = QLabel('Hinterlegter Schlüssel oder Umgebung')
+        key_row.addWidget(key_status, 1)
+        key_password = QLineEdit()
+        key_password.setEchoMode(QLineEdit.EchoMode.Password)
+        key_password.setPlaceholderText('Nur für verschlüsselte PEM-Dateien')
+        key_password.setEnabled(False)
+
+        def select_signing_key():
+            nonlocal key_path
+            selected, _ = QFileDialog.getOpenFileName(d, 'Privaten Ed25519-Signierschlüssel auswählen',
+                                                      '', 'PEM-Schlüssel (*.pem);;Alle Dateien (*)')
+            if selected:
+                key_path = Path(selected)
+                key_status.setText(key_path.name)
+                key_password.clear()
+                key_password.setEnabled(True)
+
+        self.button(key_row, 'PEM auswählen …', select_signing_key)
+        form.addRow('Release-Signierschlüssel', key_row)
+        form.addRow('Schlüsselpasswort', key_password)
         notes=QPlainTextEdit(); notes.setPlaceholderText('Änderungsprotokoll'); notes.setPlainText(gh.pending_notes()); l.addWidget(notes)
         draft=QCheckBox('Nur als Entwurf speichern'); l.addWidget(draft)
         def submit():
@@ -121,12 +152,17 @@ class UpdatePanel(QWidget):
                 token=get_secret(self.write_key()); v=tag.text().strip(); gh.version(v)
                 if not token: raise ValueError('Bitte persönlichen Schreibtoken einrichten.')
                 if self.job and self.job.isRunning(): raise ValueError('Ein GitHub-Vorgang läuft bereits.')
+                from core.update_signatur import signierschluessel_laden
+                signing_key = signierschluessel_laden(key_path, passwort=key_password.text() or None)
             except Exception as e: QMessageBox.warning(d,'Release',str(e)); return
             is_draft=draft.isChecked(); text=notes.toPlainText()
             if QMessageBox.question(d,'Release bestätigen',f'{v} '+('als Entwurf speichern?' if is_draft else 'öffentlich veröffentlichen? Bei privatem Repository bleibt der Zugriff beschränkt.'))!=QMessageBox.StandardButton.Yes: return
+            key_password.clear()
             d.accept()
             def work(progress):
-                with tempfile.TemporaryDirectory() as tmp: return gh.publish(token,v,text,Path(tmp)/'release.zip',is_draft,progress)
+                with tempfile.TemporaryDirectory() as tmp:
+                    return gh.publish(token, v, text, Path(tmp)/'release.zip', is_draft, progress,
+                                      signierschluessel=signing_key)
             def done(r):
                 if not r['draft']: gh.mark_notes_published()
                 self.status.setText(('Entwurf gespeichert: ' if r['draft'] else 'Release veröffentlicht: ')+r['tag_name'])

@@ -25,7 +25,7 @@ class StartBildschirm(QWidget):
         super().__init__(parent, Qt.SplashScreen | Qt.FramelessWindowHint)
         self.setObjectName("sortwareStartScreen")
         self.setFixedSize(570, 555)
-        self.setAccessibleName("Sortware wird gestartet")
+        self.setAccessibleName("Sortware Arbeitsumgebung")
         self.setStyleSheet(f"""
         QWidget#sortwareStartScreen {{
             background: {BACKGROUND};
@@ -33,7 +33,7 @@ class StartBildschirm(QWidget):
         }}
         QLabel {{ background: transparent; color: #eeeeee; border: 0; }}
         QLabel#startTitle {{ font-size: 26px; font-weight: 700; }}
-        QLabel#startSubtitle {{ font-size: 12px; color: #a9b8b0; }}
+        QLabel#startSubtitle {{ font-size: 16px; color: #d0ddd5; }}
         QLabel#startStatus {{ font-size: 13px; color: #d0ddd5; }}
         QLabel#startFootnote {{ font-size: 11px; color: #888f8b; }}
         QProgressBar#startProgress {{
@@ -46,7 +46,7 @@ class StartBildschirm(QWidget):
         """)
         main = QVBoxLayout(self)
         main.setContentsMargins(56, 24, 56, 30)
-        main.setSpacing(9)
+        main.setSpacing(7)
 
         logo = QLabel(self)
         logo.setAlignment(Qt.AlignCenter)
@@ -59,17 +59,19 @@ class StartBildschirm(QWidget):
                                          Qt.SmoothTransformation))
         main.addWidget(logo, 1)
 
-        from core.github_updates import VERSION
-        titel = QLabel("FelxiSuite Lite")
+        titelblock = QVBoxLayout()
+        titelblock.setContentsMargins(0, 0, 0, 0)
+        titelblock.setSpacing(2)
+        titel = QLabel("Sortware")
         titel.setObjectName("startTitle")
         titel.setAlignment(Qt.AlignCenter)
-        main.addWidget(titel)
-
-        untertitel = QLabel(f"Version {VERSION} · FelxiSuite Lite Arbeitsumgebung")
+        titelblock.addWidget(titel)
+        untertitel = QLabel("Arbeitsumgebung")
         untertitel.setObjectName("startSubtitle")
         untertitel.setAlignment(Qt.AlignCenter)
-        main.addWidget(untertitel)
-        main.addSpacing(14)
+        titelblock.addWidget(untertitel)
+        main.addLayout(titelblock)
+        main.addSpacing(8)
 
         self.status = QLabel("Start wird vorbereitet …")
         self.status.setObjectName("startStatus")
@@ -99,7 +101,7 @@ class StartBildschirm(QWidget):
         self._dots = (self._dots + 1) % 4
         self.status.setText(self._message + ("." * self._dots))
 
-    def start(self, message="Sortware startet"):
+    def start(self, message="FelxiSuite Lite startet"):
         self.phase(message)
         if not self._timer.isActive():
             self._timer.start()
@@ -114,7 +116,7 @@ class StartBildschirm(QWidget):
     def phase(self, message):
         # Direkte Neuzeichnung statt verschachtelter Event-Schleifen,
         # während das eigentliche QMainWindow aufgebaut wird.
-        self._message = str(message or "Sortware startet").rstrip(" .…")
+        self._message = str(message or "FelxiSuite Lite startet").rstrip(" .…")
         self._dots = 0
         self.status.setText(self._message + " …")
         if self.isVisible():

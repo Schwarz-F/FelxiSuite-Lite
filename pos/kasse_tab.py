@@ -28,7 +28,7 @@ from core.storage import (_load,
                           _save, load_kasse_state, save_kasse_state,
                           load_gruppen, save_gruppen, next_bon_nr)
 from core import storage as _S
-from core.berechnung import gruppen_summe
+from core.berechnung import brutto_summe, gruppen_summe
 from pos.kassenbuch import kassenbuch_eintrag, TSESimulation
 from pos.terminal import lade_terminals, KartenzahlungDialog
 from pos.dialoge import (BarzahlungDialog, TrinkgeldDialog, SplitZahlungDialog,
@@ -147,12 +147,12 @@ def _wws_buchen(items, info, ort_id=None):
                     lagerort=ort)
 
 
-def _artikel_bestand_aendern(name, delta, info="POS-Gruppe", ort_id=None):
+def _artikel_bestand_aendern(name, delta, info="POS-Gruppe", ort_id=None, *, artikel_id=None):
     """Sammelgruppenänderung ohne Ganzlisten-Replacement."""
     if not delta:
         return
     ort = ort_id if ort_id is not None else (verkaufsort_id() if verkaufsort_id else 'hl')
-    LagerbewegungService().gruppen_korrektur(name, delta, ort, info)
+    LagerbewegungService().gruppen_korrektur(name, delta, ort, info, artikel_id=artikel_id)
 
 
 def _pos_lager_buchen(items, ort_id, info):
@@ -1111,7 +1111,8 @@ class KasseTab(QWidget):
             return True
         im_korb = 0 if in_group else sum(
             c["menge"] for c in items
-            if c["name"].lower() == art["name"].lower())
+            if (c["artikel_id"] == art.get("id") if c.get("artikel_id")
+                else c["name"].casefold() == art["name"].casefold()))
         return im_korb + zusatz <= bestand
 
     def _verzehr_buttons_aktualisieren(self):
@@ -1157,14 +1158,17 @@ class KasseTab(QWidget):
         if not self._stock_ok(art, 1, items, bool(g)):
             return QMessageBox.warning(
                 self, "Lager", f"Nicht genügend Bestand für '{art['name']}'.")
-        neu = {"name": art["name"],
+        neu = {"name": art["name"], "artikel_id": art.get("id"),
                "beschreibung": art.get("beschreibung", ""),
                "menge": 1, "preis": artikelpreis(art, self._verzehrmodus),
                **steuerfelder(art, self._verzehrmodus)}
         for it in items:
-            if (it["name"] == neu["name"] and it["preis"] == neu["preis"]
+            gleiche_artikel = (it["artikel_id"] == neu["artikel_id"]
+                               if it.get("artikel_id") else it["name"] == neu["name"])
+            if (gleiche_artikel and it["preis"] == neu["preis"]
                     and it.get("mwst") == neu.get("mwst")):
                 it["menge"] += 1
+                it["artikel_id"] = neu["artikel_id"]
                 break
         else:
             items.append(neu)
@@ -1172,7 +1176,7 @@ class KasseTab(QWidget):
             if not self._gruppen_aenderung(
                 g, items, lambda: _artikel_bestand_aendern(
                     art['name'], -1, f"Gruppe {g['name']}",
-                    ort_id=self._aktueller_verkaufsort())):
+                    ort_id=self._aktueller_verkaufsort(), artikel_id=art.get("id"))):
                 return
             self.refresh_produkte()
         else:
@@ -1189,9 +1193,12 @@ class KasseTab(QWidget):
             return
         it = items[r]
         if delta > 0:
-            art = next((a for a in _load(_S.ARTIKEL_PATH, "artikel")
-                        if a.get("name", "").lower() == it["name"].lower()),
-                       None)
+            stamm = _load(_S.ARTIKEL_PATH, "artikel")
+            if it.get("artikel_id"):
+                art = next((a for a in stamm if a.get("id") == it["artikel_id"]), None)
+            else:
+                art = next((a for a in stamm
+                            if a.get("name", "").lower() == it["name"].lower()), None)
             if art and not self._stock_ok(art, 1, items, bool(g)):
                 return QMessageBox.warning(self, "Lager",
                                            "Nicht genügend Bestand.")
@@ -1204,7 +1211,8 @@ class KasseTab(QWidget):
         if g:
             lager = (lambda: _artikel_bestand_aendern(
                 it['name'], -delta, f"Gruppe {g['name']}",
-                ort_id=self._aktueller_verkaufsort())) if it['preis'] >= 0 else None
+                ort_id=self._aktueller_verkaufsort(),
+                artikel_id=it.get("artikel_id"))) if it['preis'] >= 0 else None
             if not self._gruppen_aenderung(g, items, lager):
                 return
             self.refresh_produkte()
@@ -1221,7 +1229,8 @@ class KasseTab(QWidget):
         if g:
             lager = (lambda: _artikel_bestand_aendern(
                 it['name'], it['menge'], f"Gruppe {g['name']} Korrektur",
-                ort_id=self._aktueller_verkaufsort())) if it['preis'] >= 0 else None
+                ort_id=self._aktueller_verkaufsort(),
+                artikel_id=it.get("artikel_id"))) if it['preis'] >= 0 else None
             if not self._gruppen_aenderung(g, items, lager):
                 return
             self.refresh_produkte()
@@ -1246,7 +1255,7 @@ class KasseTab(QWidget):
         except ValueError:
             return QMessageBox.warning(self, "Rabatt",
                                        "Bitte gültigen Wert eingeben.")
-        gesamt = round(sum(c["menge"] * c["preis"] for c in items), 2)
+        gesamt = brutto_summe(items)
         if self.rabatt_typ.currentText() == "%":
             if not 0 < wert <= 100:
                 return QMessageBox.warning(self, "Rabatt", "1–100 % erlaubt.")
@@ -1270,7 +1279,7 @@ class KasseTab(QWidget):
 
     def _total(self):
         items, _ = self._items_view()
-        return round(sum(c["menge"] * c["preis"] for c in items), 2)
+        return brutto_summe(items)
 
     def _render(self):
         # Auswahl nach +/−/Entfernen wiederherstellen (_keep_row_next),
@@ -1406,9 +1415,8 @@ class KasseTab(QWidget):
             dlg.exec()
             if not dlg.erfolgreich:
                 return
-            kasse_info.update({"terminal": f"{t.name} ({t.modell})",
-                               "transaktions_id": dlg.transaktions_id,
-                               "kartendaten": dlg.kartendaten})         # NEU
+            if not self._kartenzahlung_registrieren(kasse_info, t, dlg, betrag + trinkgeld):
+                return
             if trinkgeld > 0:
                 kasse_info.update({"trinkgeld": trinkgeld,
                                    "betrag_mit_tg": betrag + trinkgeld})
@@ -1438,7 +1446,6 @@ class KasseTab(QWidget):
             return None
         kunde = dlg.selected
         kunde_name = kunde.get("name", "")
-        self._kunde_name = kunde_name
         if not kunde.get("kauf_auf_rechnung"):
             if QMessageBox.question(
                     self, "Kauf auf Rechnung",
@@ -1461,7 +1468,7 @@ class KasseTab(QWidget):
                    "qr_auf_bon": zd.get("qr_auf_bon", True)}
         kasse_info = {"zahlart": "Rechnung", "bon_nr": bon_nr}
         if not self._finalisieren(self.cart, betrag, zahlung, kasse_info,
-                                 kunde_name=kunde_name, typ="Rechnung"):
+                                 kunde_name=kunde_name, kunde=kunde, typ="Rechnung"):
             return
         self.cart.clear()
         self.refresh_produkte()
@@ -1473,6 +1480,20 @@ class KasseTab(QWidget):
         if not g or not g.get("items"):
             return QMessageBox.information(self, "Sammelgruppe",
                                            "Keine offenen Posten.")
+        kunde_name = g.get("kunde", "")
+        kunde = None
+        if kunde_name or g.get("kundennr"):
+            kunden = _load(_S.KUNDEN_PATH, "kunden")
+            nummer = g.get("kundennr")
+            treffer = [k for k in kunden if (k.get("kundennr") == nummer if nummer
+                                            else k.get("name") == kunde_name)]
+            if len(treffer) == 1:
+                kunde = treffer[0]
+                kunde_name = kunde.get("name", "")
+            elif nummer or treffer:
+                return QMessageBox.warning(self, "Sammelgruppe",
+                    "Der Kunde ist nicht eindeutig zugeordnet. "
+                    "Bitte den Kunden in der Gruppenverwaltung erneut auswählen.")
         betrag = gruppen_summe(g)
         if methode is None:
             methode = g.get("zahlungsmethode", "")
@@ -1548,9 +1569,8 @@ class KasseTab(QWidget):
             dlg.exec()
             if not dlg.erfolgreich:
                 return
-            kasse_info.update({"terminal": f"{t.name} ({t.modell})",
-                               "transaktions_id": dlg.transaktions_id,
-                               "kartendaten": dlg.kartendaten})         # NEU
+            if not self._kartenzahlung_registrieren(kasse_info, t, dlg, betrag + trinkgeld):
+                return
             if trinkgeld > 0:
                 kasse_info.update({"trinkgeld": trinkgeld,
                                    "betrag_mit_tg": betrag + trinkgeld})
@@ -1572,7 +1592,7 @@ class KasseTab(QWidget):
                        "qr_auf_bon": zd.get("qr_auf_bon", True)}
             typ = "Rechnung"
         if not self._finalisieren(g["items"], betrag, zahlung, kasse_info,
-                                 kunde_name=g.get("kunde", ""), typ=typ,
+                                 kunde_name=kunde_name, kunde=kunde, typ=typ,
                                  lager_schon_gebucht=True, gruppe_id=gid):
             return
         gruppen = load_gruppen()
@@ -1585,81 +1605,32 @@ class KasseTab(QWidget):
             kv.refresh()
 
     # ------------------------------------------------------ Finalisieren
+    def _kartenzahlung_registrieren(self, info, terminal, dialog, betrag):
+        referenz = dialog.transaktions_id
+        bezeichnung = f"{terminal.name} ({terminal.modell})"
+        try:
+            ZahlungsAbgleichService().registrieren(
+                transaktions_id=referenz, terminal=bezeichnung,
+                betrag=betrag, bon_nr=info["bon_nr"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Kartenzahlung manuell abgleichen",
+                f"Das Terminal hat {betrag:.2f} EUR bestätigt. "
+                f"Transaktion {referenz or 'ohne Referenz'}.\n\n"
+                f"Das Abgleichjournal konnte nicht gespeichert werden: {exc}\n"
+                "Bitte die Karte nicht erneut belasten und zuerst das Terminal prüfen.")
+            return False
+        info.update(terminal=bezeichnung, transaktions_id=referenz, kartendaten=dialog.kartendaten)
+        return True
+
     def _finalisieren(self, items, betrag, zahlung, kasse_info,
                       kunde_name="", typ="Quittung",
-                      lager_schon_gebucht=False, gruppe_id=None):
+                      lager_schon_gebucht=False, gruppe_id=None, *, kunde=None):
         """Bereitet UI-Daten vor; alle SQL-Buchungen laufen im POSAbschlussService.
 
         Qt-Updates erfolgen erst nach dem Commit. Bereits bestätigte externe
         Kartenzahlungen können durch SQLite nicht zurückgerollt werden.
         """
-        app = self.app
-        import time
-        _perf_start = time.perf_counter()
-        _perf = getattr(app, "_perf_log", None)
         bon_nr = kasse_info.get("bon_nr")
-        kasse_info["zeitpunkt"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-        kasse_info["verzehrart"] = self._verzehrmodus
-        if kunde_name:
-            kasse_info["kunde"] = kunde_name
-        bewirtung = bool(getattr(self, "cb_bewirtung", None) and
-                         self.cb_bewirtung.isChecked())
-        if bewirtung:
-            kasse_info["bewirtung"] = True
-        # Ohne ausgewählten Kunden muss kein kompletter Kundenstamm geladen
-        # werden; der normale POS-Barverkauf bleibt damit unabhängig von der
-        # Anzahl gespeicherter Kunden.
-        kunde = (next((k for k in _load(_S.KUNDEN_PATH, "kunden")
-                       if k.get("name") == kunde_name), None)
-                 if kunde_name else None)
-        if kunde:
-            empf = {"name": kunde.get("name", ""),
-                    "adresse_zeilen": kunde.get("adresse_zeilen", []),
-                    "email": kunde.get("email", ""),
-                    "kundennr": kunde.get("kundennr", "")}
-        else:
-            empf = {"name": kunde_name, "adresse_zeilen": [],
-                    "email": "", "kundennr": ""}
-        from core.pos_belegnummer import neue_pos_belegnummer, pos_belegstatus
-        jetzt = datetime.now()
-        from core.pos_ausgabe import ausgabe_fuer_pos
-        rec = {"id": uuid.uuid4().hex,
-               "rechnungsnummer": neue_pos_belegnummer(typ, bon_nr),
-               "ausgabe": ausgabe_fuer_pos(typ),
-               "typ": typ, "firma_snapshot": _company_snapshot(app),
-               "empfaenger": empf, "items": [dict(c) for c in items],
-               "footer_notes": app.get_footer_text(),
-               "datum": jetzt.strftime("%d.%m.%Y"),
-               "uhrzeit": jetzt.strftime("%H:%M:%S"),
-               "faellig": None,
-               "gesamtbetrag": betrag,
-               "verzehrart": self._verzehrmodus,
-               "bezahlter_betrag": (betrag if typ == "Quittung"
-                     and pos_belegstatus(typ, kasse_info.get("zahlart")) == "bezahlt"
-                     else 0.0),
-               "status": pos_belegstatus(typ, kasse_info.get("zahlart")),
-               "mahnstufe": 0, "mahnungen": [], "pdf_pfad": None,
-               "zahlung": zahlung, "kasse": kasse_info}
-
-        def signieren():
-            start = time.perf_counter()
-            kasse_info["tse"] = TSESimulation.sign(
-                bon_nr, betrag, kasse_info.get("zahlart", ""))
-            if _perf is not None:
-                _perf.record("Kasse Abschluss - TSE-Zaehler",
-                             (time.perf_counter() - start) * 1000,
-                             threshold_ms=10)
-
-        def lager_buchen(beleg):
-            ort = self._aktueller_verkaufsort()
-            if verkauf_an_ort is not None:
-                _pos_lager_buchen(beleg["items"], ort,
-                                  f"Bon {beleg['rechnungsnummer']}")
-            else:
-                # Historischer Pfad ohne Lagerort-Modell bleibt kompatibel.
-                app._deduct_stock(beleg["items"])
-                _wws_buchen(beleg["items"], f"Bon {beleg['rechnungsnummer']}")
-
         try:
             terminal_abgleich = None
             if kasse_info.get('splits'):
@@ -1687,6 +1658,76 @@ class KasseTab(QWidget):
                     **terminal_abgleich,
                     betrag=kasse_info.get('betrag_mit_tg', betrag),
                     bon_nr=bon_nr)
+
+            app = self.app
+            import time
+            _perf_start = time.perf_counter()
+            _perf = getattr(app, "_perf_log", None)
+            kasse_info["zeitpunkt"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+            kasse_info["verzehrart"] = self._verzehrmodus
+            if kunde_name:
+                kasse_info["kunde"] = kunde_name
+            bewirtung = bool(getattr(self, "cb_bewirtung", None) and
+                             self.cb_bewirtung.isChecked())
+            if bewirtung:
+                kasse_info["bewirtung"] = True
+            # Ohne ausgewählten Kunden muss kein kompletter Kundenstamm geladen
+            # werden; der normale POS-Barverkauf bleibt damit unabhängig von der
+            # Anzahl gespeicherter Kunden.
+            if kunde is None and kunde_name:
+                kunden = [k for k in _load(_S.KUNDEN_PATH, "kunden") if k.get("name") == kunde_name]
+                kunde = kunden[0] if len(kunden) == 1 else None
+            if kunde:
+                empf = {"name": kunde.get("name", ""),
+                        "adresse_zeilen": kunde.get("adresse_zeilen", []),
+                        "email": kunde.get("email", ""),
+                        "kundennr": kunde.get("kundennr", "")}
+            else:
+                empf = {"name": kunde_name, "adresse_zeilen": [],
+                        "email": "", "kundennr": ""}
+            from core.pos_belegnummer import neue_pos_belegnummer, pos_belegstatus
+            jetzt = datetime.now()
+            from core.pos_ausgabe import ausgabe_fuer_pos
+            rec = {"id": uuid.uuid4().hex,
+                   "rechnungsnummer": neue_pos_belegnummer(typ, bon_nr),
+                   "ausgabe": ausgabe_fuer_pos(typ),
+                   "typ": typ, "firma_snapshot": _company_snapshot(app),
+                   "empfaenger": empf, "items": [dict(c) for c in items],
+                   "footer_notes": app.get_footer_text(),
+                   "datum": jetzt.strftime("%d.%m.%Y"),
+                   "uhrzeit": jetzt.strftime("%H:%M:%S"),
+                   "faellig": None,
+                   "gesamtbetrag": betrag,
+                   "verzehrart": self._verzehrmodus,
+                   "bezahlter_betrag": (betrag if typ == "Quittung"
+                         and pos_belegstatus(typ, kasse_info.get("zahlart")) == "bezahlt"
+                         else 0.0),
+                   "status": pos_belegstatus(typ, kasse_info.get("zahlart")),
+                   "mahnstufe": 0, "mahnungen": [], "pdf_pfad": None,
+                   "zahlung": zahlung, "kasse": kasse_info}
+            session = getattr(app, "session", None)
+            if session:
+                rec["ersteller"] = rec["bearbeiter"] = session.name or session.login
+
+            def signieren():
+                start = time.perf_counter()
+                kasse_info["tse"] = TSESimulation.sign(
+                    bon_nr, betrag, kasse_info.get("zahlart", ""))
+                if _perf is not None:
+                    _perf.record("Kasse Abschluss - TSE-Zaehler",
+                                 (time.perf_counter() - start) * 1000,
+                                 threshold_ms=10)
+
+            def lager_buchen(beleg):
+                ort = self._aktueller_verkaufsort()
+                if verkauf_an_ort is not None:
+                    _pos_lager_buchen(beleg["items"], ort,
+                                      f"Bon {beleg['rechnungsnummer']}")
+                else:
+                    # Historischer Pfad ohne Lagerort-Modell bleibt kompatibel.
+                    app._deduct_stock(beleg["items"])
+                    _wws_buchen(beleg["items"], f"Bon {beleg['rechnungsnummer']}")
+
             self.state = POSAbschlussService().abschliessen(
                 beleg=rec, kassenstatus=self.state,
                 buchungen=getattr(self, "_pos_pending", None) or [],
@@ -1761,7 +1802,7 @@ class KasseTab(QWidget):
             msg += f"\nRückgeld: {kasse_info['rueckgeld']:.2f} EUR"
         if kasse_info.get("kartendaten"):
             kd = kasse_info["kartendaten"]
-            msg += f"\nKarte: {kd['kartenart']} ({kd['verfahren']})"
+            msg += f"\nKarte: {kd.get('kartenart', 'Kartenzahlung')} ({kd.get('verfahren', '–')})"
         QMessageBox.information(self, "Verkauf abgeschlossen", msg)
         # Nur der strenge Ausgabeweg meldet Druckerfehler an das Journal.
         # Die alten öffentlichen app.print_record/export_record_pdf-Aliase

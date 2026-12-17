@@ -44,9 +44,7 @@ def default_date(host):
 def fitted_widths(total, weights, minimums):
     """Distribute the available viewport exactly, retaining relative preferences."""
     if not weights: return []
-    total = max(len(weights), total)
-    if sum(minimums) > total:
-        minimums = [1] * len(weights)
+    total = max(sum(minimums), total)
     extra = total - sum(minimums)
     shares = [max(1, w-m) for w,m in zip(weights, minimums)]
     result = [m + extra*w//sum(shares) for m,w in zip(minimums, shares)]
@@ -94,8 +92,15 @@ class _ColumnFit(QObject):
         for i in cols:
             label = table.horizontalHeaderItem(i)
             text = label.text() if label else ''
-            mins.append(max(32, fm.horizontalAdvance('25.03.2027' if i == self.base else text)+12))
-        widths = fitted_widths(table.viewport().width(), [self.weights.get(i,80) for i in cols], mins)
+            if i == self.base:
+                mins.append(fm.horizontalAdvance('25.03.2027') + 32)
+            else:
+                mins.append(max(32, fm.horizontalAdvance(text) + 12))
+        viewport_breite = table.viewport().width()
+        table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded if sum(mins) > viewport_breite else Qt.ScrollBarAlwaysOff
+        )
+        widths = fitted_widths(viewport_breite, [self.weights.get(i,80) for i in cols], mins)
         self.busy = True
         try:
             for i,w in zip(cols,widths): table.setColumnWidth(i,w)
@@ -142,21 +147,26 @@ def render_dates(host, base):
             if bounds is None: return
             table.setColumnCount(base+1)
             table.setHorizontalHeaderItem(base,QTableWidgetItem('Datum'))
-            table.horizontalHeader().moveSection(table.horizontalHeader().visualIndex(base), 1 if base == 6 else 2)
             table.setItemDelegateForColumn(base, DateDelegate(table))
 
         table.setColumnHidden(base, bounds is None)
+        header = table.horizontalHeader()
+        if bounds is not None:
+            header.moveSection(header.visualIndex(base), 1)
+            if base == 7:
+                header.moveSection(header.visualIndex(2), 2)
+        elif base == 7:
+            header.moveSection(header.visualIndex(1), 1)
         table._column_fit.schedule()
         table._position_date_bounds = bounds
         if bounds is None: return
         for row, item in enumerate(host.items):
             if ist_textposition(item):
-                item.pop('leistungsdatum', None)
                 cell = QTableWidgetItem('')
                 cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
                 table.setItem(row,base,cell)
                 continue
-            if not item.get('leistungsdatum') and bounds[0]:
+            if not item.get('leistungsdatum') and bounds[0] and not existing(host):
                 item['leistungsdatum'] = bounds[0].strftime('%d.%m.%Y')
             cell = QTableWidgetItem(str(item.get('leistungsdatum','')))
             if not valid(bounds, cell.text()):
@@ -167,9 +177,14 @@ def render_dates(host, base):
 
 def change_date(host, cell, base):
     if cell.column() != base: return False
-    if not ist_textposition(host.items[cell.row()]) and (valid(period(host), cell.text()) or (existing(host) and parse(cell.text()))):
-        host.items[cell.row()]['leistungsdatum'] = cell.text()
-    return True
+    item = host.items[cell.row()]
+    neu = cell.text()
+    if ist_textposition(item) or neu == item.get('leistungsdatum', ''):
+        return False
+    if valid(period(host), neu) or (existing(host) and parse(neu)):
+        item['leistungsdatum'] = neu
+        return True
+    return False
 
 
 def invalid_rows(host):

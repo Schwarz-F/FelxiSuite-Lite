@@ -13,7 +13,7 @@ import hashlib
 import re
 from zipfile import ZipFile
 
-VERSION = 9
+VERSION = 10
 
 
 def _path():
@@ -199,8 +199,13 @@ def docx_als_spec(pfad, name=None):
                           hAlign={1: "center", 2: "right"}.get(int(align) if align is not None else 0, "left"))]
         hotel_image = re.fullmatch(r"\{\{(hotel(?:[1-9][0-9]*)?\.foto)\}\}", p.text.strip())
         if hotel_image:
-            return [_node("image", file="", sortwareImageId=hotel_image[1], width=476, height=207,
-                          hAlign="left", spaceAfter=12)]
+            nodes = [_node("image", file="", sortwareImageId=hotel_image[1], width=476, height=207,
+                           hAlign="left", spaceAfter=4)]
+            if source == Path(__file__).resolve().parents[1] / 'documents/templates/reiseplanung.docx':
+                key = hotel_image[1] + '_quelle'
+                nodes.append(_node('paragraph', style=sid,
+                                   text='{{#' + key + '}}Bildquelle: {{' + key + '}}{{/' + key + '}}'))
+            return nodes
         nodes = []
         if pf.page_break_before: nodes.append(_node("page_break"))
         # Styled empty Word runs render as <font></font>; treating that
@@ -379,7 +384,13 @@ def render_pdf(path, key, company, recipient, meta, rec=None):
 
         record = {**(rec or {}), "empfaenger": recipient}
         context = context_fuer_beleg(None, record, meta=meta, company=company)
-        spec = bind_spec(kompakter_systemstil(docx_als_spec(source), key), context)
+        vorlage = kompakter_systemstil(docx_als_spec(source), key)
+        betreff = str(record.get('betreff') or '').strip()
+        if betreff and betreff not in str(meta.get('titel') or '') and key in ('standard', 'rechnung_kompakt'):
+            from html import escape
+            vorlage['story'].insert(0, _node('paragraph', style='system_compact_title',
+                                            text=escape(betreff), keepWithNext=True))
+        spec = bind_spec(vorlage, context)
         Path(path).write_bytes(render_spec(load_spec(spec)))
         return str(path)
     with tempfile.TemporaryDirectory(prefix="sortware-rl-") as tmp:

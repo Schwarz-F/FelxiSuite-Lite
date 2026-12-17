@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from lxml import etree
+from core.berechnung import primary_konto
 
 UBL = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
 UBL_CREDIT = UBL.replace("Invoice", "CreditNote")
@@ -300,6 +301,7 @@ def rechnungsdaten(record, company, *, xrechnung, angaben=None):
 
     lines = []
     bases = defaultdict(Decimal)
+    erfasstes_brutto = Decimal(0)
     for item in _positionen(record):
         qty = _decimal(item.get("menge"))
         rate = _decimal(item.get("mwst"))
@@ -311,7 +313,9 @@ def rechnungsdaten(record, company, *, xrechnung, angaben=None):
             raise ValueError("Für 0-%-Positionen bitte Nullsteuersatz oder Steuerbefreiung auswählen. Andere Steuerkategorien werden derzeit nicht ausgegeben.")
         if cat == "E" and not options.get("befreiungsgrund"):
             raise ValueError("Für steuerbefreite Positionen fehlt der Befreiungsgrund.")
-        price = _decimal(item.get("preis")) / (1 + rate / 100)
+        bruttopreis = _decimal(item.get("preis"))
+        erfasstes_brutto += qty * bruttopreis
+        price = bruttopreis / (1 + rate / 100)
         if price < 0:
             qty, price = -qty, -price
         net = _money(qty * price)
@@ -326,17 +330,20 @@ def rechnungsdaten(record, company, *, xrechnung, angaben=None):
     net = sum(line["net"] for line in lines)
     vat = sum(tax[3] for tax in taxes)
     gross = net + vat
-    if record.get("gesamtbetrag") is not None and gross != _money(record["gesamtbetrag"]):
+    zielbetrag = (_money(record["gesamtbetrag"]) if record.get("gesamtbetrag") is not None
+                  else _money(erfasstes_brutto))
+    if zielbetrag not in (gross, _money(erfasstes_brutto)):
         raise ValueError("Der gespeicherte Bruttobetrag stimmt nicht mit den Positionen und Steuerbeträgen der E-Rechnung überein.")
+    rundung = zielbetrag - gross
     paid = _money(record.get("bezahlter_betrag"))
-    due = gross - paid
+    due = gross - paid + rundung
     due_date = _date(record["faellig"]) if record.get("faellig") else ""
     if due > 0 and not due_date:
         raise ValueError("Bei einem offenen Betrag fehlt das Fälligkeitsdatum.")
     payment = record.get("zahlung") or {}
     methods = payment.get("methoden") or []
-    accounts = payment.get("konten") or company.get("konten") or []
-    iban = str((accounts[0].get("iban") if accounts else "") or company.get("iban") or "").replace(" ", "").upper()
+    account = primary_konto(payment, company) or {}
+    iban = "".join(str(account.get("iban") or "").upper().split())
     if "Überweisung" in methods or (not methods and iban):
         if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban):
             raise ValueError("Für Überweisung fehlt eine vollständige IBAN.")
@@ -352,7 +359,7 @@ def rechnungsdaten(record, company, *, xrechnung, angaben=None):
     return dict(number=number, date=_date(record.get("datum")), due_date=due_date, **leistung,
                 exemption=options.get("befreiungsgrund", ""),
                 currency=record.get("waehrung") or "EUR", ref=ref, seller=seller, buyer=buyer,
-                lines=lines, taxes=taxes, net=net, vat=vat, gross=gross, paid=paid,
+                lines=lines, taxes=taxes, net=net, vat=vat, gross=gross, paid=paid, rounding=rundung,
                 due=due, method=method, iban=iban if method == "58" else "",
                 note=str(record.get("bemerkung") or "").strip())
 
@@ -429,8 +436,11 @@ def xrechnung_xml(data):
         _ubl_category(_add(entry, CAC, "TaxCategory"), cat, rate, data["exemption"])
     totals = _add(root, CAC, "LegalMonetaryTotal")
     for tag, key in (("LineExtensionAmount", "net"), ("TaxExclusiveAmount", "net"),
-                     ("TaxInclusiveAmount", "gross"), ("PrepaidAmount", "paid"), ("PayableAmount", "due")):
+                     ("TaxInclusiveAmount", "gross"), ("PrepaidAmount", "paid")):
         _add(totals, CBC, tag, data[key], **curr)
+    if data["rounding"]:
+        _add(totals, CBC, "PayableRoundingAmount", data["rounding"], **curr)
+    _add(totals, CBC, "PayableAmount", data["due"], **curr)
     for index, line in enumerate(data["lines"], 1):
         node = _add(root, CAC, "InvoiceLine")
         _add(node, CBC, "ID", index)
@@ -537,9 +547,13 @@ def zugferd_xml(data):
     if data["due_date"]:
         _cii_date(_add(settlement, RAM, "SpecifiedTradePaymentTerms"), "DueDateDateTime", data["due_date"])
     sums = _add(settlement, RAM, "SpecifiedTradeSettlementHeaderMonetarySummation")
-    for tag, key in (("LineTotalAmount", "net"), ("TaxBasisTotalAmount", "net"), ("TaxTotalAmount", "vat"),
-                     ("GrandTotalAmount", "gross"), ("TotalPrepaidAmount", "paid"), ("DuePayableAmount", "due")):
+    for tag, key in (("LineTotalAmount", "net"), ("TaxBasisTotalAmount", "net"), ("TaxTotalAmount", "vat")):
         _add(sums, RAM, tag, data[key], **({"currencyID":data["currency"]} if key == "vat" else {}))
+    if data["rounding"]:
+        _add(sums, RAM, "RoundingAmount", data["rounding"])
+    for tag, key in (("GrandTotalAmount", "gross"), ("TotalPrepaidAmount", "paid"),
+                     ("DuePayableAmount", "due")):
+        _add(sums, RAM, tag, data[key])
     return etree.tostring(root, encoding="UTF-8", xml_declaration=True)
 
 
@@ -628,6 +642,7 @@ def rechnung_importieren(raw, *, eingebettet=False):
         currency = _text(trade, settle + "ram:InvoiceCurrencyCode")
         sums = settle + "ram:SpecifiedTradeSettlementHeaderMonetarySummation/"
         gross = _text(trade, sums + "ram:GrandTotalAmount")
+        rounding = _text(trade, sums + "ram:RoundingAmount")
         prepaid = _text(trade, sums + "ram:TotalPrepaidAmount")
         payable = _text(trade, sums + "ram:DuePayableAmount")
         payment = settle + "ram:SpecifiedTradeSettlementPaymentMeans/"
@@ -665,6 +680,7 @@ def rechnung_importieren(raw, *, eingebettet=False):
         service_end = _text(root, "cac:InvoicePeriod/cbc:EndDate")
         delivery_country = _text(root, "cac:Delivery/cac:DeliveryLocation/cac:Address/cac:Country/cbc:IdentificationCode")
         gross = _text(root, "cac:LegalMonetaryTotal/cbc:TaxInclusiveAmount")
+        rounding = _text(root, "cac:LegalMonetaryTotal/cbc:PayableRoundingAmount")
         prepaid = _text(root, "cac:LegalMonetaryTotal/cbc:PrepaidAmount")
         payable = _text(root, "cac:LegalMonetaryTotal/cbc:PayableAmount")
         means = _text(root, "cac:PaymentMeans/cbc:PaymentMeansCode")
@@ -694,19 +710,27 @@ def rechnung_importieren(raw, *, eingebettet=False):
         raise ValueError(f"Die Sortware-Belegbuchung unterstützt derzeit EUR. Die E-Rechnung enthält {currency}.")
     lines = [line for line in lines if line is not None]
     gross = _money(gross) * sign
+    rounding = _money(rounding) * sign
+    gesamt = gross + rounding
     paid = _money(prepaid) * sign
-    due_amount = _money(payable) * sign if payable else gross - paid
+    due_amount = gesamt - paid
+    if payable and _money(payable) * sign != due_amount:
+        raise ValueError(f"Zahlbetrag im Rechnungs-XML ({payable} EUR) widerspricht "
+                         f"Bruttobetrag, Vorauszahlung und Rundung ({due_amount:.2f} EUR).")
     notes = [f"Daten aus dem Rechnungs-XML. Brutto {gross:.2f} EUR, Zahlbetrag {due_amount:.2f} EUR. Bitte prüfen."]
+    if rounding:
+        notes.append(f"Rundungsausgleich {rounding:.2f} EUR. Belegsumme {gesamt:.2f} EUR.")
     if not lines:
         lines = [dict(name="Importierter Gesamtbetrag", menge=1, preis=float(gross), mwst=0)]
         notes.append("Das Profil enthält keine Positionen. Die Steueraufteilung bitte anhand des Originals ergänzen.")
     elif abs(_money(sum(_decimal(l["menge"]) * _decimal(l["preis"]) for l in lines)) - gross) > CENT:
         notes.append("Positionen und Gesamtbetrag weichen ab, etwa durch Belegnachlässe, Zuschläge oder Rundung. Bitte ausgleichen.")
-    return dict(text=note, quelle=source, typ="Rechnung", positionen=lines, gesamtbetrag=float(gross),
+    return dict(text=note, quelle=source, typ="Rechnung", positionen=lines, gesamtbetrag=float(gesamt),
                 hinweise=notes, quellnummer=number, datum=_import_datum(date), faellig=_import_datum(due),
                 empfaenger=seller, aussteller=seller, kaeufer=buyer,
                 e_rechnung={"profil":profile, "waehrung":currency, "kaeuferreferenz":reference,
-                            "gesamtbetrag":float(gross), "vorauszahlung":float(paid),
+                            "gesamtbetrag":float(gesamt), "rechnungsbrutto":float(gross),
+                            "rundungsbetrag":float(rounding), "vorauszahlung":float(paid),
                             "zahlbetrag":float(due_amount), "zahlungscode":means, "iban":iban,
                             "leistungsdatum":_import_datum(service_date),
                             "leistungszeitraum_von":_import_datum(service_start),
@@ -795,7 +819,11 @@ def _sicht_pdf(data):
     story.append(Spacer(1, 10))
     for cat, rate, base, tax in data["taxes"]:
         story.append(para(f'MwSt. {rate:f} % auf {base:.2f} {data["currency"]}   {tax:.2f} {data["currency"]}'))
-    for label, key in (("Netto","net"), ("Brutto","gross"), ("Bereits bezahlt","paid"), ("Zahlbetrag","due")):
+    summen = [("Netto", "net"), ("Brutto", "gross")]
+    if data["rounding"]:
+        summen.append(("Rundungsausgleich", "rounding"))
+    summen.extend((("Bereits bezahlt", "paid"), ("Zahlbetrag", "due")))
+    for label, key in summen:
         story.append(para(f'{label} {data[key]:.2f} {data["currency"]}', strong if key == "due" else normal))
     if data["exemption"] and any(tax[0] == "E" for tax in data["taxes"]):
         story.append(para(data["exemption"]))
@@ -866,10 +894,15 @@ def zugferd_mit_rechnungsvorlage(record, company, data, render_pdf):
                 **{key: data[key] for key in LEISTUNGSFELDER}}
     if data["iban"]:
         zahlung = dict(record.get("zahlung") or {})
-        konten = zahlung.get("konten") or company.get("konten") or []
-        if not konten or str(konten[0].get("iban") or "").replace(" ", "").upper() != data["iban"]:
-            konten = [{"iban": data["iban"]}, *konten[1:]]
-        rechnung["zahlung"] = {**zahlung, "konten": konten,
+        konten = list(zahlung.get("konten") or company.get("konten") or [])
+        # Das XML bestimmt das Konto, vorhandene Angaben wie BIC bleiben erhalten.
+        def iban_von(konto):
+            return "".join(str(konto.get("iban") or "").upper().split())
+
+        if not any(iban_von(konto) == data["iban"] for konto in konten):
+            fallback = primary_konto(zahlung, company) or {}
+            konten.append(fallback if iban_von(fallback) == data["iban"] else {"iban": data["iban"]})
+        rechnung["zahlung"] = {**zahlung, "konten": konten, "primaer_iban": data["iban"],
                                 "methoden": zahlung.get("methoden") or ["Überweisung"]}
 
     # Temporäres Ziel ohne offenen Dateihandle für den Windows-PDF-Renderer.

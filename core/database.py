@@ -18,7 +18,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from functools import lru_cache
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from core import relational_store as store  # Nur Import/V8-Migration
 from core import compact_store as compact  # V9/V10-Migration
@@ -157,6 +157,36 @@ def _backup_sqlite(conn):
             raise MigrationError('Datenbanksicherung beschädigt')
     return path
 
+def _legacy_bereinigung_fortsetzen(conn, root):
+    archiv = conn.execute("SELECT value FROM meta WHERE name='migration_json_backup'").fetchone()
+    if not archiv or not archiv[0]:
+        return
+    erledigt = conn.execute("SELECT value FROM meta WHERE name='legacy_json_cleanup_done'").fetchone()
+    if erledigt == ("1",):
+        return
+    pfad = Path(archiv[0]).resolve()
+    if not pfad.is_relative_to(root.resolve()) or not pfad.is_file():
+        return
+    try:
+        original_files = _legacy_files(root)
+        vollstaendig = True
+        with ZipFile(pfad) as backup:
+            enthalten = set(backup.namelist())
+            for datei in original_files:
+                rel = datei.relative_to(root).as_posix()
+                if rel in enthalten and backup.read(rel) == datei.read_bytes():
+                    datei.unlink()
+                else:
+                    vollstaendig = False
+    except (OSError, BadZipFile):
+        # Bei einer unlesbaren Sicherung bleiben alle noch nicht verglichenen
+        # Quelldateien erhalten. Die bereits migrierte DB bleibt erreichbar.
+        return
+    if vollstaendig:
+        conn.execute("INSERT INTO meta(name,value) VALUES('legacy_json_cleanup_done','1') "
+                     "ON CONFLICT(name) DO UPDATE SET value=excluded.value")
+
+
 def _initialize_legacy(progress=None, repair_fixes=None):
     path = db_path()
     if path in _INITIALIZED: return
@@ -176,34 +206,7 @@ def _initialize_legacy(progress=None, repair_fixes=None):
             if version is not None and version > LEGACY_SCHEMA_VERSION:
                 raise MigrationError('Datenbank wurde mit einer neueren Sortware-Version geschrieben')
             if version == LEGACY_SCHEMA_VERSION:
-                # Nach einem abgestuerzten JSON-Import kann noch eine
-                # Bereinigung ausstehen. Ohne verifiziertes JSON-Backup
-                # darf ohnehin nichts entfernt werden: kein Scan noetig.
-                row = conn.execute(
-                    "SELECT value FROM meta WHERE name='migration_json_backup'").fetchone()
-                archiv = Path(row[0]) if row and row[0] else None
-                if archiv and archiv.is_file():
-                    row = conn.execute(
-                        "SELECT value FROM meta WHERE name='legacy_json_cleanup_done'").fetchone()
-                    if not row or row[0] != '1':
-                        original_files = _legacy_files(root)
-                        vollstaendig = True
-                        if original_files:
-                            with ZipFile(archiv) as z:
-                                enthalten = set(z.namelist())
-                                for file in original_files:
-                                    rel = file.relative_to(root).as_posix()
-                                    if rel in enthalten and z.read(rel) == file.read_bytes():
-                                        file.unlink()
-                                    else:
-                                        # Ein nicht zuordenbares JSON bleibt
-                                        # unangetastet; beim naechsten Start
-                                        # duerfen wir erneut verifizieren.
-                                        vollstaendig = False
-                        if vollstaendig:
-                            conn.execute("INSERT INTO meta(name,value) VALUES(?,?) "
-                                         "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-                                         ("legacy_json_cleanup_done", "1"))
+                _legacy_bereinigung_fortsetzen(conn, root)
                 _INITIALIZED.add(path)
                 return
             # Wirkliche Migration: alle Legacy-Dateien vollstaendig
@@ -607,6 +610,7 @@ def initialize(progress=None, repair_fixes=None):
                           *domain.ALL_TABLES,'document_lines','document_payments','purchase_order_lines')
                 if not all(_has_table(conn,table) for table in required):
                     raise MigrationError('V11-Datenbankschema unvollständig')
+                _legacy_bereinigung_fortsetzen(conn, _root())
                 _INITIALIZED.add(path)
                 return
             if version is None and not _has_table(conn,'data_documents') \
@@ -666,7 +670,8 @@ def migration_required():
     path = db_path()
     if os.path.isfile(path):
         try:
-            with contextlib.closing(sqlite3.connect(f'file:{Path(path).as_posix()}?mode=ro',uri=True,timeout=2)) as conn:
+            uri = Path(path).resolve().as_uri() + '?mode=ro'
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
                 if _has_table(conn,'meta') and conn.execute("SELECT value FROM meta WHERE name='relational_schema_version'").fetchone() == (str(SCHEMA_VERSION),):
                     return False
         except sqlite3.DatabaseError: pass

@@ -4,7 +4,9 @@ Die Logik ist bewusst unverändert, um gespeicherte Belege zu schützen."""
 import uuid
 from datetime import datetime, timedelta
 from PySide6.QtCore import QSignalBlocker
+from core.berechnung import brutto_summe, compute_tax_breakdown
 from core.doktypen import doktyp
+from core.positionen_bearbeitung import ist_textposition
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
 
 
@@ -13,11 +15,25 @@ class BelegdatenEditorMixin:
     def _items_final(self):
         """Positionen einschließlich Textzeilen in Originalreihenfolge speichern."""
         from ui.positions_dates import period
-        return [dict(it) if period(self) is not None else {k:v for k,v in it.items() if k != "leistungsdatum"} for it in self.items
-                if (it.get("leerzeile")
-                    or str(it.get("name", "")).strip()
+        zeitraum = period(self)
+        positionen = []
+        for it in self.items:
+            if (it.get("leerzeile") or str(it.get("name", "")).strip()
                     or str(it.get("beschreibung", "")).strip()
-                    or float(it.get("preis", 0) or 0) != 0)]
+                    or float(it.get("preis", 0) or 0) != 0):
+                position = dict(it)
+                if zeitraum is None or ist_textposition(it):
+                    position.pop("leistungsdatum", None)
+                positionen.append(position)
+        return positionen
+
+    def _brutto_fuer_editor(self, typ, items):
+        alt = self.rec or {}
+        gesamt = brutto_summe(items)
+        if (alt.get("typ") == typ and alt.get("gesamtbetrag") is not None
+                and brutto_summe(alt.get("items") or []) == gesamt):
+            return alt["gesamtbetrag"]
+        return gesamt
 
 
     def _summe_geaendert(self, *_):
@@ -91,7 +107,7 @@ class BelegdatenEditorMixin:
         except ValueError:
             return                      # unvollständige Eingabe: nichts tun
         self._rabatt_items_entfernen()
-        gesamt = round(sum(i["menge"] * i["preis"] for i in self.items), 2)
+        gesamt = brutto_summe(self.items)
         if self.rabatt_einheit.currentText() == "%":
             name = f"Rabatt ({wert:g}%)"
             betrag = round(gesamt * wert / 100, 2)
@@ -204,11 +220,9 @@ class BelegdatenEditorMixin:
         # Der Designer wurde zuvor mit leerer Gesamtsumme gestartet,
         # obwohl die Belegvorschau rechts bereits einen Betrag zeigte.
         try:
-            pseudo['gesamtbetrag'] = round(sum(
-                float(it.get('menge') or 0) * float(it.get('preis') or 0)
-                for it in pseudo['items']), 2)
-        except (ValueError, TypeError):
-            pseudo['gesamtbetrag'] = 0.0
+            pseudo['gesamtbetrag'] = self._brutto_fuer_editor(self.typ, pseudo['items'])
+        except ValueError:
+            pseudo['gesamtbetrag'] = vorher.get('gesamtbetrag')
         # WICHTIG: Historisches Logo und Firmenanschrift des gespeicherten
         # Belegs haben Vorrang vor dem aktuell ausgewählten Firmenprofil.
         # Die Bilddatei wird erst beim Starten des Editors in den Snapshot
@@ -236,8 +250,7 @@ class BelegdatenEditorMixin:
             if ausgabe.get("art") == "brief":
                 pseudo["umschlag"] = ausgabe.get("umschlag", "din-lang")
         session = getattr(self.app, "session", None)
-        keys = ("betreff", "empfaenger", "items", "formular_werte", "formular_datensaetze", "zahlung", "leistungsdatum", "leistungszeitraum_von", "leistungszeitraum_bis")
-        if session and (not vorher or any(pseudo.get(k) != vorher.get(k) for k in keys)):
+        if session and not vorher:
             pseudo["bearbeiter"] = session.name or session.login
         return pseudo
 
@@ -361,7 +374,9 @@ class BelegdatenEditorMixin:
 
     def _build_record(self, typ, nummer, zahlung, status_override=None):
         from app import company_data_to_storage
-        gesamt = sum(i["menge"] * i["preis"] for i in self.items)
+        items = self._items_final()
+        compute_tax_breakdown(items)
+        gesamt = self._brutto_fuer_editor(typ, items)
         if typ == "Reisekostenabrechnung":
             from core.reisekosten_buchung import reisekosten_betrag
             gesamt = reisekosten_betrag(self._formular_werte())
@@ -387,7 +402,7 @@ class BelegdatenEditorMixin:
                 "empfaenger": (self._reisekosten_empfaenger()
                                if typ == "Reisekostenabrechnung"
                                else self._empfaenger()),
-                "items": self._items_final(),
+                "items": items,
                 "footer_notes": footer, "bemerkung": bem,
                 "freitext": "",   # Textzeilen sind reguläre Positionen
                 "pdf_unterschrift": bool(self.cfg.get(
@@ -475,8 +490,13 @@ class BelegdatenEditorMixin:
             old = self.rec or {}
             name = session.name or session.login
             record['ersteller'] = old.get('ersteller') or (name if not old else '')
-            keys = ('betreff','formular_werte','formular_datensaetze','empfaenger','items','bemerkung','zahlung','rabatt','ausgabe','leistungsdatum','leistungszeitraum_von','leistungszeitraum_bis')
-            modified = not old or any(record.get(k) != old.get(k) for k in keys)
+            keys = ("betreff", "formular_werte", "formular_datensaetze", "empfaenger",
+                    "items", "bemerkung", "zahlung", "rabatt", "ausgabe", "leistungsdatum",
+                    "leistungszeitraum_von", "leistungszeitraum_bis", "rechnungsnummer",
+                    "typ", "faellig", "skonto", "beleg_richtung", "anhaenge",
+                    "reportlab_dokument_spec", "pdf_titel_override")
+            modified = not old or (getattr(self, "_dirty", True)
+                                   and any(record.get(k) != old.get(k) for k in keys))
             record['bearbeiter'] = name if modified else old.get('bearbeiter','')
         return normalisiere_finanzbeleg(record)
 
@@ -496,21 +516,21 @@ class BelegdatenEditorMixin:
             finally:
                 self._in_rabatt_sync = False
         self._pos_render_table()
-        brutto = sum(i["menge"] * i["preis"] for i in self.items)
-        netto = sum(i["menge"] * i["preis"] / (1 + i.get("mwst", 0) / 100)
-                    for i in self.items)
-        mwst_teile = {}
-        for i in self.items:
-            satz = i.get("mwst", 0)
-            anteil = (i["menge"] * i["preis"] * (satz / 100)
-                      / (1 + satz / 100))
-            mwst_teile[satz] = mwst_teile.get(satz, 0) + anteil
+        try:
+            steuergruppen = compute_tax_breakdown(self.items)
+        except ValueError as exc:
+            self.lbl_netto.clear()
+            self.lbl_mwst.clear()
+            self.lbl_total.setText(str(exc))
+            return
+        brutto = sum(g["brutto"] for g in steuergruppen)
+        netto = sum(g["netto"] for g in steuergruppen)
         self.lbl_netto.setText(f"Netto: {netto:.2f} EUR")
         self.lbl_mwst.setText(
             "MwSt: " + "  +  ".join(
-                f"{v:.2f} EUR ({s:.0f}%)"
-                for s, v in sorted(mwst_teile.items()))
-            if mwst_teile else "MwSt: 0.00 EUR")
+                f"{g['mwst']:.2f} EUR ({g['rate']:g}%)"
+                for g in reversed(steuergruppen))
+            if steuergruppen else "MwSt: 0.00 EUR")
         self.lbl_total.setText(f"Gesamt: {brutto:.2f} EUR")
         self._update_preview()
 
