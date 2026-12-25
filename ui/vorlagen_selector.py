@@ -16,6 +16,9 @@ class VorlagenSelector(QWidget):
         self.engine.addItem("ReportLab (PDF direkt)", "reportlab")
         self.engine.addItem("Word (DOCX → PDF)", "word")
         self.vorlage = QComboBox()
+        for combo in (self.engine, self.vorlage):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(12)
         self.engine.currentIndexChanged.connect(self._vorlagen_erneuern)
         # A nested QFormLayout sometimes gave its two combo rows too little
         # height on Windows 125–175% display scaling, so the second label
@@ -29,6 +32,9 @@ class VorlagenSelector(QWidget):
         self.vorlage.setMinimumHeight(32)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         self._vorlagen_erneuern()
+
+    def vorlagenaktion(self, knopf):
+        self.layout().addWidget(knopf, 1, 2)
 
     def _vorlagen_erneuern(self, *_):
         bisher = self.vorlage.currentData()

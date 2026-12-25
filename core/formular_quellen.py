@@ -11,8 +11,10 @@ QUELLEN = {
         "titel": "Kunden", "id": "kundennr", "anzeige": "name",
         "suche": ("name", "kundennr", "email"), "recht": "tab_kunden",
         "felder": {"kundennr": "Kundennummer", "name": "Name",
-                   "email": "E-Mail", "telefon": "Telefon",
-                   "strasse": "Straße", "plz": "PLZ", "ort": "Ort", "land": "Land"},
+                   "name2": "Namenszusatz", "email": "E-Mail", "telefon": "Telefon",
+                   "strasse": "Straße", "adresszusatz": "Adresszusatz",
+                   "plz": "PLZ", "ort": "Ort", "land": "Land",
+                   "lieferadresse": "Abweichende Lieferanschrift"},
     },
     "unternehmen": {
         # Bereits in Einstellungen → Firma & Logo gespeicherte Firmenprofile.
@@ -135,6 +137,13 @@ def empfaenger_aus_datensatz(quelle, record):
     cfg = QUELLEN[quelle]
     if quelle == "unternehmen":
         anschrift = str(record.get("adresse") or "").splitlines()
+    elif quelle == "kunden":
+        from core.kunden_adresse import adresszeilen
+        anschrift = record.get("adresse_zeilen") or adresszeilen(
+            *(str(record.get(key) or "").strip() for key in ("name2", "strasse", "plz", "ort", "land")),
+            adresszusatz=str(record.get("adresszusatz") or "").strip())
+        if isinstance(anschrift, str):
+            anschrift = anschrift.splitlines()
     else:
         anschrift = [record.get("strasse") or "",
                     " ".join(str(record.get(k) or "") for k in ("plz", "ort")).strip(),
@@ -176,8 +185,14 @@ def lade_datensaetze(quelle, session=None, bankdaten=False):
     if bankdaten and quelle == "mitarbeiter" and not _darf_bankdaten(session):
         raise PermissionError("Für Bankdaten fehlen die Personalstamm-/Bescheinigungsrechte")
     erlaubte = freigegebene_felder(quelle, bankdaten)
-    return [{k: str(datensatz.get(k) if datensatz.get(k) is not None else "")
-             for k in erlaubte} for datensatz in (liste or []) if isinstance(datensatz, dict)]
+    def wert(datensatz, key):
+        if quelle == "kunden" and key == "lieferadresse" and not datensatz.get("lieferadresse_abweichend"):
+            return ""
+        value = datensatz.get(key)
+        return str(value) if value is not None else ""
+
+    return [{k: wert(datensatz, k) for k in erlaubte}
+            for datensatz in (liste or []) if isinstance(datensatz, dict)]
 
 
 def finde_datensaetze(datensaetze, text, felder):

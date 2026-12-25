@@ -242,3 +242,20 @@ def alle_belegnummern_ohne_belegdaten():
     conn=_connexion()
     return {value for (value,) in conn.execute('''SELECT document_number FROM documents
         WHERE source='belege' AND section='belege' AND document_number IS NOT NULL''')}
+
+def kunden_nummern_ohne_nutzlast():
+    conn = _connexion()
+    return {str(n) for (n,) in conn.execute(
+        "SELECT customer_number FROM customers WHERE source='kunden' AND section='kunden' AND customer_number IS NOT NULL") if n}
+
+
+def beleg_kundenreferenzen_ohne_nutzlast():
+    """Geschützte historische Nummern ohne Belegkörper/Bildmaterial zu laden."""
+    conn = _connexion()
+    result = set()
+    for vals in conn.execute("""SELECT customer_ref,
+        json_extract(payload_json,'$.empfaenger.kundennr'),
+        json_extract(payload_json,'$.kundennr')
+        FROM documents WHERE source='belege' AND section='belege'"""):
+        result.update(str(n).strip() for n in vals if n)
+    return result

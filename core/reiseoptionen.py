@@ -44,6 +44,7 @@ def hotel_felder():
         ('link', 'Hotel-Link', 'Text'),
         ('anbieter', 'Anbieter', 'Text'),
         ('name', 'Hotelname', 'Text'),
+        ('empfehlung', 'Empfehlung', 'Ja/Nein'),
         ('foto', 'Hotelfoto', 'Bild'),
         ('foto_url', 'Eigene Foto-URL (optional)', 'Text'),
         ('foto_quelle', 'Fotoquelle', 'Text'),
@@ -60,6 +61,7 @@ def hotel_felder():
         ('steuern_gebuehren', 'Steuern / Gebühren', 'Text'),
         ('verpflegung', 'Verpflegung', 'Auswahl'),
         ('kostenlose_stornierung', 'Kostenlose Stornierung', 'Ja/Nein'),
+        ('stornierbar_bis', 'Stornierbar bis', 'Datum'),
         ('umbuchbar', 'Umbuchbar', 'Ja/Nein'),
         ('jetzt_zahlen', 'Jetzt zahlen', 'Ja/Nein'),
         ('spaeter_zahlen', 'Später zahlen', 'Ja/Nein'),
@@ -71,6 +73,24 @@ def hotel_felder():
     ]
 
 
+def hotel_preisansicht(values, ident):
+    """Effective nights and optional arithmetic nightly rate; never modifies form input."""
+    from core.reisevergleich import _hotel_nights
+    from core.reisegesamtpreis import _price, _format_amount
+
+    prefix = f'hotel{ident}.'
+    date_nights, nights = _hotel_nights(
+        values.get(prefix + 'anreise') or values.get('reise.beginn'),
+        values.get(prefix + 'abreise') or values.get('reise.ende'),
+        values.get(prefix + 'naechte'))
+    nightly = ''
+    if nights and values.get(prefix + 'preis_typ') == 'Gesamtpreis':
+        total = _price(values.get(prefix + 'preis_wert'), values.get(prefix + 'waehrung') or 'EUR')
+        if total:
+            nightly = _format_amount(total[0] / nights, total[1])
+    return date_nights, nights, nightly
+
+
 def _hotel_tab_mapping():
     return {
         'link': 'Hotelangebot', 'anbieter': 'Hotelangebot', 'name': 'Hotelangebot',
@@ -80,7 +100,8 @@ def _hotel_tab_mapping():
         'personen': 'Preis & Reisezeit', 'zimmeranzahl': 'Preis & Reisezeit',
         'preis_wert': 'Preis & Reisezeit', 'preis_typ': 'Preis & Reisezeit', 'waehrung': 'Preis & Reisezeit',
         'steuern_gebuehren': 'Preis & Reisezeit',
-        'verpflegung': 'Leistungen', 'kostenlose_stornierung': 'Leistungen', 'umbuchbar': 'Leistungen',
+        'verpflegung': 'Leistungen', 'kostenlose_stornierung': 'Leistungen', 'stornierbar_bis': 'Leistungen',
+        'umbuchbar': 'Leistungen',
         'jetzt_zahlen': 'Leistungen', 'spaeter_zahlen': 'Leistungen', 'nicht_erstattbar': 'Leistungen',
         'verfuegbarkeit': 'Leistungen',
         'kurzbeschreibung': 'Weitere Details', 'vergleich_notiz': 'Weitere Details',
@@ -179,4 +200,30 @@ def ergaenze_fotofelder(cfg):
                 changed = True
             cfg['reiseoptionen_version'] = 4
     changed = _apply_standard_reisevergleich_layout(cfg) or changed
+    return changed
+
+
+def ergaenze_hoteloptionen_v9(cfg):
+    """Erst nach den älteren Reise-Leistungs- und Preis-Migrationen ergänzen."""
+    if not ist_reiseformular(cfg):
+        return False
+    definitions = cfg.get('formular_felder')
+    changed = False
+    if isinstance(definitions, list) and int(cfg.get('reiseoptionen_version', 0) or 0) == 8:
+        prefix = 'hotel1.'
+        existing = {str(f.get('key') or '') for f in definitions}
+        for key, label, typ, near in (
+            ('empfehlung', 'Empfehlung', 'Ja/Nein', 'name'),
+            ('stornierbar_bis', 'Stornierbar bis', 'Datum', 'kostenlose_stornierung'),
+        ):
+            if prefix + key in existing or (key == 'empfehlung' and any(
+                    str(f.get('key') or '').startswith(prefix) and f.get('typ') == 'Ja/Nein'
+                    and 'empfehl' in str(f.get('label', '')).casefold() for f in definitions)):
+                continue
+            index = next((i for i, f in enumerate(definitions) if f.get('key') == prefix + near), None)
+            if index is not None:
+                definitions.insert(index + 1, dict(key=prefix + key, label=label, typ=typ,
+                                                   tab=definitions[index]['tab']))
+        cfg['reiseoptionen_version'] = 9
+        changed = True
     return changed

@@ -29,10 +29,10 @@ FAINT = "#5f5f5f"
 # Segmented-Pill-Tabs (wie .segmented im Prototyp)
 SEGMENTED_QSS = """
 QTabWidget#segmented::pane { border: none; top: 0; background: transparent; }
-QTabWidget#segmented QTabBar { background: #2d2d2d; border: 1px solid #3c3c3c; border-radius: 8px; }
-QTabWidget#segmented QTabBar::tab { background: transparent; color: #8a8a8a; padding: 7px 16px; margin: 3px; border-radius: 6px; font-weight: 500; }
-QTabWidget#segmented QTabBar::tab:selected { background: #217346; color: #ffffff; font-weight: 600; }
-QTabWidget#segmented QTabBar::tab:hover:!selected { color: #d4d4d4; }
+QTabWidget#segmented QTabBar { background: palette(base); border: 1px solid palette(mid); border-radius: 8px; }
+QTabWidget#segmented QTabBar::tab { background: transparent; color: palette(placeholder-text); padding: 7px 16px; margin: 3px; border-radius: 6px; font-weight: 500; }
+QTabWidget#segmented QTabBar::tab:selected { background: palette(link); color: palette(highlighted-text); font-weight: 600; }
+QTabWidget#segmented QTabBar::tab:hover:!selected { color: palette(text); }
 """
 
 
@@ -85,9 +85,7 @@ class Panel(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("protoPanel")
-        self.setStyleSheet(
-            "QFrame#protoPanel { background:#252526; border:1px solid #3c3c3c;"
-            " border-radius:8px; }")
+        # Colours come from the application theme instead of widget-local QSS.
 
 
 def field(label, widget):
@@ -135,17 +133,15 @@ def kpi_card(label, value="", accent=ACCENT, frame_klasse=None):
     Karte aus personal._KlickKarte) — Signatur (parent) wird erwartet."""
     c = (frame_klasse or QFrame)()
     c.setObjectName("kpiCard")
-    c.setStyleSheet(
-        f"QFrame#kpiCard {{ background:#252526; border:1px solid #3c3c3c;"
-        f" border-top:3px solid {accent}; border-radius:8px; }}")
+    if accent != ACCENT:
+        # A caller's semantic KPI marker may still differ from the main accent.
+        c.setStyleSheet(f"QFrame#kpiCard {{ border-top-color: {accent}; }}")
     lay = QVBoxLayout(c)
     lay.setContentsMargins(14, 12, 14, 10)
     l = QLabel(label)
-    l.setStyleSheet(f"color:{DIM}; font-size:10.5px; background:transparent;")
+    l.setProperty("themeKpiLabel", True)
     v = QLabel(value)
-    v.setStyleSheet(
-        f"color:{TEXT}; font-family:'IBM Plex Mono',Consolas,monospace;"
-        " font-size:21px; font-weight:600; background:transparent;")
+    v.setProperty("themeKpiValue", True)
     lay.addWidget(l)
     lay.addWidget(v)
     return c, v

@@ -231,6 +231,11 @@ def _native_reisekosten():
 
 
 DEFAULTS = {
+    "Dienstleistungsvertrag": {"system": True, "art": "vertrag", "prefix": "DL",
+                               "standalone": False, "mit_auftrag": False,
+                               "zahlung": "keine", "zaehlt_betrag": False,
+                               "bon_druck": False, "pdf_titel": "Dienstleistungsvertrag",
+                               "word_layout": "dienstleistungsvertrag"},
     "Rechnungskorrektur": {"system": True, "prefix": "RKOR", "intern": True,
                             "standalone": False, "mit_auftrag": False,
                             "nummernkreis": "fortlaufend", "pdf_titel": "Rechnungskorrektur",
@@ -254,6 +259,10 @@ DEFAULTS = {
                     "pdf_titel": "Anforderung", "rabatt_erlaubt": True,
                     "nummernkreis": "fortlaufend",
                     "folgetypen": ["Rechnung"]},
+    "Sammelübersicht": {"system": True, "prefix": "SUE", "standalone": False, "pdf_engine": "reportlab",
+                         "mit_auftrag": False, "zahlung": "keine", "zaehlt_betrag": False,
+                         "storno_pflicht": False, "bon_druck": False, "formular_anhaenge_aktiv": False,
+                         "word_layout": "uebersicht", "pdf_titel": "Sammelübersicht – keine zusätzliche Rechnung"},
     "Quittung": {"system": True, "prefix": "Q", "genus": "f",
                  "mit_auftrag": False, "zahlung": "keine",
                  "gilt_als_bezahlt": True, "word_layout": "quittung",
@@ -427,6 +436,16 @@ def load_doktypen():
     from core.system_dokumenttypen import kombinieren
     system_defaults = kombinieren(DEFAULTS)
     system_defaults.pop("Kassenbon", None)
+    vertrag = "Dienstleistungsvertrag"
+    if isinstance(daten.get(vertrag), dict) and daten[vertrag].get("art") != "vertrag":
+        vorgabe = system_defaults.pop(vertrag)
+        if not any(cfg.get("art") == "vertrag" and cfg.get("word_layout") == "dienstleistungsvertrag"
+                   for cfg in daten.values() if isinstance(cfg, dict)):
+            name, nummer = f"{vertrag} (Vertrag)", 2
+            while name in daten:
+                name = f"{vertrag} (Vertrag {nummer})"
+                nummer += 1
+            system_defaults[name] = vorgabe
     # Former separate invoice direction / amendment entries are no longer
     # selectable types. Historical records are never changed or deleted.
     former_correction = daten.pop("Änderungsrechnung", None)
@@ -474,7 +493,7 @@ def load_doktypen():
             cfg["bearbeiten_storno_pflicht"] = bool(cfg.get("stornierbar", False))
             geaendert = True
     geaendert = _ensure_defaults(daten) or geaendert
-    from core.reiseoptionen import ergaenze_fotofelder
+    from core.reiseoptionen import ergaenze_fotofelder, ergaenze_hoteloptionen_v9
     from core.reisezusatzleistungen import ergaenze_zusatzleistungen, ergaenze_reisegesamtpreis
     from core.reisevertrag_formular import ergaenze_vertragsformular
     for name, config in daten.items():
@@ -483,6 +502,7 @@ def load_doktypen():
             geaendert = ergaenze_zusatzleistungen(config) or geaendert
             geaendert = ergaenze_reisegesamtpreis(
                 config, standard_reiseplanung=(name == "Reiseplanung")) or geaendert
+            geaendert = ergaenze_hoteloptionen_v9(config) or geaendert
             geaendert = ergaenze_vertragsformular(config) or geaendert
     # Ein früher angelegter Reisekosten-Typ kann noch die leeren generischen
     # Standard-Tabs (Positionen/Weitere Angaben) besitzen. Nur eindeutig
@@ -812,7 +832,7 @@ def erstellbare_typen(mit_auftrag=False):
         # Bestellung ist ein Auftrag und darf auch bei alten Profilen,
         # die den internen Registry-Schalter deaktiviert haben, nicht im
         # Dialog „Neues Dokument“ erscheinen.
-        if name in ("Bestellung", "Kassenbon"):
+        if name in ("Bestellung", "Kassenbon") or cfg.get("art") == "vertrag":
             continue
         if cfg.get("intern") or not cfg.get("aktiv", True):
             continue

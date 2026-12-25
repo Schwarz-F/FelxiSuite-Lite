@@ -66,7 +66,15 @@ class StammdatenImportService:
                 name = str(zeile.get('name') or '').strip()
                 if not name:
                     continue
-                treffer = nach_name.get(name.casefold(), [])
+                alle_treffer = nach_name.get(name.casefold(), [])
+                # Eine explizite Firma im Import ist Teil des
+                # Identitätskontextes, auch wenn nur ein Namenstreffer
+                # bei einer anderen Firma existiert.
+                treffer = alle_treffer
+                if 'unternehmen_profil' in zeile:
+                    firma = str(zeile.get('unternehmen_profil') or '').strip()
+                    treffer = [k for k in alle_treffer
+                               if str(k.get('unternehmen_profil') or '').strip() == firma]
                 if len(treffer) > 1:
                     raise DatensatzKonflikt(
                         f'Kunde {name} ist in mehreren Unternehmensprofilen vorhanden')
@@ -77,6 +85,9 @@ class StammdatenImportService:
                 gespeichert = self.kunden.speichern(
                     dict(zeile, name=treffer[0]['name'] if treffer else name),
                     original_nummer=nr, erwartet=version)
-                nach_name[name.casefold()] = [gespeichert]
+                nach_name[name.casefold()] = [
+                    k for k in alle_treffer
+                    if k.get('kundennr') != (nr or gespeichert.get('kundennr'))
+                ] + [gespeichert]
                 anzahl += 1
             return anzahl

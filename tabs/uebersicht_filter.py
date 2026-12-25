@@ -9,6 +9,7 @@ from core.firmen_snapshot import beleg_profilname, beleg_unternehmen
 from core.beleg_regeln import ist_eingang, ist_finanzbeleg
 from core.doktypen import ist_intern
 from tabs.uebersicht_baum_darstellung import angebots_status
+from tabs.uebersicht_vertraege import ist_vertragsbeleg
 
 
 def _status_key(label):
@@ -58,7 +59,7 @@ class UebersichtFilter:
         return beleg_profilname(rec, getattr(self.app, "firmenprofil_index", {}))
 
     def profil_gewechselt(self):
-        if self.firma_combo.currentData() == "aktuell":
+        if self.firma_combo.currentData() == "aktuell" or getattr(self, "vertrags_ribbon_kontext", lambda: False)():
             self.refresh()
 
     def _filteroptionen_aktualisieren(self):
@@ -67,6 +68,7 @@ class UebersichtFilter:
             "alle": "Alle · Debitoren und Kreditoren",
             "ausgang": "Debitoren · Ausgangsrechnungen",
             "eingang": "Kreditoren · Eingangsrechnungen",
+            "vertraege": "Verträge",
         }
         previously = self.konto_filter.currentData()
         self.konto_filter.blockSignals(True)
@@ -74,6 +76,8 @@ class UebersichtFilter:
             self.konto_filter.clear()
             for key in filter_ids():
                 self.konto_filter.addItem(available.get(key, key.partition(":")[2]), key)
+            if getattr(self, "_vertraege_erlaubt", lambda: False)():
+                self.konto_filter.addItem(available["vertraege"], "vertraege")
             index = self.konto_filter.findData(previously)
             self.konto_filter.setCurrentIndex(max(0, index))
         finally:
@@ -86,6 +90,8 @@ class UebersichtFilter:
     def _matches(self, rec, q, firma_filter, status_filter="Alle", *,
                  getrennt=None):
         richtung = self.konto_filter.currentData() if hasattr(self, "konto_filter") else "alle"
+        if richtung == "vertraege" and not ist_vertragsbeleg(rec):
+            return False
         if richtung == "eingang" and not ist_eingang(rec):
             return False
         if richtung == "ausgang" and ist_eingang(rec):
@@ -97,7 +103,8 @@ class UebersichtFilter:
         if getrennt is None:
             getrennt = self._getrennte_ansicht()
         if getrennt and ist_finanzbeleg(rec) != (self.bereich == "finanzen"):
-            return False
+            if not (getattr(self, "_vertraege_erlaubt", lambda: False)() and ist_vertragsbeleg(rec)):
+                return False
         if firma_filter and firma_filter not in ("Alle", "alle"):
             zuordnung = self._beleg_profil(rec)
             if firma_filter == "aktuell":

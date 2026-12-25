@@ -28,7 +28,7 @@ AKTIONEN = [
     ("menge_minus", "Menge −1 (gewählte Position)"),
     ("entfernen",   "Position entfernen"),
     ("leeren",      "Warenkorb leeren"),
-    ("rabatt",      "Rabattfeld fokussieren"),
+    ("rabatt",      "Rabatt öffnen"),
     ("belege", "Kassenbelege öffnen"),
 ]
 
@@ -79,7 +79,7 @@ class ShortcutManager:
             "menge_minus": lambda: k._change_qty(-1),
             "entfernen":   k._remove,
             "leeren":      k._clear,
-            "rabatt":      lambda: k.e_rabatt.setFocus(),
+            "rabatt":      k._rabatt,
             "belege":      k._belege_oeffnen,
         }
 
@@ -108,11 +108,13 @@ class ShortcutsPanel(QWidget):
         from ui.tastatur import KeySequenceEdit   # lazy (Zirkel vermeiden)
         v = QVBoxLayout(self)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Profil:"))
+        auswahl_label = QLabel("Profil:")
+        row.addWidget(auswahl_label)
         self.combo = QComboBox()
         self.combo.setMinimumWidth(200)
         self.combo.currentTextChanged.connect(self._load_profil)
         row.addWidget(self.combo)
+        band_elemente = [auswahl_label, self.combo]
         for text, slot, cls in (
                 ("Neu", self._neu, "secondary"),
                 ("Speichern && aktivieren", self._speichern, None),
@@ -120,11 +122,12 @@ class ShortcutsPanel(QWidget):
             b = QPushButton(text)
             if cls:
                 b.setProperty("class", cls)
+            b.setEnabled(self._darf_profile())
             b.clicked.connect(slot)
             row.addWidget(b)
+            band_elemente.append(b)
         row.addStretch()
-        self.lbl_aktiv = QLabel("")
-        row.addWidget(self.lbl_aktiv)
+        self._band_eigene_elemente = tuple(band_elemente)
         v.addLayout(row)
         self.table = QTableWidget(len(AKTIONEN), 2)
         self.table.setHorizontalHeaderLabels(["Aktion", "Tastenkombination"])
@@ -138,34 +141,25 @@ class ShortcutsPanel(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeToContents)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        # Panel-Mindestbreite = Spalte 0 (Stretch-Spalte bekommt sinnvolles
-        # Minimum) + Kombi-Spalte (echte Content-Breite) + Rand. Der
-        # übergeordnete Scrollbereich scrollt dann bei schmalen Fenstern,
-        # statt Inhalte abzuschneiden.
-        def _panel_min_breite():
-            hh = self.table.horizontalHeader()
-            need = hh.sectionSize(0) + hh.sectionSize(1) + 48
-            self.setMinimumWidth(max(int(need), 560))
-
-        QTimer.singleShot(0, _panel_min_breite)
-        # Panel-Mindesthöhe: volle Tabelle + Hinweiszeile – sonst quetscht
-        # das übergeordnete Layout den unteren Hinweistext weg (Nutzer-Fehler:
-        # 'Text unten abgeschnitten / Zeile zu kurz').
+        # Feste Untergrenze statt aktueller Stretch-Spaltenbreite:
+        # Der Dialog darf nach einer vergroesserten Ansicht wieder schrumpfen.
+        self.setMinimumWidth(560)
+        # Die Tastenfelder bleiben bei kleiner Fensterhöhe im Scrollbereich erreichbar.
         QTimer.singleShot(0, lambda: volle_hoehe_fuer(self))
         for i, (key, label) in enumerate(AKTIONEN):
             it = QTableWidgetItem(label)
             it.setData(Qt.UserRole, key)
             it.setFlags(it.flags() & ~Qt.ItemIsEditable)
             self.table.setItem(i, 0, it)
-            self.table.setCellWidget(i, 1, KeySequenceEdit())
+            editor = KeySequenceEdit(tabellenzelle=True)
+            self.table.setCellWidget(i, 1, editor)
+            self.table.setRowHeight(i, max(self.table.rowHeight(i), editor.sizeHint().height() + 2))
         v.addWidget(self.table, 1)
-        hint = QLabel("Die Shortcuts gelten im Kassen-Tab. 'Speichern & "
-                      "aktivieren' übernimmt die Belegung sofort. Ein leeres "
-                      "Feld deaktiviert die jeweilige Aktion.")
-        hint.setStyleSheet("color: #8a8a8a;")
-        hint.setWordWrap(True)
-        v.addWidget(hint)
         self.refresh()
+
+    def _darf_profile(self):
+        session = getattr(self.app, "session", None)
+        return session is None or session.darf("akt_kv_profile")
 
     def refresh(self):
         cur = self.combo.currentText() or aktives_profil()
@@ -176,7 +170,16 @@ class ShortcutsPanel(QWidget):
         if self.combo.findText(cur) >= 0:
             self.combo.setCurrentText(cur)
         self._load_profil(self.combo.currentText())
-        self.lbl_aktiv.setText(f"Aktiv: {aktives_profil()}")
+        self._profil_hinweis()
+
+    def _profil_hinweis(self):
+        hinweis = (f"In der Kasse verwendetes Profil: {aktives_profil()}. "
+                   "Speichern und aktivieren übernimmt die Auswahl sofort. "
+                   "Ein leeres Tastenfeld deaktiviert nur das jeweilige Kürzel.")
+        self.combo.setToolTip(hinweis)
+        self.combo.setAccessibleDescription(hinweis)
+        self.table.setAccessibleDescription(
+            "Tastenkombinationen für die Kasse; leere Felder deaktivieren das jeweilige Kürzel.")
 
     def _load_profil(self, name):
         belegung = load_shortcut_profile().get(name, dict(DEFAULT_SHORTCUTS))
@@ -185,6 +188,8 @@ class ShortcutsPanel(QWidget):
                 QKeySequence(belegung.get(key, "")))
 
     def _neu(self):
+        if not self._darf_profile():
+            return
         name, ok = QInputDialog.getText(self, "Neues Profil", "Name:")
         if not ok or not name.strip():
             return
@@ -198,6 +203,8 @@ class ShortcutsPanel(QWidget):
         self.combo.setCurrentText(name.strip())
 
     def _speichern(self):
+        if not self._darf_profile():
+            return
         name = self.combo.currentText()
         if not name:
             return
@@ -218,11 +225,13 @@ class ShortcutsPanel(QWidget):
         kasse = getattr(self.app, "kasse_tab", None)
         if kasse and getattr(kasse, "shortcut_manager", None):
             kasse.shortcut_manager.reload()
-        self.lbl_aktiv.setText(f"Aktiv: {name}")
+        self._profil_hinweis()
         QMessageBox.information(self, "Shortcuts",
                                 f"Profil '{name}' gespeichert und aktiviert.")
 
     def _loeschen(self):
+        if not self._darf_profile():
+            return
         name = self.combo.currentText()
         if name == "Standard":
             return QMessageBox.warning(self, "Löschen",

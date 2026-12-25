@@ -199,6 +199,7 @@ class TabellenSeite(QWidget):
         kopf.addWidget(self.lbl_quelle)
         kopf.addStretch(1)
         self.e_suche = QLineEdit()
+        self.e_suche.setProperty("glasSuchfeld", True)
         self.e_suche.setPlaceholderText("Suchen …")
         self.e_suche.setClearButtonEnabled(True)
         self.e_suche.setMaximumWidth(240)

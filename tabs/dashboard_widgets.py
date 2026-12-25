@@ -9,7 +9,7 @@ from collections import Counter
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QMimeData, QRectF
-from PySide6.QtGui import QColor, QDrag, QPainter, QPen
+from PySide6.QtGui import QColor, QDrag, QPainter, QPen, QPalette
 from PySide6.QtWidgets import (QDialog, QFormLayout, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QVBoxLayout, QTableWidget,
     QTableWidgetItem, QHeaderView, QMessageBox, QWidget, QPlainTextEdit)
@@ -202,7 +202,7 @@ class BarChart(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor('#252526'))
+        p.fillRect(self.rect(), self.palette().color(QPalette.ToolTipBase))
         if not self.values:
             p.setPen(QColor('#919191'))
             p.drawText(self.rect(), Qt.AlignCenter, 'Keine Daten vorhanden')
@@ -214,7 +214,7 @@ class BarChart(QWidget):
             x = area.x() + i * step
             bar_height = int(area.height() * max(0, val) / maxval)
             p.fillRect(QRectF(x + 4, area.bottom() - bar_height,
-                              max(4, step - 9), bar_height), QColor('#3a9763'))
+                              max(4, step - 9), bar_height), self.palette().color(QPalette.Link))
             p.setPen(QColor('#cacaca'))
             p.drawText(QRectF(x, area.bottom() + 4, step, 19),
                        Qt.AlignHCenter | Qt.AlignVCenter, str(label)[:10])
@@ -228,14 +228,12 @@ class UserWidget(QFrame):
         self.spec = valid_widget(spec)
         self.app = app
         self.setObjectName('dashCustomWidget')
-        self.setStyleSheet('QFrame#dashCustomWidget {background: #252526; '
-                           'border: 1px solid #3c3c3c; border-radius: 8px;}')
         self.setMinimumHeight(140)
         box = QVBoxLayout(self)
         box.setContentsMargins(12, 10, 12, 10)
         row = QHBoxLayout()
         self.heading = QLabel(self.spec['title'])
-        self.heading.setStyleSheet('font-weight: 600; color: #f0f0f0; border: none;')
+        self.heading.setStyleSheet('font-weight: 600; border: none;')
         row.addWidget(self.heading, 1)
         self.edit_button = QPushButton('⚙')
         self.edit_button.setFixedSize(25, 23)

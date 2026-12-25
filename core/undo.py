@@ -32,7 +32,9 @@ class UndoManager(QObject):
     # ------------------------------------------------------------ Stapel
     def push(self, beschreibung, restore_fn):
         """Aktion auf den Stapel legen; Leiste in der Statusleiste zeigen."""
-        self._stack.append((beschreibung, restore_fn))
+        from core.storage import data_dir
+        self._stack.append((beschreibung, restore_fn,
+                            getattr(self.app, "session", None), data_dir()))
         del self._stack[:-MAX_STACK]
         self.ausgeloest.emit(beschreibung)
 
@@ -48,15 +50,33 @@ class UndoManager(QObject):
 
     def letzte_wiederherstellen(self):
         """Letzte Aktion zurückholen (Strg+Z / Rückgängig-Knopf)."""
-        eintrag = self.pop()
+        from core.storage import data_dir
+        eintrag = self.peek()
         if eintrag is None:
             return None
-        beschreibung, restore = eintrag
+        beschreibung, restore, session, profil = eintrag
+        # Eine Aktion gehört zu genau der Sitzung und dem Datenprofil,
+        # in dem der Datensatz gelöscht wurde.
+        if (getattr(self.app, "_gesperrt", False) or
+                getattr(self.app, "_logged_out", False) or
+                getattr(self.app, "session", None) is not session or
+                data_dir() != profil):
+            return None
+        recht = getattr(restore, "_undo_recht", None)
+        if session is not None and recht:
+            darf = getattr(session, "darf", None)
+            if not callable(darf) or not darf(recht):
+                return None
         try:
             restore()
         except Exception as exc:
-            print(f"Undo '{beschreibung}': {exc}")
+            # Fehler lassen den Snapshot erhalten; ein Konflikt darf
+            # weder die Wiederherstellung vortäuschen noch Undo vernichten.
+            statusbar = getattr(self.app, "statusBar", None)
+            if callable(statusbar):
+                statusbar().showMessage(f"Rückgängig nicht möglich: {exc}", 7000)
             return None
+        self.pop()
         return beschreibung
 
 
@@ -96,8 +116,8 @@ class _UndoBarWidget(QWidget):
         self._timer.start(BAR_TIMEOUT_MS)
 
     def _undo_klick(self):
-        self.manager.letzte_wiederherstellen()
-        self.hide()
+        if self.manager.letzte_wiederherstellen() is not None:
+            self.hide()
 
 
 # ------------------------------------------------------------------ Install
@@ -126,65 +146,86 @@ def install(app):
 
 
 # ------------------------------------------------------------- Snapshots
-def snapshot_kunde(kunde):
-    """(beschreibung, restore_fn) für einen gelöschten Kunden.
+def _restore_records(live, snapshots, *, schluessel):
+    """Kein Überschreiben bereits wiedervergebener Identitäten.
 
-    Der Restore hängt eine tiefe Kopie wieder an; ist die Kundennummer
-    inzwischen neu vergeben, bekommt der restored Kunde eine freie.
+    Eine vollständig identische, schon wiederhergestellte Zeile ist
+    idempotent. Bei einer einzigen widersprechenden Identität die ganze
+    Wiederherstellung ablehnen, statt einen Teil der Kette einzufügen.
     """
-    daten = json.loads(json.dumps(kunde))     # tiefe Kopie
-    nr = daten.get("kundennr", "")
-    name = daten.get("name", "")
+    from core.normalized_store import _digest
+    result = list(live)
+    for record in snapshots:
+        keys = set(schluessel(record))
+        if not keys:
+            raise ValueError("Datensatz hat keine eindeutige Identität.")
+        treffer = [r for r in result if keys.intersection(schluessel(r))]
+        if treffer:
+            if len(treffer) == 1 and _digest(treffer[0]) == _digest(record):
+                continue
+            raise ValueError("Datensatznummer oder Identität wurde zwischenzeitlich anderweitig vergeben.")
+        result.append(json.loads(json.dumps(record)))
+    return result
 
+
+def _kunde_keys(record):
+    return [(kind, str(record[field]).casefold()) for kind, field in
+            (("id", "id"), ("kundennr", "kundennr")) if record.get(field)]
+
+
+def _artikel_keys(record):
+    return [(field, str(record[field]).casefold()) for field in
+            ("id", "artikelnr", "name") if record.get(field)]
+
+
+def _beleg_keys(record):
+    keys = [("id", str(record["id"]))] if record.get("id") else []
+    nummer = record.get("rechnungsnummer") or record.get("belegnummer")
+    if nummer:
+        keys.append(("nummer", str(record.get("typ") or ""), str(nummer)))
+    return keys
+
+
+def snapshot_kunde(kunde):
+    daten = json.loads(json.dumps(kunde))
     def restore():
-        from core.storage import load_kunden, save_kunden, next_kundennr
-        kunden = load_kunden()
-        if nr and any(k.get("kundennr") == nr for k in kunden):
-            daten["kundennr"] = next_kundennr()
-        kunden.append(daten)
-        save_kunden(kunden)
-
-    return f"Kunde '{name}'", restore
+        from core.storage import load_kunden, save_kunden, transaction
+        with transaction():
+            kunden = load_kunden()
+            save_kunden(_restore_records(kunden, [daten], schluessel=_kunde_keys))
+    restore._undo_recht = "akt_kunden_loeschen"
+    return f"Kunde '{daten.get('name', '')}'", restore
 
 
 def snapshot_artikel(artikel):
-    """(beschreibung, restore_fn) für einen gelöschten Artikel.
-
-    Restore hängt eine tiefe Kopie wieder an; Name-Kollisionen werden
-    bewusst ignoriert (Artikelnamen sind der Schlüssel - ein Duplikat
-    wäre schlechter als ein fehlender Artikel).
-    """
     daten = json.loads(json.dumps(artikel))
-    name = daten.get("name", "")
-
     def restore():
-        from core.storage import load_artikelstamm, save_artikelstamm
-        stamm = load_artikelstamm()
-        if any(a.get("name") == name for a in stamm):
-            return              # existiert schon (z. B. neu angelegt)
-        stamm.append(daten)
-        save_artikelstamm(stamm)
-
-    return f"Artikel '{name}'", restore
+        from core.storage import load_artikelstamm, save_artikelstamm, transaction
+        with transaction():
+            stamm = load_artikelstamm()
+            save_artikelstamm(_restore_records(stamm, [daten], schluessel=_artikel_keys))
+    restore._undo_recht = "akt_artikel_loeschen"
+    return f"Artikel '{daten.get('name', '')}'", restore
 
 
 def snapshot_belege(geloeschte, app):
-    """(beschreibung, restore_fn) für gelöschte Belege (inkl. Kaskade).
-
-    Der Restore liest app.belege_records dynamisch (die Liste wird bei
-    jedem Lösen neu zugewiesen) und hängt nur Ids an, die nicht schon
-    wieder existieren.
-    """
     kopien = [json.loads(json.dumps(r)) for r in geloeschte]
     beschreibung = (f"{len(kopien)} Beleg(e)" if len(kopien) != 1
                     else f"Beleg {kopien[0].get('rechnungsnummer', '')}")
-
     def restore():
-        from core.storage import save_belege
-        live = list(getattr(app, "belege_records", []))
-        vorhanden = {r.get("id") for r in live if isinstance(r, dict)}
-        live.extend(k for k in kopien if k.get("id") not in vorhanden)
-        app.belege_records = live
-        save_belege(live)
-
+        from core.storage import load_belege, save_belege, transaction
+        with transaction():
+            # SQLite ist maßgeblich; die GUI kann einen alten Stand haben.
+            live = load_belege(firmenmigration=False)
+            result = _restore_records(live, kopien, schluessel=_beleg_keys)
+            save_belege(result)
+        # Erst nach erfolgreichem Commit UI-Stand publizieren.
+        if isinstance(getattr(app, "belege_records", None), list):
+            app.belege_records[:] = result
+        else:
+            app.belege_records = result
+        refresh = getattr(app, "_belegansichten_refresh", None)
+        if callable(refresh):
+            refresh()
+    restore._undo_recht = "akt_loeschen"
     return beschreibung, restore

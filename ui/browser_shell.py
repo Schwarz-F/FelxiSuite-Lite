@@ -96,11 +96,11 @@ class BrowserShell(SidebarShell):
         self.workspace.setMovable(True)
         self.workspace.setMinimumSize(0, 0)
         self.workspace.setObjectName('browserWorkspace')
-        self.workspace.setStyleSheet('QTabWidget#browserWorkspace::pane{border:0;}'
-            'QTabBar::tab{background:transparent;padding:5px 10px;margin:0 1px;'
-            'border:0;border-bottom:2px solid transparent;}'
-            'QTabBar::tab:selected{background:#292929;border-bottom-color:#3fa571;}'
-            'QTabBar::tab:hover{background:#303030;}')
+        # Der globale Registerstil gilt auch hier, ohne lokale QSS-Regeln
+        # auf die Register der eingebetteten Module zu vererben.
+        self.workspace.setUsesScrollButtons(True)
+        self.workspace.setElideMode(Qt.ElideNone)
+        self.workspace.tabBar().setExpanding(False)
         old.parentWidget().layout().replaceWidget(old, self.workspace)
         old.deleteLater()
         self.stack = PageStore(self)
@@ -475,6 +475,12 @@ class BrowserShell(SidebarShell):
         from ui.context_menu import install_missing_context_menus
         install_missing_context_menus(dialog)
         def finished(_code):
+            # A promoted native editor has its own lifecycle. The original
+            # shell may already have been replaced while it was modeless.
+            if getattr(dialog, "_designer_top_level", False):
+                self._dialog_tabs.discard(dialog)
+                dialog.finished.disconnect(finished)
+                return
             from PySide6.QtWidgets import QFileDialog
             if isinstance(dialog, QFileDialog):
                 dialog._browser_selected_files = list(dialog.selectedFiles())

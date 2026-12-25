@@ -3,8 +3,9 @@ Methoden bleiben an derselben öffentlichen API über Mixins erreichbar.
 Die Logik ist bewusst unverändert, um gespeicherte Belege zu schützen."""
 import uuid
 from datetime import datetime, timedelta
+from copy import deepcopy
 from PySide6.QtCore import QSignalBlocker
-from core.berechnung import brutto_summe, compute_tax_breakdown
+from core.berechnung import brutto_summe, compute_tax_breakdown, nachlass_betrag, nachlass_positionen
 from core.doktypen import doktyp
 from core.positionen_bearbeitung import ist_textposition
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
@@ -106,19 +107,32 @@ class BelegdatenEditorMixin:
             wert = float(self.e_rabatt_wert.text().replace(",", "."))
         except ValueError:
             return                      # unvollständige Eingabe: nichts tun
+        einheit = self.rabatt_einheit.currentText()
+        # Unveränderte historisch gespeicherte Rabatt-/Steuerzeilen beim
+        # Öffnen nicht nachträglich umschreiben. Änderungen an Rabatt oder
+        # Steuerbasis nutzen die korrigierte, centgenaue Aufteilung.
+        alt = getattr(self,"rec",None) or {}
+        alt_items = alt.get("items") or []
+        alt_cfg = alt.get("rabatt") or self._rabatt_aus_items(alt_items)
+        def nachlass(it):return str(it.get("name", "")).startswith("Rabatt")
+        alt_rabatte = [i for i in alt_items if nachlass(i)]
+        if alt_rabatte and alt_cfg.get("aktiv") and [i for i in self.items if nachlass(i)] == alt_rabatte:
+            try:
+                gleich = (float(alt_cfg.get("wert",0)) == wert and
+                    (alt_cfg.get("einheit")=="%") == (einheit=="%") and
+                    compute_tax_breakdown([i for i in alt_items if not nachlass(i)]) ==
+                    compute_tax_breakdown([i for i in self.items if not nachlass(i)]))
+            except (ValueError,TypeError):gleich=False
+            if gleich:return
         self._rabatt_items_entfernen()
-        gesamt = brutto_summe(self.items)
-        if self.rabatt_einheit.currentText() == "%":
-            name = f"Rabatt ({wert:g}%)"
-            betrag = round(gesamt * wert / 100, 2)
-        else:
-            name = "Rabatt"
-            betrag = round(wert, 2)
-        betrag = min(betrag, gesamt)    # nie unter 0,00 EUR gesamt
-        if betrag > 0 and gesamt > 0:
-            self.items.append({"name": name,
-                               "beschreibung": "Preisnachlass",
-                               "menge": 1, "preis": -betrag, "mwst": 0.0})
+        try:
+            gesamt = brutto_summe(self.items)
+            betrag = nachlass_betrag(gesamt,wert,einheit)
+            name = f"Rabatt ({wert:g}%)" if einheit=="%" else "Rabatt"
+            self.items.extend(nachlass_positionen(self.items,betrag,name,rabatt_aufgeteilt=True))
+        except ValueError:
+            # Unvollständige/ungültige Eingabe wird beim Speichern gemeldet.
+            pass
         self._render()
 
 
@@ -139,6 +153,8 @@ class BelegdatenEditorMixin:
                     return {"aktiv": True, "wert": wert, "einheit": "%"}
                 except ValueError:
                     pass
+            if it.get("rabatt_aufgeteilt"):
+                preis = brutto_summe([e for e in items if e.get("rabatt_aufgeteilt")])
             return {"aktiv": True, "wert": round(-preis, 2),
                     "einheit": "EUR"}
         return {"aktiv": False, "wert": 0.0, "einheit": "%"}
@@ -178,7 +194,10 @@ class BelegdatenEditorMixin:
                 "rechnungsnummer": self.e_nummer.text().strip(),
                 "betreff": self.e_betreff.text().strip(),
                 "datum": vorher.get("datum") or datetime.now().strftime("%d.%m.%Y"),
-                "faellig": vorher.get("faellig") if self.rec else self._faelligkeitsdatum(self.cfg),
+                "faellig": (self._faelligkeitsdatum(self.cfg, vorher.get("datum"))
+                             if vorher.get("entwurf") or vorher.get("status")=="entwurf"
+                             else vorher.get("faellig") if self.rec
+                             else self._faelligkeitsdatum(self.cfg)),
                 "bestellnr": self.bestellnr,
                 "rechnung_fuer": self.rechnung_fuer,
                 "auftragsart": art,
@@ -229,7 +248,7 @@ class BelegdatenEditorMixin:
         # übernommen, nicht bei jedem PDF-Vorschau-Refresh eingelesen.
         if isinstance((self.rec or {}).get('firma_snapshot'), dict):
             pseudo['firma_snapshot'] = dict(self.rec['firma_snapshot'])
-        for key in ('reportlab_dokument_spec', 'reportlab_original_pdf',
+        for key in ('reportlab_dokument_spec', 'reportlab_dokument_quellvorlage', 'reportlab_original_pdf',
                     'reportlab_original_pdf_vor_firmenwechsel'):
             pseudo.pop(key, None)
         if self._reportlab_dokument_spec is not None:
@@ -362,14 +381,22 @@ class BelegdatenEditorMixin:
                 "qr_auf_bon": bool(giro_erlaubt and self.zahlungs_girocode.isChecked())}
 
 
-    def _faelligkeitsdatum(self, typ_cfg):
+    def _faelligkeitsdatum(self, typ_cfg, ausstellungsdatum=None):
         if typ_cfg.get("faellig_tage") is None:
             return None
         try:
             tage = int(self.e_zahlungsziel.text())
         except ValueError:
             tage = 14
-        return (datetime.now() + timedelta(days=tage)).strftime("%d.%m.%Y")
+        datum = datetime.now()
+        if ausstellungsdatum:
+            for fmt in ("%d.%m.%Y","%Y-%m-%d"):
+                try:
+                    datum=datetime.strptime(str(ausstellungsdatum),fmt)
+                    break
+                except ValueError:
+                    continue
+        return (datum + timedelta(days=tage)).strftime("%d.%m.%Y")
 
 
     def _build_record(self, typ, nummer, zahlung, status_override=None):
@@ -382,7 +409,14 @@ class BelegdatenEditorMixin:
             gesamt = reisekosten_betrag(self._formular_werte())
         bezahlt_typen = {"Kassenbon", "Quittung"}
         typ_cfg = doktyp(typ)
-        faellig = self._faelligkeitsdatum(typ_cfg)
+        vorher = self.rec or {}
+        gleicher_typ = vorher.get("typ")==typ
+        entwurf = bool(vorher.get("entwurf") or vorher.get("status")=="entwurf")
+        unveraenderter_beleg = gleicher_typ and (entwurf or typ=="Rechnung"
+                                                 or not self.cfg.get("bearbeiten_storno_pflicht"))
+        ausstellungsdatum = (vorher.get("datum") if unveraenderter_beleg else None) or datetime.now().strftime("%d.%m.%Y")
+        faellig = (vorher.get("faellig") if unveraenderter_beleg and not entwurf
+                   else self._faelligkeitsdatum(typ_cfg,ausstellungsdatum))
         bem = self.t_bemerkung.toPlainText().strip()
         footer = (getattr(self, "_word_footer_override", None)
                   or self.app.get_footer_text())
@@ -397,8 +431,9 @@ class BelegdatenEditorMixin:
                 "typ": typ,
                 "beleg_richtung": typ_cfg.get("beleg_richtung", "ausgang"),
                 "tse_erforderlich": bool(typ_cfg.get("tse_erforderlich", False)),
-                "firma_snapshot": company_data_to_storage(
-                    self.app.get_company_data()),
+                "firma_snapshot": (deepcopy(vorher["firma_snapshot"])
+                    if isinstance(vorher.get("firma_snapshot"),dict) and vorher["firma_snapshot"]
+                    else company_data_to_storage(self.app.get_company_data())),
                 "empfaenger": (self._reisekosten_empfaenger()
                                if typ == "Reisekostenabrechnung"
                                else self._empfaenger()),
@@ -409,8 +444,9 @@ class BelegdatenEditorMixin:
                     "unterschrift", False)),
                 "pdf_preise": bool(self.cfg.get(
                     "preise_anzeigen", True)),
-                "datum": datetime.now().strftime("%d.%m.%Y"),
-                "uhrzeit": datetime.now().strftime("%H:%M:%S"),
+                "datum": ausstellungsdatum,
+                "uhrzeit": (vorher.get("uhrzeit") if unveraenderter_beleg else None)
+                           or datetime.now().strftime("%H:%M:%S"),
                 "faellig": faellig,
                 "buchungsart": ("betriebsausgabe" if typ == "Reisekostenabrechnung" or typ_cfg.get("beleg_richtung") == "eingang" else "umsatz"),
                 "kostenkategorie": ("Reisekosten" if typ == "Reisekostenabrechnung" else ""),
@@ -426,9 +462,8 @@ class BelegdatenEditorMixin:
                 "rechnung_fuer": getattr(self, "rechnung_fuer", "") or "",
                 "global_footer_override":
                     getattr(self, "_word_footer_override", None) or ""}
-        if (self.rec or {}).get("unternehmen_profil"):
-            record["unternehmen_profil"] = self.rec["unternehmen_profil"]
-            record["firma_snapshot"] = self.rec.get("firma_snapshot") or record["firma_snapshot"]
+        if vorher.get("unternehmen_profil"):
+            record["unternehmen_profil"] = vorher["unternehmen_profil"]
         if typ == "Rechnung" and not getattr(self, '_import_modus', False):
             direction = self.rechnung_richtung.currentData() or 'ausgang'
             record['beleg_richtung'] = direction
@@ -458,6 +493,8 @@ class BelegdatenEditorMixin:
         # Per-document layout is a snapshot, never a global template edit.
         if self._reportlab_dokument_spec is not None and not (self.cfg or {}).get('bon_only'):
             record['reportlab_dokument_spec'] = self._reportlab_dokument_spec
+            if getattr(self, '_reportlab_dokument_quellvorlage', None):
+                record['reportlab_dokument_quellvorlage'] = self._reportlab_dokument_quellvorlage
         native_pdf = getattr(self, '_reportlab_original_pdf', None)
         if native_pdf and not (self.cfg or {}).get('bon_only') and self._reportlab_dokument_spec is None:
             record['reportlab_original_pdf'] = native_pdf
@@ -479,7 +516,7 @@ class BelegdatenEditorMixin:
             if importdaten.get("datum"):
                 record["datum"] = importdaten["datum"]
                 if typ_cfg.get("faellig_tage") is not None:
-                    record["faellig"] = (datetime.strptime(importdaten["datum"], "%d.%m.%Y") + timedelta(days=int(typ_cfg["faellig_tage"]))).strftime("%d.%m.%Y")
+                    record["faellig"] = self._faelligkeitsdatum(typ_cfg,importdaten["datum"])
             if importdaten.get("faellig"):
                 record["faellig"] = importdaten["faellig"]
         if typ == "Rechnung" and self.typ == "Rechnung":
@@ -498,6 +535,15 @@ class BelegdatenEditorMixin:
             modified = not old or (getattr(self, "_dirty", True)
                                    and any(record.get(k) != old.get(k) for k in keys))
             record['bearbeiter'] = name if modified else old.get('bearbeiter','')
+        vertragsfolge = getattr(self, "_vertrags_folge", None)
+        if vertragsfolge is not None and typ == self.typ:
+            # Automatische Unterdokumente behalten wie sonst ihre
+            # Auftragsnummer, statt einen zweiten direkten Vertragslink.
+            from services.vertragsfolgen import folgelink_anwenden
+            folgelink_anwenden(vertragsfolge, record, self.app)
+        elif (self.rec or {}).get("vertragsbezug"):
+            from services.vertragsfolgen import bestehender_folgelink_anwenden
+            bestehender_folgelink_anwenden(self.rec, record, self.app)
         return normalisiere_finanzbeleg(record)
 
     def _render(self):

@@ -12,6 +12,9 @@ def zeilenschluessel(item, user_role):
     if identifier is not None and identifier != "":
         stufe = item.data(0, user_role + 1)
         return ("beleg", str(identifier), str(stufe) if stufe is not None else None)
+    vertrag = item.data(0, user_role + 24)
+    if vertrag:
+        return ("vertrag", *vertrag)
     gruppe = item.data(0, user_role + 2)
     if gruppe is not None:
         return ("gruppe", str(gruppe))

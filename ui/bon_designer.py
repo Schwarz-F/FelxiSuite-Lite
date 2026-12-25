@@ -592,11 +592,13 @@ class BonDesignerWidget(QWidget):
             "(TSE, Kartenzahlung, Splits, Zahlung, Girocode …) als "
             "Design-Elemente — als Ausgangsbasis zum Weiterbearbeiten.")
         self.b_pos_import.clicked.connect(self._pos_layout_uebernehmen)
-        trow.addWidget(self.b_pos_import, 1, 1)
+        if zeige_zielwahl:
+            trow.addWidget(self.b_pos_import, 1, 1)
         self.b_auto = QPushButton("Automatisch formatieren")
         self.b_auto.setToolTip("Erzeugt aus den Feldern dieses Typs einen frei bearbeitbaren Bon-Entwurf. Ein vorhandenes Layout wird nur nach Bestätigung ersetzt.")
         self.b_auto.clicked.connect(self._automatisch_formatieren)
-        trow.addWidget(self.b_auto, 1, 2)
+        if zeige_zielwahl:
+            trow.addWidget(self.b_auto, 1, 2)
         trow.setColumnStretch(1, 1)
         self.lbl_kassenbon = QLabel(
             "Dieses Design ist die Bon-Konfiguration für das Kassensystem: "
@@ -607,8 +609,9 @@ class BonDesignerWidget(QWidget):
         self.lbl_kassenbon.setWordWrap(True)
         self.lbl_kassenbon.hide()
         outer.addWidget(self.lbl_kassenbon)
-        outer.addLayout(trow)
-        if not zeige_zielwahl:
+        if zeige_zielwahl:
+            outer.addLayout(trow)
+        else:
             for w in (self.lbl_ziel, self.typ_combo, hint):
                 w.hide()
 
@@ -693,10 +696,10 @@ class BonDesignerWidget(QWidget):
         self.preview_scroll = QScrollArea()
         self.preview_scroll.setWidgetResizable(False)
         self.preview_scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        self.preview_scroll.setStyleSheet("background:#343434; border:0;")
+        self.preview_scroll.setStyleSheet("background:palette(base); border:0;")
         self.preview = QLabel()
         self.preview.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        self.preview.setStyleSheet("background:#343434;color:white;padding:0;")
+        self.preview.setStyleSheet("background:palette(base); color:palette(text); padding:0;")
         self.preview_scroll.setWidget(self.preview)
         self.preview_scroll.viewport().installEventFilter(self)
         self._preview_original = None
@@ -709,12 +712,21 @@ class BonDesignerWidget(QWidget):
         # Eigenschaften und Vorschau sind dann separat per Knopfdruck
         # erreichbar, ohne den Designerzustand neu zu erstellen.
         kompakt_row = QHBoxLayout()
+        kompakt_row.setSpacing(8)
         self.designer_props_button = QPushButton('Eigenschaften öffnen')
+        self.designer_props_button.setProperty("class", "secondary")
         self.designer_preview_button = QPushButton('Druckbild öffnen')
+        self.designer_preview_button.setProperty("class", "secondary")
         kompakt_row.addWidget(self.designer_props_button)
         kompakt_row.addWidget(self.designer_preview_button)
         kompakt_row.addStretch()
+        if not zeige_zielwahl:
+            kompakt_row.addWidget(self.b_auto)
         outer.addLayout(kompakt_row)
+        if not zeige_zielwahl:
+            # Nur Kassenbon/Quittung bieten POS-Import; übrige Typen haben
+            # eine einzige bündige Werkzeugzeile ohne eine leere Zusatzreihe.
+            outer.addWidget(self.b_pos_import, alignment=Qt.AlignRight)
         from ui.responsive_single_panel import ResponsiveSinglePanel
         self._props_single = ResponsiveSinglePanel(
             cols, gb, self.designer_props_button,

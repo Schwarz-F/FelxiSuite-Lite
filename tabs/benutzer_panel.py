@@ -1,6 +1,6 @@
 """Untertab 'Benutzer & Rechte' der Einstellungen: Personal anlegen,
 Gruppen + Rechte definieren, AD-Gruppen-Mapping, LDAP-Konfiguration."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLabel, QLineEdit, QPushButton, QCheckBox,
@@ -15,21 +15,38 @@ from ui.sizing import editable_columns
 
 
 class BenutzerRechtePanel(QWidget):
-    def __init__(self, app):
+    def __init__(self, app, *, data_source=None):
         super().__init__()
         self.app = app
+        self._geladen = None
+        self._data_source = data_source
+        self._server_source = data_source is not None
         v = QVBoxLayout(self)
+        if not self._server_source and not self._darf_verwalten():
+            v.addWidget(QLabel("Keine Berechtigung für Benutzer und Rechte."))
+            return
         self.sub = QTabWidget()
         v.addWidget(self.sub)
         self.sub.addTab(self._build_benutzer(), "Benutzer")
-        self.sub.addTab(self._build_gruppen(), "Gruppen && Rechte")
-        self.sub.addTab(self._build_ldap(), "LDAP / Active Directory")
+        if not self._server_source:
+            self.sub.addTab(self._build_gruppen(), "Gruppen && Rechte")
+            self.sub.addTab(self._build_ldap(), "LDAP / Active Directory")
         self.refresh()
+
+    def _darf_verwalten(self):
+        if self._server_source:
+            return False  # Keine lokale oder zentrale Mutation verfügbar.
+        session = getattr(self.app, "session", None)
+        if session is None:
+            return True  # isolierte interne Start-/Testpfade
+        darf = getattr(session, "darf", None)
+        return bool(callable(darf) and darf("akt_benutzer_verwalten"))
 
     # -------------------------------------------------- Benutzer
     def _build_benutzer(self):
         w = QWidget(); lay = QVBoxLayout(w)
-        gb = QGroupBox("Benutzer anlegen / bearbeiten")
+        gb = QGroupBox("Benutzer" if self._server_source else "Benutzer anlegen / bearbeiten")
+        self._user_form_group = gb
         form = QFormLayout(gb)
         self.e_login = QLineEdit()
         self.e_name = QLineEdit()
@@ -40,9 +57,13 @@ class BenutzerRechtePanel(QWidget):
         self.gruppen_liste.setFixedHeight(110)
         form.addRow("Login:", self.e_login)
         form.addRow("Anzeigename:", self.e_name)
-        form.addRow("Passwort:", self.e_pw)
+        if not self._server_source:
+            form.addRow("Passwort:", self.e_pw)
+        else:
+            self.e_pw.setParent(gb)
+            self.e_pw.hide()
         form.addRow("", self.cb_aktiv)
-        form.addRow("Gruppen:", self.gruppen_liste)
+        form.addRow("Serverrolle:" if self._server_source else "Gruppen:", self.gruppen_liste)
         row = QHBoxLayout()
         for t, slot, cls in (("Speichern", self._save_user, None),
                              ("Neu", self._clear_user, "secondary"),
@@ -51,57 +72,112 @@ class BenutzerRechtePanel(QWidget):
             if cls: b.setProperty("class", cls)
             b.clicked.connect(slot)
             row.addWidget(b)
+            if self._server_source:
+                b.hide()
+                b.setEnabled(False)
         row.addStretch()
         form.addRow("", row)
         lay.addWidget(gb)
         self.user_tree = QTreeWidget()
         self.user_tree.setColumnCount(4)
-        self.user_tree.setHeaderLabels(["Login", "Name", "Gruppen", "Aktiv"])
+        self.user_tree.setHeaderLabels(["Login", "Name", "Serverrolle" if self._server_source else "Gruppen", "Aktiv"])
         editable_columns(self.user_tree)
         self.user_tree.itemDoubleClicked.connect(lambda *_: self._load_user())
+        if self._server_source:
+            self.e_login.setReadOnly(True)
+            self.e_name.setReadOnly(True)
+            self.e_pw.setReadOnly(True)
+            self.cb_aktiv.setEnabled(False)
+            self.gruppen_liste.setSelectionMode(QListWidget.NoSelection)
+            self.user_tree.itemSelectionChanged.connect(self._load_user)
         lay.addWidget(self.user_tree, 1)
         return w
 
     def _clear_user(self):
+        self._geladen = None
         self.e_login.clear(); self.e_name.clear(); self.e_pw.clear()
-        self.cb_aktiv.setChecked(True)
+        self.cb_aktiv.setChecked(not self._server_source)
+        if self._server_source:
+            self.gruppen_liste.clear()
+            return
         for i in range(self.gruppen_liste.count()):
             self.gruppen_liste.item(i).setCheckState(Qt.Unchecked)
 
     def _save_user(self):
+        if not self._darf_verwalten():
+            return
         login = self.e_login.text().strip()
         if not login:
             return QMessageBox.information(self, "Benutzer", "Login angeben.")
-        benutzer = load_benutzer()
-        alt = next((b for b in benutzer if b["login"] == login), None)
+        if login.casefold() == "admin" and not self.cb_aktiv.isChecked():
+            return QMessageBox.warning(self, "Benutzer", "Der eingebaute Administrator kann nicht deaktiviert werden.")
         gruppen = [self.gruppen_liste.item(i).text()
                    for i in range(self.gruppen_liste.count())
                    if self.gruppen_liste.item(i).checkState() == Qt.Checked]
-        if alt:
-            alt.update({"name": self.e_name.text().strip(),
-                        "aktiv": self.cb_aktiv.isChecked(),
-                        "gruppen": gruppen})
-            if self.e_pw.text():
-                alt["salt"], alt["hash"] = _hash_pw(self.e_pw.text())
-        else:
-            if not self.e_pw.text():
-                return QMessageBox.information(self, "Benutzer",
-                                               "Passwort für neuen Benutzer angeben.")
-            salt, h = _hash_pw(self.e_pw.text())
-            benutzer.append({"login": login,
-                             "name": self.e_name.text().strip() or login,
-                             "salt": salt, "hash": h,
-                             "aktiv": self.cb_aktiv.isChecked(),
-                             "gruppen": gruppen, "quelle": "lokal"})
-        save_benutzer(benutzer)
+        from core import storage
+        with storage.transaction():
+            benutzer = load_benutzer()
+            treffer = [b for b in benutzer if str(b.get("login") or "").casefold() == login.casefold()]
+            if len(treffer) > 1 or (treffer and treffer[0].get("login") != login):
+                return QMessageBox.warning(self, "Benutzer", "Dieser Login existiert bereits oder ist nicht eindeutig.")
+            alt = treffer[0] if treffer else None
+            if alt:
+                if not self._geladen or self._geladen.get("login") != login:
+                    return QMessageBox.warning(self, "Benutzer", "Dieser Login ist bereits vergeben. Zum Bearbeiten den Benutzer auswählen.")
+                if alt != self._geladen:
+                    return QMessageBox.warning(self, "Benutzer", "Benutzer wurde zwischenzeitlich geändert. Bitte neu laden.")
+                alt.update({"name": self.e_name.text().strip(),
+                            "aktiv": self.cb_aktiv.isChecked(),
+                            "gruppen": gruppen})
+                if self.e_pw.text():
+                    alt["salt"], alt["hash"] = _hash_pw(self.e_pw.text())
+                    alt["passwortwechsel_erforderlich"] = False
+                    alt.pop("pin_salt", None)
+                    alt.pop("pin_hash", None)
+            else:
+                if self._geladen is not None:
+                    return QMessageBox.warning(self, "Benutzer", "Der geladene Benutzer existiert nicht mehr oder der Login wurde geändert. Bitte 'Neu' wählen.")
+                if not self.e_pw.text():
+                    return QMessageBox.information(self, "Benutzer",
+                                                   "Passwort für neuen Benutzer angeben.")
+                salt, h = _hash_pw(self.e_pw.text())
+                benutzer.append({"login": login,
+                                 "name": self.e_name.text().strip() or login,
+                                 "salt": salt, "hash": h,
+                                 "aktiv": self.cb_aktiv.isChecked(),
+                                 "gruppen": gruppen, "quelle": "lokal"})
+            save_benutzer(benutzer)
+            from copy import deepcopy
+            self._geladen = deepcopy(next(b for b in benutzer if b.get("login")==login))
+        self.e_pw.clear()
         self.refresh()
 
     def _load_user(self):
+        if self._server_source:
+            self._clear_user()
+            sel = self.user_tree.selectedItems()
+            if not sel or not self._data_source.authorized:
+                return
+            ident = sel[0].data(0, Qt.UserRole)
+            row = next((u for u in self._data_source.users() if u["id"] == ident), None)
+            if row is not None:
+                self._geladen = row
+                self.e_login.setText(row["username"])
+                self.e_name.setText(row["display_name"])
+                self.cb_aktiv.setChecked(row["enabled"])
+                self.gruppen_liste.addItem(row["role"])
+            return
+        if not self._darf_verwalten():
+            return
         sel = self.user_tree.selectedItems()
         if not sel: return
-        u = next((b for b in load_benutzer()
-                  if b["login"] == sel[0].text(0)), None)
-        if not u: return
+        treffer = [b for b in load_benutzer() if b.get("login")==sel[0].text(0)]
+        if len(treffer) != 1:
+            return
+        u = treffer[0]
+        from copy import deepcopy
+        self._geladen = deepcopy(u)
+        self.e_pw.clear()
         self.e_login.setText(u["login"])
         self.e_name.setText(u.get("name", ""))
         self.cb_aktiv.setChecked(bool(u.get("aktiv")))
@@ -111,14 +187,34 @@ class BenutzerRechtePanel(QWidget):
                              else Qt.Unchecked)
 
     def _del_user(self):
+        if not self._darf_verwalten():
+            return
         login = self.e_login.text().strip()
-        if login == "admin":
+        if login.casefold() == "admin":
             return QMessageBox.warning(self, "Benutzer",
                                        "'admin' kann nicht gelöscht werden.")
-        if login and QMessageBox.question(
-                self, "Löschen", f"Benutzer '{login}' löschen?") == QMessageBox.Yes:
+        if not login:
+            return
+        vorher = [b for b in load_benutzer()
+                  if str(b.get("login") or "").casefold() == login.casefold()]
+        if len(vorher) != 1 or vorher[0].get("login") != login:
+            return QMessageBox.warning(self, "Benutzer", "Benutzer nicht eindeutig vorhanden.")
+        if QMessageBox.question(self, "Löschen", f"Benutzer '{login}' löschen?") != QMessageBox.Yes:
+            return
+        if not self._darf_verwalten():
+            return
+        from core import storage, auth
+        with storage.transaction():
+            jetzt = [b for b in load_benutzer()
+                     if str(b.get("login") or "").casefold() == login.casefold()]
+            if jetzt != vorher:
+                return QMessageBox.warning(self, "Benutzer", "Benutzer wurde zwischenzeitlich geändert.")
+            # Auch den Mitarbeiter-Spiegel lösen. Ein neu angelegtes
+            # gleichnamiges Konto darf nicht das alte Portal erben.
+            auth.zuordnung_setzen(login, "")
             save_benutzer([b for b in load_benutzer() if b["login"] != login])
-            self._clear_user(); self.refresh()
+        self._clear_user()
+        self.refresh()
 
     # -------------------------------------------------- Gruppen & Rechte
     def _build_gruppen(self):
@@ -235,38 +331,60 @@ class BenutzerRechtePanel(QWidget):
             self._rechte_baum_laeuft = False
 
     def _neue_gruppe(self):
+        if not self._darf_verwalten():
+            return
         name, ok = QInputDialog.getText(self, "Neue Gruppe", "Name:")
-        if ok and name.strip():
-            g = load_gruppen_cfg()
-            g[name.strip()] = {"rechte": [], "ad_gruppe": ""}
-            save_gruppen_cfg(g); self.refresh()
+        if ok and name.strip() and self._darf_verwalten():
+            from core import storage
+            with storage.transaction():
+                g = load_gruppen_cfg()
+                if any(n.casefold() == name.strip().casefold() for n in g):
+                    return QMessageBox.warning(self, "Gruppe", "Dieser Gruppenname existiert bereits.")
+                g[name.strip()] = {"rechte": [], "ad_gruppe": ""}
+                save_gruppen_cfg(g)
+            self.refresh()
 
     def _del_gruppe(self):
+        if not self._darf_verwalten():
+            return
         name = self.grp_liste.currentItem().text() if self.grp_liste.currentItem() else ""
-        if name == "Administratoren":
+        if name.casefold() == "administratoren":
             return QMessageBox.warning(self, "Gruppe",
                                        "'Administratoren' bleibt erhalten.")
         if name and QMessageBox.question(self, "Löschen",
                                          f"Gruppe '{name}' löschen?") == QMessageBox.Yes:
-            g = load_gruppen_cfg(); g.pop(name, None)
-            save_gruppen_cfg(g); self.refresh()
+            if not self._darf_verwalten():
+                return
+            from core import storage
+            with storage.transaction():
+                g = load_gruppen_cfg(); g.pop(name, None)
+                save_gruppen_cfg(g)
+            self.refresh()
 
     def _load_gruppe(self, name):
+        if not self._darf_verwalten():
+            return
         g = load_gruppen_cfg().get(name, {})
         self._rechte_baum_fuellen(g.get("rechte", []))
         self.e_ad_gruppe.setText(g.get("ad_gruppe", ""))
 
     def _save_gruppe(self):
+        if not self._darf_verwalten():
+            return
         it = self.grp_liste.currentItem()
         if not it: return
-        g = load_gruppen_cfg()
-        g[it.text()] = {
-            "rechte": [self._rechte_items[k].data(0, Qt.UserRole)
-                       for k in self._rechte_items
-                       if self._rechte_items[k].checkState(0)
-                       == Qt.Checked],
-            "ad_gruppe": self.e_ad_gruppe.text().strip()}
-        save_gruppen_cfg(g)
+        from core import storage
+        with storage.transaction():
+            g = load_gruppen_cfg()
+            if it.text() not in g:
+                return QMessageBox.warning(self, "Gruppe", "Die Gruppe existiert nicht mehr.")
+            g[it.text()] = {
+                "rechte": [self._rechte_items[k].data(0, Qt.UserRole)
+                           for k in self._rechte_items
+                           if self._rechte_items[k].checkState(0)
+                           == Qt.Checked],
+                "ad_gruppe": self.e_ad_gruppe.text().strip()}
+            save_gruppen_cfg(g)
         QMessageBox.information(self, "Gruppe", "Gespeichert – gilt ab "
                                                 "nächster Anmeldung.")
 
@@ -299,6 +417,8 @@ class BenutzerRechtePanel(QWidget):
         return w
 
     def _save_ldap(self):
+        if not self._darf_verwalten():
+            return
         try:
             port = int(self.e_port.text() or (636 if self.cb_ssl.isChecked() else 389))
             if not 1 <= port <= 65535:
@@ -315,7 +435,40 @@ class BenutzerRechtePanel(QWidget):
         QMessageBox.information(self, "LDAP", "Gespeichert.")
 
     # -------------------------------------------------- Refresh
+    def set_server_user_source(self, source):
+        if not self._server_source or source is None:
+            raise RuntimeError("Keine Server-Benutzeransicht.")
+        if source is not self._data_source:
+            self._data_source.clear()
+        self._data_source = source
+        self.refresh()
+
+    def clear_server_user_view(self):
+        if self._server_source:
+            self._data_source.clear()
+            self.refresh()
+
+    def _refresh_server_users(self):
+        ident = self._geladen.get("id") if self._geladen is not None else None
+        self._clear_user()
+        with QSignalBlocker(self.user_tree):
+            self.user_tree.clear()
+            for row in self._data_source.users():
+                item = QTreeWidgetItem([row["username"], row["display_name"],
+                                        row["role"], "Ja" if row["enabled"] else "Nein"])
+                item.setData(0, Qt.UserRole, row["id"])
+                self.user_tree.addTopLevelItem(item)
+                if ident == row["id"]:
+                    self.user_tree.setCurrentItem(item)
+        self._user_form_group.setTitle("Benutzer (Teilliste)" if self._data_source.truncated else "Benutzer")
+        self.setEnabled(self._data_source.authorized)
+        self._load_user()
+
     def refresh(self):
+        if self._server_source:
+            return self._refresh_server_users()
+        if not self._darf_verwalten():
+            return
         gruppen = sorted(load_gruppen_cfg().keys())
         self.grp_liste.clear(); self.grp_liste.addItems(gruppen)
         self.gruppen_liste.clear()

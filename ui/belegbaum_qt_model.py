@@ -10,16 +10,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 from time import perf_counter_ns
 
-from PySide6.QtCore import QAbstractItemModel, QModelIndex, QItemSelection, QItemSelectionModel, Qt, Signal, QPoint, QTimer
-from PySide6.QtWidgets import QTreeView, QAbstractItemView
-from PySide6.QtGui import QColor, QPalette, QMouseEvent, QPainter
+from PySide6.QtCore import QAbstractItemModel, QModelIndex, QItemSelection, QItemSelectionModel, Qt, Signal, QPoint, QTimer, QEvent
+from PySide6.QtWidgets import QTreeView, QAbstractItemView, QApplication
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QMouseEvent, QPainter, QPixmap
 
 from ui.belegbaum_knoten import BelegBaumKnoten
 
 
 _Role = Qt.ItemDataRole
 _ANZEIGE_ROLLEN = frozenset((_Role.DisplayRole, _Role.EditRole, _Role.ForegroundRole,
-                            _Role.FontRole, _Role.TextAlignmentRole))
+                            _Role.FontRole, _Role.TextAlignmentRole, _Role.DecorationRole, _Role.AccessibleDescriptionRole))
 
 
 class BelegBaumModell(QAbstractItemModel):
@@ -34,6 +34,8 @@ class BelegBaumModell(QAbstractItemModel):
         self._sort_col = 4
         self._sort_order = Qt.DescendingOrder
         self._view = None
+        self._ungelesene_reisen = frozenset()
+        self._reise_punkt = None
 
     def index(self, row, column, parent=QModelIndex()):
         if row < 0 or column < 0 or column >= len(self._labels):
@@ -85,11 +87,51 @@ class BelegBaumModell(QAbstractItemModel):
         # grosse Baeume sparen so pro sichtbarer Zelle Objekterzeugung.
         if role == _Role.ForegroundRole:
             return item._foregrounds.get(col)
-        if role == _Role.FontRole:
-            return item._fonts.get(col)
+        if role in (_Role.FontRole, _Role.DecorationRole, _Role.AccessibleDescriptionRole):
+            ungelesen = (bool(self._ungelesene_reisen) and not item.data(0, Qt.UserRole + 1)
+                         and item.data(0, Qt.UserRole) in self._ungelesene_reisen)
+            if role == _Role.FontRole:
+                basis = item._fonts.get(col)
+                if not ungelesen:
+                    return basis
+                font = QFont(basis if basis is not None else (self._view.font() if self._view else QApplication.font()))
+                font.setBold(True)
+                return font
+            if ungelesen and col == 0:
+                if role == _Role.AccessibleDescriptionRole:
+                    return "Neue ungelesene Rückmeldung"
+                if self._reise_punkt is None:
+                    dpr = QApplication.instance().devicePixelRatio()
+                    pix = QPixmap(round(12 * dpr), round(12 * dpr))
+                    pix.setDevicePixelRatio(dpr)
+                    pix.fill(Qt.transparent)
+                    painter = QPainter(pix)
+                    painter.setRenderHint(QPainter.Antialiasing)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(QColor("#e5484d"))
+                    painter.drawEllipse(2, 2, 8, 8)
+                    painter.end()
+                    self._reise_punkt = QIcon(pix)
+                return self._reise_punkt
+            return None
         if role == _Role.TextAlignmentRole:
             return item._alignments.get(col)
         return item.data(col, role)
+
+    def reise_hinweise_setzen(self, ids):
+        ids = frozenset(ids)
+        delta = self._ungelesene_reisen ^ ids
+        if not delta:
+            return
+        self._ungelesene_reisen = ids
+        stapel = list(self._roots)
+        while stapel:
+            node = stapel.pop()
+            stapel.extend(node.child(i) for i in range(node.childCount()))
+            if node.data(0, Qt.UserRole) in delta and not node.data(0, Qt.UserRole + 1):
+                links = self.index_for_item(node, 0)
+                rechts = self.index_for_item(node, self.columnCount() - 1)
+                self.dataChanged.emit(links, rechts, [Qt.FontRole, Qt.DecorationRole, Qt.AccessibleDescriptionRole])
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if (orientation == Qt.Horizontal and role == Qt.DisplayRole
@@ -291,6 +333,7 @@ class BelegBaumView(QTreeView):
     keine (unsichtbar mitgehaltenen) QTreeWidgetItem-Instanzen.
     """
     itemSelectionChanged = Signal()
+    auswahlBestaetigt = Signal()
     itemDoubleClicked = Signal(object, int)
 
     _EIGENES_STYLING = """
@@ -298,6 +341,9 @@ QTreeView#belegBaumView {
     background: #252526;
     color: #d4d4d4;
     border: 1px solid #3c3c3c;
+    border-radius: 8px;
+    /* Abstand haelt Header und deckenden Viewport aus den Ecken. */
+    padding: 2px;
     alternate-background-color: #252526;
     selection-background-color: #234433;
     selection-color: #ffffff;
@@ -364,15 +410,8 @@ QTreeView#belegBaumView QScrollBar::sub-page:horizontal {
         self.setAlternatingRowColors(False)
         self.setRootIsDecorated(True)
         self.header().setStretchLastSection(True)
-        self.setStyleSheet(self._EIGENES_STYLING)
-        # Qt zeichnet den Baum-Einrueckungsbereich mit der Palette und
-        # nicht mit QTreeView::item. Systemblau daher auch dort vermeiden.
-        palette = self.palette()
-        palette.setColor(QPalette.Highlight, QColor('#234433'))
-        palette.setColor(QPalette.HighlightedText, QColor('#ffffff'))
-        palette.setColor(QPalette.Base, QColor('#252526'))
-        palette.setColor(QPalette.AlternateBase, QColor('#252526'))
-        self.setPalette(palette)
+        self._glasaktiv = False
+        self._themenfarben_anwenden()
         # Qt kann bereits gezeichnete Pixel eines deckenden Viewports verschieben.
         self.viewport().setAttribute(Qt.WA_OpaquePaintEvent)
         self._beleg_modell = BelegBaumModell([''] * 12, self)
@@ -396,23 +435,101 @@ QTreeView#belegBaumView QScrollBar::sub-page:horizontal {
         self._drag_did_move = False
         self._drag_last_ns = 0
         self._drag_pending = None
+        self._auswahl_beim_ziehen_geaendert = False
         self._drag_timer = QTimer(self)
         self._drag_timer.setSingleShot(True)
         self._drag_timer.setInterval(16)
         self._drag_timer.timeout.connect(self._flush_drag_move)
-        self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
+        self.selectionModel().selectionChanged.connect(self._auswahl_geaendert)
         self.doubleClicked.connect(self._on_double_click)
+
+    def _themenfarben_anwenden(self):
+        app = QApplication.instance()
+        if self._glasaktiv or (app and app.property("sortwareThemeAktiv")):
+            if self.styleSheet():
+                self.setStyleSheet("")
+            # Re-enable Qt palette inheritance instead of retaining the local
+            # fallback colours on the hierarchy viewport.
+            self.setPalette(QPalette())
+            return
+        if self.styleSheet() == self._EIGENES_STYLING:
+            return
+        self.setStyleSheet(self._EIGENES_STYLING)
+        # Qt zeichnet den Baum-Einrueckungsbereich mit der Palette und
+        # nicht mit QTreeView::item. Systemblau daher auch dort vermeiden.
+        palette = self.palette()
+        palette.setColor(QPalette.Highlight, QColor('#234433'))
+        palette.setColor(QPalette.HighlightedText, QColor('#ffffff'))
+        palette.setColor(QPalette.Base, QColor('#252526'))
+        palette.setColor(QPalette.AlternateBase, QColor('#252526'))
+        self.setPalette(palette)
+
+    def _glasstatus_sync(self):
+        glas = getattr(self.window(), "fensterglas", None)
+        aktiv = bool(glas and glas.aktiv)
+        if aktiv == self._glasaktiv:
+            return False
+        self._glasaktiv = aktiv
+        # Im Glasmodus den Elternhintergrund durchlassen. Insbesondere keine
+        # bereits gemalten Pixel mitsamt dem Hintergrund beim Scrollen kopieren.
+        self.viewport().setAttribute(Qt.WA_OpaquePaintEvent, not aktiv)
+        self.viewport().setAutoFillBackground(not aktiv)
+        self._themenfarben_anwenden()
+        self.viewport().update()
+        return True
+
+    def showEvent(self, event):
+        self._glasstatus_sync()
+        super().showEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (hasattr(self, "_glasaktiv")
+                and event.type() in (QEvent.ApplicationPaletteChange, QEvent.StyleChange)):
+            if self._glasstatus_sync():
+                return
+            # Styled Qt-Spalten können das globale Palette-Ereignis je nach
+            # Plattform nur als StyleChange weiterreichen.
+            app = QApplication.instance()
+            thematisch = self._glasaktiv or bool(app and app.property("sortwareThemeAktiv"))
+            if thematisch == bool(self.styleSheet()):
+                self._themenfarben_anwenden()
+
+    def _auswahl_geaendert(self, *_):
+        self.itemSelectionChanged.emit()
+        if self._drag_select_active:
+            self._auswahl_beim_ziehen_geaendert = True
+        else:
+            self.auswahlBestaetigt.emit()
+
+    def _auswahl_abschliessen(self):
+        geaendert = self._auswahl_beim_ziehen_geaendert
+        self._auswahl_beim_ziehen_geaendert = False
+        self._drag_select_active = False
+        self._drag_did_move = False
+        self._drag_timer.stop()
+        self._drag_pending = None
+        if geaendert:
+            self.auswahlBestaetigt.emit()
+
+    def focusOutEvent(self, event):
+        # Auch eine unterbrochene Mausauswahl (z. B. Fensterwechsel)
+        # soll keinen veralteten Zustand im Menüband hinterlassen.
+        super().focusOutEvent(event)
+        if self._drag_select_active:
+            self._auswahl_abschliessen()
 
     def paintEvent(self, event):
         # WA_OpaquePaintEvent ueberlaesst uns auch den Bereich ohne Zeilen.
-        viewport = self.viewport()
-        with QPainter(viewport) as painter:
-            painter.fillRect(event.rect(), viewport.palette().brush(QPalette.Base))
+        if not self._glasaktiv:
+            viewport = self.viewport()
+            with QPainter(viewport) as painter:
+                painter.fillRect(event.rect(), viewport.palette().brush(QPalette.Base))
         super().paintEvent(event)
 
     def scrollContentsBy(self, dx, dy):
         viewport = self.viewport()
-        if (dx or not 0 < abs(dy) < viewport.height()
+        if (self._glasaktiv or dx or not 0 < abs(dy) < viewport.height()
                 or self.verticalScrollMode() != QAbstractItemView.ScrollPerPixel):
             super().scrollContentsBy(dx, dy)
             return
@@ -492,10 +609,9 @@ QTreeView#belegBaumView QScrollBar::sub-page:horizontal {
                 # Den Endpunkt auch bei schnellem Mausschwenk uebernehmen.
                 self._drag_pending = (event.position(), event.globalPosition(), event.modifiers())
                 self._flush_drag_move()
-            self._drag_select_active = False
-            self._drag_did_move = False
-            self._drag_pending = None
         super().mouseReleaseEvent(event)
+        if event.button() == Qt.LeftButton:
+            self._auswahl_abschliessen()
 
     def _on_double_click(self, index):
         if index.isValid():

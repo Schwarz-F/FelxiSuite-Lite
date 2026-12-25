@@ -3,6 +3,15 @@
 Import beim Login vermeidet das frühe Laden von POS, Payroll und Reports.
 """
 
+from pathlib import Path
+from ui.tab_style import NATIV_TAB_ABSTAND_INHALT, RIBBON_TAB_INNEN
+
+
+_ARROW_ASSETS = Path(__file__).resolve().parents[1] / "assets"
+DROPDOWN_ARROW_LIGHT = (_ARROW_ASSETS / "dropdown_hell.svg").as_posix()
+DROPDOWN_ARROW_DARK = (_ARROW_ASSETS / "dropdown_dunkel.svg").as_posix()
+
+
 EXCEL_GREEN = "#217346"
 EXCEL_GREEN_HOVER = "#1a5c38"
 BG_DARK = "#1e1e1e"
@@ -17,6 +26,7 @@ QWidget {{ color: {TEXT}; font-family: "IBM Plex Sans", "Segoe UI", system-ui, s
 QMainWindow, QDialog {{ background: {BG_DARK}; }}
 QDialog {{ background: {BG_PANEL}; }}
 QLabel {{ background: transparent; }}
+QLabel[uiStatus="secondary"] {{ color: palette(mid); font-size: 11px; }}
 QWidget#stammdatenDetailHost {{ background: {BG_PANEL}; border: 1px solid {BORDER}; border-radius: 8px; }}
 QToolTip {{ background: #2a2a2b; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px 6px; }}
 
@@ -62,6 +72,34 @@ QToolButton#userBtn {{ background: transparent; color: {TEXT}; border: none;
 QToolButton#userBtn:hover {{ background: #2d2d2e; }}
 QToolButton#userBtn::menu-indicator {{ image: none; width: 0px; }}
 
+/* ---------- Meldungen in der Kopfzeile ---------- */
+QPushButton#ticketNotifications {{ background: transparent; border: 1px solid transparent;
+    color: {TEXT}; border-radius: 6px; padding: 3px 6px; }}
+QPushButton#ticketNotifications:hover {{ background: {BG_INPUT}; border-color: transparent; }}
+QPushButton#ticketNotifications:pressed {{ background: {BORDER}; border-color: transparent; }}
+QPushButton#ticketNotifications:focus {{ border-color: #8a8a8a; }}
+QFrame#ticketNotificationPanel {{ background: {BG_PANEL}; border: 1px solid {BORDER};
+    border-radius: 7px; margin: 4px 8px; }}
+QLabel#ticketPanelHeading {{ padding: 2px 6px; font-weight: 600; }}
+QTextEdit#ticketPanelPreview {{ background: transparent; padding: 0px; border: none; color: {TEXT}; }}
+QLabel#ticketState {{ padding: 1px 5px; font-size: 11px; }}
+QScrollArea#ticketPanelScroll {{ border: none; background: transparent; }}
+QScrollArea#bonDruckbildScroll {{ background: palette(base); border: 0; }}
+QLabel#bonDruckbildBild {{ background: palette(base); }}
+QFrame#portalDashboardHero {{
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 palette(highlight),
+        stop:0.66 palette(alternate-base),stop:1 palette(tooltip-base)); }}
+QFrame#personalPortalTabHost, QTabBar#personalPortalTabs::tab {{
+    background: palette(alternate-base); }}
+QFrame#portalDienstplanTag {{ background: palette(base); }}
+QFrame#portalDienstplanTag[portalHeute="true"] {{ background: palette(highlight); }}
+QToolButton#ticketPanelAction {{ background: transparent; color: {TEXT}; text-align: left;
+    border: 1px solid transparent; padding: 3px 6px; }}
+QToolButton#ticketPanelAction:hover {{ background: {BG_INPUT}; }}
+QToolButton#ticketPanelAction:focus {{ border-color: #8a8a8a; }}
+QToolButton#ticketPanelAction:disabled {{ color: #8a8a8a; }}
+QFrame#ticketPanelSeparator {{ background: {BORDER}; }}
+
 /* ---------- Buttons ---------- */
 QPushButton {{ background: {EXCEL_GREEN}; color: white; border: none;
     padding: 5px 12px; font-weight: 600; border-radius: 6px; }}
@@ -100,10 +138,10 @@ QLineEdit, QPlainTextEdit, QTextEdit, QComboBox {{
     background: {BG_INPUT}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 6px; padding: 4px 9px;
     selection-background-color: {EXCEL_GREEN}; }}
 /* Zahleneingaben: gleiche Höhe und Einfassung wie Text- und Auswahllisten. */
-QSpinBox, QDoubleSpinBox {{ background: {BG_INPUT}; color: {TEXT};
+QAbstractSpinBox {{ background: {BG_INPUT}; color: {TEXT};
     border: 1px solid {BORDER}; border-radius: 6px; padding: 4px 9px;
     min-height: 22px; selection-background-color: {EXCEL_GREEN}; }}
-QSpinBox:focus, QDoubleSpinBox:focus {{ border: 1px solid #5a8a6f; }}
+QAbstractSpinBox:focus {{ border: 1px solid #5a8a6f; }}
 QSpinBox::up-button, QSpinBox::down-button,
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     width: 0px; height: 0px; border: none; background: transparent; }}
@@ -111,6 +149,12 @@ QSpinBox::up-arrow, QSpinBox::down-arrow,
 QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {{ image: none; }}
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus {{ border: 1px solid #5a8a6f; }}
 QLineEdit, QComboBox {{ min-height: 22px; }}
+/* Native, unterhalb verankerte Auswahl statt Menüdarstellung. */
+QComboBox {{ combobox-popup: 0; }}
+QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right;
+    width: 22px; border: 0; background: transparent; }}
+QComboBox::down-arrow {{ image: url("{DROPDOWN_ARROW_LIGHT}"); width: 12px; height: 12px; }}
+QComboBox QAbstractItemView::item {{ min-height: 24px; }}
 QLineEdit:disabled {{ color: #5a5a5a; background: #262626; border: 1px solid #303030; }}
 QLabel:disabled {{ color: #5a5a5a; }}
 QComboBox QAbstractItemView {{ background: {BG_INPUT}; color: {TEXT};
@@ -121,7 +165,7 @@ QTabWidget::pane {{ border: 0px; border-radius: 0px; background: transparent; to
 QTabBar {{ background: transparent; border: 0px; }}
 QTabBar::tab {{ background: transparent; color: #a1a1a1; border: 0px;
     border-bottom: 3px solid transparent; border-radius: 0px;
-    padding: 9px 15px; margin-right: 2px; min-height: 20px; }}
+    padding: 9px 15px; margin: 0 2px {NATIV_TAB_ABSTAND_INHALT}px 0; min-height: 20px; }}
 QTabBar::tab:selected {{ color: #ffffff; background: transparent;
     border: 0px; border-bottom: 3px solid {EXCEL_GREEN}; font-weight: 600; }}
 QTabBar::tab:hover:!selected {{ color: {TEXT}; background: #2d2d2e;
@@ -134,8 +178,14 @@ QGroupBox {{ font-weight: 600; color: #ffffff; border: 1px solid {BORDER}; borde
     margin-top: 12px; padding: 10px 8px 8px 8px; background: {BG_PANEL}; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 5px; color: #6fbf92; }}
 
+/* ---------- Gemeinsame Detail- und Kennzahlenflächen ---------- */
+QFrame#protoPanel, QFrame#kpiCard {{ background: {BG_PANEL}; border: 1px solid {BORDER}; border-radius: 8px; }}
+QFrame#kpiCard {{ border-top: 3px solid {EXCEL_GREEN}; }}
+QLabel[themeKpiLabel="true"] {{ color: #8a8a8a; font-size: 10.5px; background: transparent; }}
+QLabel[themeKpiValue="true"] {{ color: {TEXT}; font-family: 'IBM Plex Mono', Consolas, monospace;
+    font-size: 21px; font-weight: 600; background: transparent; }}
 /* ---------- Tabellen ---------- */
-QTreeWidget, QTableWidget {{ background: {BG_INPUT}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 8px;
+QTreeWidget, QTreeView, QTableWidget, QTableView {{ background: {BG_INPUT}; color: {TEXT}; border: 1px solid {BORDER}; border-radius: 8px; padding: 2px;
     alternate-background-color: #2a2a2b; gridline-color: #2c2c2d;
     selection-background-color: #2f4a3c; selection-color: white; }}
 QHeaderView {{ background: #232324; }}
@@ -144,10 +194,12 @@ QHeaderView::section {{ background: #232324; color: #8a8a8a; padding: 8px 12px;
     border-bottom: 1px solid {BORDER}; border-right: 1px solid #2c2c2d; }}
 
 /* ---------- Splitter / Statusbar / Dialoge ---------- */
-QSplitter[joinedSplit="true"] {{ background: {BG_PANEL}; border: 1px solid {BORDER}; border-radius: 8px; }}
+QWidget[wwsListenSeite="true"] {{ background: {BG_DARK}; }}
+QTreeView[wwsListenTabelle="true"] {{ background: {BG_PANEL}; alternate-background-color: {BG_PANEL}; }}
+QSplitter[joinedSplit="true"] {{ background: {BG_PANEL}; border: 1px solid {BORDER}; border-radius: 8px; padding: 2px; }}
 QAbstractItemView QLineEdit, QAbstractItemView QDateEdit, QAbstractItemView QSpinBox, QAbstractItemView QDoubleSpinBox {{ margin: 0; padding: 0 4px; min-height: 0; border-radius: 4px; }}
 QSplitter[joinedSplit="true"]::handle {{ background: {BORDER}; border: none; }}
-QTreeWidget[joinedPane="left"], QTableWidget[joinedPane="left"] {{ border: none; border-radius: 0px; }}
+QTreeView[joinedPane="left"], QTableView[joinedPane="left"] {{ border: none; border-radius: 0px; padding: 0; }}
 QWidget[joinedPane="right"], QWidget#stammdatenDetailHost[joinedPane="right"] {{ background: {BG_PANEL}; border: none; border-radius: 0px; }}
 QSplitter::handle {{ background: {BORDER}; }}
 /* Kasse (POS): Trennlinie zwischen Produktfläche und Steuerung
@@ -186,19 +238,17 @@ QLabel#ribbonBrandName {{ background: transparent; border: none;
     color: #ffffff; font-size: 14px; font-weight: 600; }}
 QPushButton#ribbonTabBtn {{ background: transparent; color: #8a8a8a;
     border: none; border-bottom: 3px solid transparent; border-radius: 0;
-    padding: 4px 5px 4px 5px; }}
+    padding: 4px {RIBBON_TAB_INNEN}px; }}
 QPushButton#ribbonTabBtn:hover {{ background: #2d2d2e; color: {TEXT};
-    border: none; border-bottom: 3px solid transparent; border-radius: 4px; }}
+    border: none; border-bottom: 3px solid transparent; border-radius: 0; }}
 QPushButton#ribbonTabBtn[active="true"] {{ background: transparent;
     color: #ffffff; border-bottom: 3px solid {EXCEL_GREEN};
     font-weight: 600; }}
 QPushButton#ribbonTabBtn[back="true"] {{ color: #6fbf92; }}
-QPushButton#ribbonTabBtn[hat_sub="true"] {{ padding-right: 7px; }}
 QPushButton#ribbonTabBtn[hat_sub="true"]::menu-indicator {{
     image: none; width: 0; }}
 QMenu#ribbonSubMenu {{ background: {BG_PANEL}; color: {TEXT};
     border: 1px solid {BORDER}; }}
-QMenu#ribbonSubMenu::item {{ padding: 6px 24px 6px 14px; }}
 QMenu#ribbonSubMenu::item:selected {{ background: rgba(33,115,70,.35); }}
 QPushButton#FileTab {{ background: {EXCEL_GREEN}; border: none;
     color: white; border-radius: 4px; font-weight: 600; }}
@@ -213,14 +263,14 @@ QPushButton#ribbonTabArrow:hover {{ background: #2d2d2e; color: {TEXT}; }}
 QPushButton#ribbonTabArrow:disabled {{ background: transparent; color: #555555; }}
 
 /* ---------- Bandkörper ---------- */
-QScrollArea#ribbonBody {{ border: none; background: {BG_PANEL};
+QFrame#ribbonBody {{ border: none; background: {BG_PANEL};
     border-radius: 0; }}
-QScrollArea#ribbonBody > QWidget > QWidget {{ background: {BG_PANEL}; }}
 QFrame#compactCommandRibbon, QFrame#browserCommandRibbon {{
     background: {BG_PANEL}; border: 0; border-bottom: 1px solid {BORDER}; }}
 QFrame#compactCommandRibbon QToolButton {{ background: transparent; border: 0;
     padding: 2px 5px; border-radius: 4px; }}
 QFrame#compactCommandRibbon QToolButton:hover {{ background: #2d2d2e; }}
+QFrame[kassenKompakt="true"] QToolButton:enabled {{ color: {TEXT}; }}
 QPdfView#documentPdfPreview {{ background: {BG_PANEL}; border: 1px solid {BORDER}; }}
 QFrame#ribbonGroup {{ background: transparent; border: none; }}
 QFrame#ribbonGroup QToolButton#ribbonBtn {{
@@ -243,7 +293,7 @@ QFrame#RibbonUserSep {{ background: {EXCEL_GREEN}; max-width: 2px;
 QFrame#RibbonSepPad {{ background: transparent; border: none; }}
 
 /* ---------- Unterseiten-Sidebar im Ribbon-Modus (wie Sidebar-Modus) ---------- */
-QFrame#subSidebar {{ background: {BG_PANEL}; border-right: 1px solid {BORDER}; }}
+QFrame#subSidebar {{ background: {BG_PANEL}; border: 0; border-right: 1px solid {BORDER}; }}
 
 /* ---------- Fenster-Buttons (nur Rahmenloser Modus) ---------- */
 QPushButton#winBtn {{ background: transparent; color: #8a8a8a;
@@ -266,7 +316,7 @@ QFrame#sbFooter {{ background: {BG_DARK}; border: none; }}
 TABELLEN_QSS_MODERN = f"""
 QTreeWidget, QTableWidget {{
     background: {BG_PANEL}; color: {TEXT}; border: 1px solid {BORDER};
-    border-radius: 8px; alternate-background-color: transparent;
+    border-radius: 8px; padding: 2px; alternate-background-color: transparent;
     gridline-color: #2c2c2d; outline: none;
     selection-background-color: rgba(33,115,70,.16);
     selection-color: #ffffff; }}
@@ -283,16 +333,46 @@ QHeaderView::section:hover {{ color: {TEXT}; }}
 """
 
 
+# Kategorie-Tabs über den Produktkacheln (Segmented-Look wie in der Wawi)
+POS_KATEGORIEN_QSS = (
+    "QTabBar#posKategorieLeiste { background: palette(base); border: 1px solid palette(mid);"
+    " border-radius: 8px; }"
+    "QTabBar#posKategorieLeiste::tab { background: transparent; color: palette(placeholder-text);"
+    " padding: 7px 16px; margin: 3px; border-radius: 6px;"
+    " font-weight: 600; border: none; }"
+    "QTabBar#posKategorieLeiste::tab:selected { background: palette(link); color: palette(highlighted-text);"
+    " font-weight: 600; border: none; }"
+    "QTabBar#posKategorieLeiste::tab:hover:!selected { color: palette(text); border: none; }"
+    # Scroll-Pfeile (viele Kategorien): bewusst flach OHNE Rahmen -
+    # die globale QToolButton-Regel zeichnet sonst helle Kaestchen
+    # in die Leiste.
+    "QTabBar#posKategorieLeiste QToolButton { background: transparent; border: none;"
+    " border-radius: 6px; margin: 2px; width: 20px; height: 20px; }"
+    "QTabBar#posKategorieLeiste QToolButton:hover { background: palette(alternate-base); border: none; }"
+    "QTabBar#posKategorieLeiste QToolButton:pressed { background: palette(highlight); border: none; }"
+)
+
+
 def build_app_qss(modern_tabellen=True):
     """Gesamt-QSS mit verbindlichem modernem Tabellenstil.
 
     Das bisherige Argument bleibt fuer alte Integrationen akzeptiert,
     schaltet den klassischen Tabellenstil aber nicht mehr ein.
     """
-    basis = APP_QSS + "\n" + TABELLEN_QSS_MODERN
+    from ui.qss_builder import dashboard_theme_qss
+    basis = (APP_QSS + "\n" + TABELLEN_QSS_MODERN + dashboard_theme_qss()
+             + "\n" + POS_KATEGORIEN_QSS)
     return (basis + "\n" + RIBBON_QSS + "\n" +
             'QToolButton#ribbonBtn[wwsAlwaysAvailable="true"]:enabled '
             '{ color: #d9f5e4; font-weight: 600; }\n'
             'QToolButton#ribbonBtn[wwsAlwaysAvailable="true"]:enabled:hover '
             '{ color: #ffffff; background: #244333; }\n')
 
+
+def build_server_qss():
+    """Gemeinsame Sortware-Ribbon-/Tabellenoptik ohne lokale Theme-/Datenquelle.
+
+    Der Serverpilot lädt bewusst keine lokalen Profil-/Theme-Einstellungen;
+    die im Pilot sichtbaren Bedienelemente verwenden dieselben Standardregeln.
+    """
+    return "\n".join((APP_QSS, TABELLEN_QSS_MODERN, RIBBON_QSS, POS_KATEGORIEN_QSS))

@@ -591,6 +591,9 @@ class ArtikelDialog(QDialog):
         v = QVBoxLayout(self)
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignLeft)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
         self.e_name = QLineEdit()
         self.e_name.setPlaceholderText("z. B. Cappuccino 0,3 l")
@@ -607,9 +610,8 @@ class ArtikelDialog(QDialog):
         self.e_vk = QLineEdit("0")
         self.e_vk.setFixedWidth(110)
         self.e_vk.setAlignment(Qt.AlignRight)
-        self.mwst = QComboBox()
-        for m in ANLEGE_MWST:
-            self.mwst.addItem(f"{m:.0f} %", m)
+        from ui.steuersatz_feld import SteuersatzFeld
+        self.mwst = SteuersatzFeld()
         self.e_min = QDoubleSpinBox()
         self.e_min.setRange(0, 1e6)
         self.e_min.setDecimals(2)
@@ -624,6 +626,7 @@ class ArtikelDialog(QDialog):
         form.addRow("Beschreibung:", self.e_beschreibung)
         form.addRow("Kategorie:", self.e_kategorie)
         prow = QHBoxLayout()
+        prow.setSpacing(6)
         prow.addWidget(QLabel("EK (EUR):"))
         prow.addWidget(self.e_ek)
         prow.addSpacing(12)
@@ -729,8 +732,7 @@ class ArtikelDialog(QDialog):
             self.e_kategorie.setEditText(art.get("kategorie"))
         self.e_ek.setText(f"{art.get('ek_preis', 0):.2f}")
         self.e_vk.setText(f"{art.get('vk_preis', 0):.2f}")
-        idx = self.mwst.findData(float(art.get("mwst", 19.0)))
-        self.mwst.setCurrentIndex(idx if idx >= 0 else 0)
+        self.mwst.setWert(art.get("mwst", 19))
         self.e_min.setValue(float(art.get("min_bestand") or 0))
         self.cb_pos.setChecked(bool(art.get("pos_sichtbar", True)))
         self.cb_unbegrenzt.setChecked(art.get("bestand") is None)
@@ -819,6 +821,11 @@ class ArtikelDialog(QDialog):
             return QMessageBox.information(self, "Artikel",
                                            "Bitte einen Namen eingeben.")
         try:
+            steuersatz = self.mwst.wert()
+        except ValueError as exc:
+            self.mwst.setFocus()
+            return QMessageBox.warning(self, "Artikel", str(exc))
+        try:
             ek = float(self.e_ek.text().replace(",", ".") or 0)
             vk = float(self.e_vk.text().replace(",", ".") or 0)
         except ValueError:
@@ -851,7 +858,7 @@ class ArtikelDialog(QDialog):
                     "beschreibung": self.e_beschreibung.text().strip(),
                     "kategorie": self.e_kategorie.currentText().strip(),
                     "ek_preis": ek, "vk_preis": vk,
-                    "mwst": float(self.mwst.currentData()),
+                    "mwst": steuersatz,
                     "min_bestand": minb if minb > 0 else None,
                     "pos_sichtbar": self.cb_pos.isChecked(),
                     "bestand": gesamt})

@@ -1,442 +1,534 @@
-"""Einstellungen → Darstellung: Farben, Verläufe, Transparenz, Themes.
-
-Der Nutzer kann die Farbwelt der App anpassen:
-- Basisfarben (Hintergrund außen/Panels/Eingaben, Rahmen, Text,
-  Akzentfarbe inkl. Hover/Klick/Textfarbe) per Farbdialog
-- CSS-Verläufe (linear-gradient/radial-gradient) für Fenster,
-  Ribbon-Körper und Sidebar – frei editierbar, live übersetzt
-- Transparenz-Slider (Auswahl-Highlight, Ribbon-Abdeckung, Panels)
-- Themes speichern/laden/löschen, aktivieren, importieren/exportieren
-
-Alle Änderungen werden sofort live angewendet (QApplication-Stylesheet)
-und beim Klick auf 'Speichern & aktivieren' in settings.json
-('theme_aktiv') persistiert, so dass der Zustand den Neustart überlebt.
-"""
-import copy
+"""Farbvorlagen, gebündelte Live-Vorschau und dauerhafte Farbauswahl."""
 import json
-import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QColorDialog, QFileDialog, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton,
-                               QSlider, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QColorDialog, QComboBox, QFileDialog,
+                               QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QMessageBox, QPushButton, QSlider, QTabWidget,
+                               QVBoxLayout, QWidget)
 
-from core.theme import (DEFAULT_THEME, GRADIENTS, OPACITIES, TOKENS,
-                        ist_farbe, ist_verlauf, liste_themes,
-                        theme_exportieren, theme_importieren, theme_laden,
-                        theme_loeschen, theme_speichern)
-from ui.qss_builder import app_qss_mit_theme
+from core.theme import (DEFAULT_THEME, GRADIENTS, OPACITIES, TOKENS, VORLAGEN,
+                        css_zu_qss_verlauf, ist_farbe, liste_themes,
+                        theme_aus_einstellungen, theme_exportieren, theme_importieren,
+                        theme_laden, theme_loeschen, theme_speichern, theme_vorlage)
+from ui.qss_builder import theme_anwenden
+from ui.responsive_forms import form_scroll
+from ui.flat_detail_tabs import ohne_register_trennlinie
+from ui.fensterglas import (STUFEN, fensterglas_modi, fensterglas_schluessel,
+                           glas_einstellungen, fensterglas_modus, fensterglas_stufe, unterstuetzt)
 
-_VERLAUFS_HINT = ("CSS-Verlauf, z. B.  linear-gradient(180deg, #101418, "
-                  "#2a3340)  oder  radial-gradient(circle, #333, #111). "
-                  "Leer = Flachfarbe.")
 
+class _Farbe(QWidget):
+    """Eingabe und Farbmuster stehen unabhängig von der Beschriftung zusammen."""
 
-class _FarbZeile(QWidget):
-    """Label + Farbfeld-Button + Hex-Eingabe in einer Zeile."""
-
-    def __init__(self, label, wert, hinweis="", parent=None):
-        super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.label = QLabel(label)
-        if hinweis:
-            self.label.setToolTip(hinweis)
-        lay.addWidget(self.label, 0)
+    def __init__(self, beschriftung, wert):
+        super().__init__()
+        zeile = QHBoxLayout(self)
+        zeile.setContentsMargins(0, 0, 0, 0)
+        zeile.setSpacing(6)
         self.btn = QPushButton()
-        self.btn.setFixedSize(34, 22)
-        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.setFixedSize(32, 24)
+        self.btn.setToolTip(f"{beschriftung}: Farbe wählen")
+        self.btn.setAccessibleName(self.btn.toolTip())
         self.btn.clicked.connect(self._farbe_waehlen)
-        lay.addWidget(self.btn, 0)
+        zeile.addWidget(self.btn)
         self.edit = QLineEdit(wert)
-        self.edit.setFixedWidth(120)
-        self.edit.textChanged.connect(self._text_geaendert)
-        lay.addWidget(self.edit, 0)
-        lay.addStretch(1)
-        self._farbe_setzen(wert, still=True)
+        self.edit.setMinimumWidth(80)
+        self.edit.setMaximumWidth(132)
+        self.edit.setPlaceholderText("#RRGGBB")
+        self.edit.textChanged.connect(self._muster)
+        zeile.addWidget(self.edit)
+        zeile.addStretch(1)
+        self._muster(wert)
 
-    def wert(self) -> str:
+    def wert(self):
         return self.edit.text().strip()
 
-    def _farbe_setzen(self, wert, still=False):
-        if ist_farbe(wert) and wert:
-            self.btn.setStyleSheet(
-                f"background: {wert}; border: 1px solid #555;"
-                "border-radius: 4px;")
-        else:
-            self.btn.setStyleSheet(
-                "background: transparent; border: 1px dashed #555;"
-                "border-radius: 4px;")
-        if not still:
-            self.edit.setText(wert)
-
-    def _text_geaendert(self, text):
-        self._farbe_setzen(text, still=True)
+    def _muster(self, wert):
+        wert = wert.strip()
+        farbe = QColor(wert)
+        qss = (f"background: {wert}; border: 1px solid palette(mid);"
+               if wert and ist_farbe(wert) and farbe.isValid()
+               else "background: transparent; border: 1px dashed palette(mid);")
+        qss += " border-radius: 4px;"
+        if self.btn.styleSheet() != qss:
+            self.btn.setStyleSheet(qss)
 
     def _farbe_waehlen(self):
-        aktuell = self.wert() or "#000000"
-        farbe = QColorDialog.getColor(QColor(aktuell), self,
-                                      "Farbe wählen")
+        farbe = QColorDialog.getColor(QColor(self.wert() or "#000000"), self, "Farbe wählen")
         if farbe.isValid():
             self.edit.setText(farbe.name())
 
 
 class DarstellungPanel(QWidget):
-    """Untertab 'Darstellung' in den Einstellungen."""
+    """Vorlagen auswählen oder Farben bearbeiten, ohne jeden Tastendruck neu zu stylen."""
+    VORSCHAU_PAUSE_MS = 260
 
     def __init__(self, app, owner=None):
         super().__init__()
-        self.app = app
-        self.owner = owner          # SettingsTab (hält self.settings)
-        self.theme = self._start_theme_laden()
+        self.app, self.owner = app, owner
+        self._laedt = False
+        self._vorlage = ""
+        self._vorschau_timer = QTimer(self)
+        self._vorschau_timer.setSingleShot(True)
+        self._vorschau_timer.setInterval(self.VORSCHAU_PAUSE_MS)
+        self._vorschau_timer.timeout.connect(self._live_anwenden)
         self._baue_ui()
-        self._werte_in_ui()
+        self._gespeicherten_stand_laden(anwenden=False)
 
-    # ------------------------------------------------------------ Daten
-    def _start_theme_laden(self) -> dict:
-        s = self.owner.settings if self.owner else {}
-        name = (s.get("theme_aktiv") or "").strip()
-        if name:
-            t = theme_laden(name)
-            if t:
-                return t
-        # Kein gespeichertes Theme: Werte aus den Basiseinstellungen
-        # übernehmen (falls dort historisch Farben gepflegt wurden)
-        t = dict(DEFAULT_THEME)
-        t["name"] = ""
-        return t
-
-    # -------------------------------------------------------------- UI
     def _baue_ui(self):
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(9, 8, 9, 8)
+        outer.setSpacing(8)
+        self.inhalt = QBoxLayout(QBoxLayout.LeftToRight)
+        self.inhalt.setSpacing(9)
+        outer.addLayout(self.inhalt, 1)
 
-        # ---- Themes: Liste + Aktionen ----
-        gb_th = self._gruppe("Themes")
-        row_th = QHBoxLayout()
+        self.themenblock = QGroupBox("Themes")
+        linke_spalte = QVBoxLayout(self.themenblock)
         self.lst_themes = QListWidget()
-        self.lst_themes.setMaximumHeight(110)
-        self.lst_themes.itemDoubleClicked.connect(
-            lambda *_: self._theme_aktivieren())
-        row_th.addWidget(self.lst_themes, 1)
-        col = QVBoxLayout()
-        b_aktiv = QPushButton("Aktivieren")
-        b_aktiv.clicked.connect(self._theme_aktivieren)
-        b_neu = QPushButton("Als neues Theme speichern…")
-        b_neu.clicked.connect(self._theme_speichern_unter)
-        b_ueber = QPushButton("Auswahl überschreiben")
-        b_ueber.clicked.connect(self._theme_überschreiben)
-        b_del = QPushButton("Löschen")
-        b_del.clicked.connect(self._theme_loeschen)
-        b_imp = QPushButton("Importieren…")
-        b_imp.clicked.connect(self._theme_importieren)
-        b_exp = QPushButton("Exportieren…")
-        b_exp.clicked.connect(self._theme_exportieren)
-        for b in (b_aktiv, b_neu, b_ueber, b_del, b_imp, b_exp):
-            col.addWidget(b)
-        col.addStretch()
-        row_th.addLayout(col)
-        gb_th.setLayout(row_th)
-        outer.addWidget(gb_th)
+        self.lst_themes.setMinimumHeight(72)
+        self.lst_themes.itemDoubleClicked.connect(lambda *_: self._theme_aktivieren())
+        self.lst_themes.currentItemChanged.connect(self._listenaktionen)
+        linke_spalte.addWidget(self.lst_themes, 1)
+        aktionen = QGridLayout()
+        aktionen.setSpacing(5)
+        for i, (attr, text, slot) in enumerate((
+                ("b_theme_vorschau", "Vorschau", self._theme_aktivieren),
+                ("b_kopie", "Kopie speichern …", self._theme_speichern_unter),
+                ("b_ueberschreiben", "Überschreiben", self._theme_überschreiben),
+                ("b_del", "Löschen", self._theme_loeschen),
+                ("b_import", "Importieren …", self._theme_importieren),
+                ("b_export", "Exportieren …", self._theme_exportieren))):
+            b = QPushButton(text)
+            b.setProperty("class", "secondary")
+            b.clicked.connect(slot)
+            setattr(self, attr, b)
+            aktionen.addWidget(b, i // 2, i % 2)
+        linke_spalte.addLayout(aktionen)
+        self.inhalt.addWidget(self.themenblock, 1)
 
-        # ---- Farben ----
-        gb_farben = self._gruppe("Farben")
-        grid = QGridLayout(gb_farben)
+        self.editor = QWidget()
+        rechts = QVBoxLayout(self.editor)
+        rechts.setContentsMargins(0, 0, 0, 0)
+        rechts.setSpacing(7)
+        self.e_name = QLineEdit()
+        self.e_name.setPlaceholderText("Name für ein eigenes Theme")
+        name = QFormLayout()
+        name.addRow("Theme-Name:", self.e_name)
+        rechts.addLayout(name)
+        self.tabs = QTabWidget()
+        ohne_register_trennlinie(self.tabs)
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.tabBar().setUsesScrollButtons(True)
+        rechts.addWidget(self.tabs, 1)
+        self.inhalt.addWidget(self.editor, 3)
+
+        def formular(titel):
+            seite = QWidget()
+            form = QFormLayout(seite)
+            form.setContentsMargins(4, 5, 5, 5)
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(8)
+            form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            self.tabs.addTab(form_scroll(seite, rahmen=False), titel)
+            return form
+
+        farben = formular("Farben")
         self.farb_zeilen = {}
-        for i, (key, label, default, hinweis) in enumerate(TOKENS):
-            zeile = _FarbZeile(label, default, hinweis)
-            zeile.edit.textChanged.connect(self._live_anwenden)
+        for key, label, default, hinweis in TOKENS:
+            zeile = _Farbe(label, default)
+            zeile.edit.textChanged.connect(self._vorschau_planen)
+            zeile.edit.setAccessibleName(label)
+            if hinweis:
+                zeile.edit.setToolTip(hinweis)
             self.farb_zeilen[key] = zeile
-            grid.addWidget(zeile, i // 2, (i % 2) * 2, 1, 1)
-        outer.addWidget(gb_farben)
+            farben.addRow(label + ":", zeile)
 
-        # ---- Verläufe ----
-        gb_grad = self._gruppe("Verläufe (CSS)")
-        v_grad = QVBoxLayout(gb_grad)
+        verlauf = formular("Verläufe")
         self.grad_edits = {}
         for key, label, hinweis in GRADIENTS:
-            v_grad.addWidget(QLabel(label + ":"))
             e = QLineEdit()
-            e.setPlaceholderText(_VERLAUFS_HINT)
-            e.textChanged.connect(self._live_anwenden)
+            e.setPlaceholderText("linear-gradient(180deg, #101418, #2a3340)")
+            e.setToolTip(hinweis + " Beispiel: " + e.placeholderText())
+            e.textChanged.connect(self._vorschau_planen)
             self.grad_edits[key] = e
-            v_grad.addWidget(e)
-        hint = QLabel(_VERLAUFS_HINT)
-        hint.setStyleSheet("color: #8a8a8a; font-size: 11px;")
-        hint.setWordWrap(True)
-        v_grad.addWidget(hint)
-        outer.addWidget(gb_grad)
+            verlauf.addRow(label + ":", e)
 
-        # ---- Transparenz ----
-        gb_op = self._gruppe("Transparenz")
-        v_op = QVBoxLayout(gb_op)
+        transparenz = formular("Transparenz")
+        self.fenstereffekt = QComboBox()
+        for kennung, titel in fensterglas_modi():
+            self.fenstereffekt.addItem(titel, kennung)
+            if kennung != "aus" and not unterstuetzt(kennung):
+                self.fenstereffekt.model().item(self.fenstereffekt.count() - 1).setEnabled(False)
+        self.fenstereffekt.setToolTip(
+            "Native Fensterunschärfe; unterstützt auf Windows und macOS. "
+            "Moduswechsel nach Neustart. Bei fehlender Unterstützung bleibt die Oberfläche deckend.")
+        self.glasinhalt = QComboBox()
+        for kennung, titel in STUFEN:
+            self.glasinhalt.addItem(titel, kennung)
+        self.glasinhalt.setToolTip(
+            "Hintergrund, Gruppen, Karten und Tabellen bleiben unterschiedlich stark getönt.")
+        self.b_fenstereffekt = QPushButton("Fenstereffekt speichern")
+        self.b_fenstereffekt.setProperty("class", "secondary")
+        self.b_fenstereffekt.clicked.connect(self._fenstereffekt_speichern)
+        self.fenstereffekt_status = QLabel()
+        self.fenstereffekt_status.setWordWrap(True)
+        self.fenstereffekt.currentIndexChanged.connect(self._fenstereffekt_status)
+        self.glasinhalt.currentIndexChanged.connect(self._fenstereffekt_status)
+        transparenz.addRow("Fenstereffekt:", self.fenstereffekt)
+        transparenz.addRow("Glas auf Inhaltsflächen:", self.glasinhalt)
+        transparenz.addRow("", self.b_fenstereffekt)
+        transparenz.addRow("", self.fenstereffekt_status)
         self.opacity_slider = {}
         for key, label, default, hinweis in OPACITIES:
-            row = QHBoxLayout()
-            lbl = QLabel(label)
-            lbl.setToolTip(hinweis)
-            row.addWidget(lbl, 0)
+            zeile = QWidget()
+            row = QHBoxLayout(zeile)
+            row.setContentsMargins(0, 0, 0, 0)
             slider = QSlider(Qt.Horizontal)
             slider.setRange(0, 100)
             slider.setValue(default)
-            slider.setFixedWidth(180)
-            slider.valueChanged.connect(self._live_anwenden)
-            wert_lbl = QLabel(str(default))
-            wert_lbl.setFixedWidth(34)
-            slider.valueChanged.connect(
-                lambda v, l=wert_lbl: l.setText(str(v)))
+            slider.setToolTip(hinweis)
+            slider.setAccessibleName(label)
+            slider.valueChanged.connect(self._vorschau_planen)
+            wert = QLabel(f"{default} %")
+            slider.valueChanged.connect(lambda v, w=wert: w.setText(f"{v} %"))
             self.opacity_slider[key] = slider
-            row.addWidget(slider, 0)
-            row.addWidget(wert_lbl, 0)
-            row.addStretch(1)
-            holder = QWidget()
-            holder.setLayout(row)
-            v_op.addWidget(holder)
-        outer.addWidget(gb_op)
+            row.addWidget(slider, 1)
+            row.addWidget(wert)
+            transparenz.addRow(label + ":", zeile)
 
-        # ---- Aktionen unten ----
-        row_a = QHBoxLayout()
-        b_aktivieren = QPushButton("Speichern & aktivieren")
-        b_aktivieren.clicked.connect(self._speichern_aktivieren)
-        b_zurück = QPushButton("Auf Standard zurücksetzen")
-        b_zurück.clicked.connect(self._auf_standard)
-        b_vorschau = QPushButton("Vorschau (ohne Speichern)")
-        b_vorschau.clicked.connect(self._live_anwenden)
-        row_a.addWidget(b_aktivieren)
-        row_a.addWidget(b_vorschau)
-        row_a.addWidget(b_zurück)
-        row_a.addStretch()
-        outer.addLayout(row_a)
-
-        self.hinweis = QLabel("")
-        self.hinweis.setStyleSheet("color: #8a8a8a;")
+        self.hinweis = QLabel()
         self.hinweis.setWordWrap(True)
+        self.hinweis.setProperty("uiStatus", "secondary")
+        self.hinweis.hide()
         outer.addWidget(self.hinweis)
-        outer.addStretch()
+        self.fuss = QBoxLayout(QBoxLayout.LeftToRight)
+        self.fuss.setSpacing(6)
+        self.b_verwerfen = QPushButton("Vorschau zurücknehmen")
+        self.b_verwerfen.setProperty("class", "secondary")
+        self.b_verwerfen.clicked.connect(self._gespeicherten_stand_laden)
+        self.b_aktivieren = QPushButton("Speichern & aktivieren")
+        self.b_aktivieren.clicked.connect(self._speichern_aktivieren)
+        self.fuss.addStretch(1)
+        self.fuss.addWidget(self.b_verwerfen)
+        self.fuss.addWidget(self.b_aktivieren)
+        outer.addLayout(self.fuss)
 
-        self._themes_auffrischen()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        schmal = event.size().width() < 710
+        self.inhalt.setDirection(QBoxLayout.TopToBottom if schmal else QBoxLayout.LeftToRight)
+        self.themenblock.setMaximumHeight(235 if schmal else 16777215)
+        self.fuss.setDirection(QBoxLayout.TopToBottom if event.size().width() < 390
+                               else QBoxLayout.LeftToRight)
 
-    def _gruppe(self, titel):
-        from PySide6.QtWidgets import QGroupBox
-        gb = QGroupBox(titel)
-        return gb
+    def _meld(self, text=""):
+        self.hinweis.setText(text)
+        self.hinweis.setVisible(bool(text))
 
-    # ------------------------------------------------- UI <-> Theme-Dict
-    def aktuelles_theme(self) -> dict:
-        t = copy.deepcopy(DEFAULT_THEME)
-        t["name"] = self.e_name.text().strip() if hasattr(
-            self, "e_name") else ""
-        for key, zeile in self.farb_zeilen.items():
-            t[key] = zeile.wert()
-        for key, e in self.grad_edits.items():
-            t[key] = e.text().strip()
-        for key, s in self.opacity_slider.items():
-            t[key] = s.value()
-        return t
+    def aktuelles_theme(self):
+        return {**DEFAULT_THEME, "name": self.e_name.text().strip(),
+                **{k: w.wert() for k, w in self.farb_zeilen.items()},
+                **{k: w.text().strip() for k, w in self.grad_edits.items()},
+                **{k: w.value() for k, w in self.opacity_slider.items()}}
 
-    def _werte_in_ui(self):
-        t = self.theme
-        # Theme-Name-Feld (falls noch nicht gebaut: nachholen)
-        if not hasattr(self, "e_name"):
-            gb = self._gruppe("Aktuelles Theme")
-            h = QHBoxLayout(gb)
-            h.addWidget(QLabel("Name:"))
-            self.e_name = QLineEdit(t.get("name") or "")
-            self.e_name.setPlaceholderText(
-                "Name für's Speichern (leer = Standard)")
-            h.addWidget(self.e_name, 1)
-            self.layout().insertWidget(0, gb)
-        self.e_name.setText(t.get("name") or "")
-        for key, zeile in self.farb_zeilen.items():
-            zeile.edit.setText(t.get(key) or "")
-        for key, e in self.grad_edits.items():
-            e.setText(t.get(key) or "")
-        for key, s in self.opacity_slider.items():
-            s.setValue(int(t.get(key) or 100))
+    def _werte_in_ui(self, t, vorlage=""):
+        self._vorschau_timer.stop()
+        self._laedt = True
+        self._vorlage = vorlage
+        try:
+            self.e_name.setText(t.get("name") or "")
+            for key, zeile in self.farb_zeilen.items():
+                zeile.edit.setText(t.get(key) or "")
+            for key, edit in self.grad_edits.items():
+                edit.setText(t.get(key) or "")
+            for key, slider in self.opacity_slider.items():
+                slider.setValue(int(t[key]))
+        finally:
+            self._laedt = False
 
-    # ------------------------------------------------------ Live-Logik
-    def _live_anwenden(self, *_):
-        """Sofort-Vorschau: QSS bauen und auf die App anwenden."""
-        t = self.aktuelles_theme()
-        fehler = self._validieren(t)
-        self.hinweis.setText(fehler or "")
-        if fehler:
-            return
-        qss = app_qss_mit_theme(t)
-        QApplication_instanz().setStyleSheet(qss)
+    def _vorschau_planen(self, *_):
+        if not self._laedt:
+            self._vorschau_timer.start()
 
-    def _validieren(self, t) -> str:
-        for key, _label, _default, _h in TOKENS:
+    @staticmethod
+    def _validieren(t):
+        for key, label, _default, _hilfe in TOKENS:
             if not ist_farbe(t.get(key)):
-                label = dict((k, l) for k, l, *_ in TOKENS)[key]
-                return f"Ungültige Farbe: {label} ({t.get(key)!r})"
-        for key, label, _h in GRADIENTS:
-            if not ist_verlauf(t.get(key)):
-                return (f"Ungültiger Verlauf: {label} – erwartet "
-                        "linear-gradient(...) oder radial-gradient(...)")
+                return f"Ungültige Farbe: {label}"
+        for key, label, _hilfe in GRADIENTS:
+            if t.get(key) and not css_zu_qss_verlauf(t[key]):
+                return f"Ungültiger Verlauf: {label}"
         return ""
 
-    # ------------------------------------------------------- Themes-UI
-    def _themes_auffrischen(self):
-        self.lst_themes.clear()
-        for name, _t in liste_themes():
-            item = QListWidgetItem(name)
-            self.lst_themes.addItem(item)
+    def _unveraenderte_vorlage(self, t):
+        if self._vorlage in VORLAGEN and t == theme_vorlage(self._vorlage):
+            return self._vorlage
+        return ""
 
-    def _gewaehltes_theme(self):
+    def _live_anwenden(self):
+        self._vorschau_timer.stop()
+        t = self.aktuelles_theme()
+        fehler = self._validieren(t)
+        self._meld(fehler)
+        if fehler:
+            return False
+        app = QApplication.instance()
+        if app is not None:
+            theme_anwenden(app, None if self._unveraenderte_vorlage(t) == "standard" else t)
+        return True
+
+    def _auswahl(self):
         item = self.lst_themes.currentItem()
-        return item.text() if item else None
+        return item.data(Qt.UserRole) if item else None
 
-    def _theme_aktivieren(self):
-        name = self._gewaehltes_theme()
-        if not name:
-            QMessageBox.information(self, "Darstellung",
-                                    "Bitte ein Theme aus der Liste wählen.")
-            return
-        t = theme_laden(name)
-        if not t:
-            return
-        self.theme = t
-        self._werte_in_ui()
-        self._live_anwenden()
+    def _listenaktionen(self, *_):
+        auswahl = self._auswahl()
+        self.b_theme_vorschau.setEnabled(bool(auswahl))
+        for b in (self.b_ueberschreiben, self.b_del):
+            b.setEnabled(bool(auswahl and auswahl[0] == "eigen"))
 
-    def _theme_name_erfragen(self, vorbelegung="") -> str:
-        from PySide6.QtWidgets import QInputDialog
-        name, ok = QInputDialog.getText(
-            self, "Theme speichern", "Name des Themes:",
-            text=vorbelegung)
-        if not ok:
-            return ""
-        return name.strip()
+    def _themes_auffrischen(self, auswahl=None):
+        self.lst_themes.clear()
+        for quelle, items in (("vorlage", ((k, name) for k, (name, _) in VORLAGEN.items())),
+                              ("eigen", ((name, name) for name, _ in liste_themes()))):
+            for kennung, titel in items:
+                item = QListWidgetItem(titel)
+                item.setData(Qt.UserRole, (quelle, kennung))
+                item.setToolTip("Mitgelieferte Vorlage" if quelle == "vorlage" else "Eigenes Theme")
+                self.lst_themes.addItem(item)
+                if (quelle, kennung) == auswahl:
+                    self.lst_themes.setCurrentItem(item)
+        self._listenaktionen()
 
-    def _theme_speichern_unter(self):
-        name = self._theme_name_erfragen(
-            self.e_name.text().strip() or "Mein Theme")
-        if not name:
-            return
-        t = self.aktuelles_theme()
-        t["name"] = name
-        fehler = self._validieren(t)
-        if fehler:
-            QMessageBox.warning(self, "Darstellung",
-                                "Theme nicht gespeichert:\n" + fehler)
-            return
-        theme_speichern(t)
-        self.e_name.setText(name)
-        self._themes_auffrischen()
-        self._liste_waehlen(name)
+    def _gespeicherten_stand_laden(self, _checked=False, *, anwenden=True):
+        from settings import load_settings
 
-    def _theme_überschreiben(self):
-        name = self._gewaehltes_theme()
-        if not name:
-            QMessageBox.information(self, "Darstellung",
-                                    "Bitte ein Theme in der Liste wählen.")
-            return
-        t = self.aktuelles_theme()
-        t["name"] = name
-        fehler = self._validieren(t)
-        if fehler:
-            QMessageBox.warning(self, "Darstellung",
-                                "Nicht gespeichert:\n" + fehler)
-            return
-        theme_speichern(t)
-        self.e_name.setText(name)
-        self._themes_auffrischen()
-        self._liste_waehlen(name)
+        einstellungen = load_settings(include_secrets=False)
+        self._gespeicherter_fenstereffekt, self._gespeicherte_glasstufe = glas_einstellungen(einstellungen)
+        self.fenstereffekt.setCurrentIndex(
+            self.fenstereffekt.findData(self._gespeicherter_fenstereffekt))
+        self.glasinhalt.setCurrentIndex(self.glasinhalt.findData(self._gespeicherte_glasstufe))
+        self._fenstereffekt_status()
+        t = theme_aus_einstellungen(einstellungen)
+        name = einstellungen.get("theme_aktiv") or ""
+        if name and t:
+            self._werte_in_ui(t)
+            self._themes_auffrischen(("eigen", name))
+        else:
+            kennung = einstellungen.get("theme_vorlage") or "standard"
+            if kennung not in VORLAGEN:
+                kennung = "standard"
+            self._werte_in_ui(theme_vorlage(kennung), kennung)
+            self._themes_auffrischen(("vorlage", kennung))
+        if anwenden:
+            self._live_anwenden()
 
-    def _liste_waehlen(self, name):
-        for i in range(self.lst_themes.count()):
-            if self.lst_themes.item(i).text() == name:
-                self.lst_themes.setCurrentRow(i)
-                return
+    def _fenstereffekt_status(self, *_):
+        modus = fensterglas_modus(self.fenstereffekt.currentData())
+        gespeichert = getattr(self, "_gespeicherter_fenstereffekt", "aus")
+        stufe = fensterglas_stufe(self.glasinhalt.currentData())
+        stufe_anders = stufe != getattr(self, "_gespeicherte_glasstufe", "ausgewogen")
+        self.glasinhalt.setEnabled(modus != "aus" and unterstuetzt(modus))
+        self.b_fenstereffekt.setEnabled(
+            (modus != gespeichert or (modus != "aus" and stufe_anders))
+            and (modus == "aus" or unterstuetzt(modus)))
+        if not unterstuetzt():
+            text = "Native Fenstereffekte sind auf diesem System nicht verfügbar."
+        elif modus != gespeichert:
+            text = "Wird nach dem Speichern beim nächsten Start geladen."
+        elif modus != "aus" and stufe_anders:
+            text = "Inhaltsstufe speichern. Bei bereits aktivem Glas gilt sie sofort."
+        else:
+            glas = getattr(self.app, "fensterglas", None)
+            if (glas.modus if glas else "aus") != gespeichert:
+                text = "Gespeichert. Beim nächsten Start wird der Fenstereffekt geändert."
+            elif glas and gespeichert != "aus":
+                text = ("Nativer Effekt aktiv." if glas.aktiv else
+                        "Nativer Effekt nicht aktiv. Die Oberfläche bleibt deckend.")
+            else:
+                text = "Native Fensterunschärfe mit gestuften Inhaltsflächen. Systemvorgaben werden berücksichtigt."
+        self.fenstereffekt_status.setText(text)
 
-    def _theme_loeschen(self):
-        name = self._gewaehltes_theme()
-        if not name:
-            return
-        if QMessageBox.question(
-                self, "Theme löschen",
-                f"Theme '{name}' wirklich löschen?") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        theme_loeschen(name)
-        self._themes_auffrischen()
-
-    def _theme_importieren(self):
-        pfad, _ = QFileDialog.getOpenFileName(
-            self, "Theme importieren", "",
-            "Theme-Dateien (*.json);;Alle Dateien (*)")
-        if not pfad:
+    def _fenstereffekt_speichern(self, _checked=False):
+        from settings import load_settings, save_settings
+        modus = fensterglas_modus(self.fenstereffekt.currentData())
+        if modus != "aus" and not unterstuetzt(modus):
             return
         try:
-            name, t = theme_importieren(pfad)
-        except (ValueError, OSError, json.JSONDecodeError) as exc:
-            QMessageBox.warning(self, "Import fehlgeschlagen", str(exc))
+            s = load_settings(include_secrets=False)
+            stufe = fensterglas_stufe(self.glasinhalt.currentData())
+            modus_key, stufe_key = fensterglas_schluessel()
+            s[modus_key] = modus
+            s[stufe_key] = stufe
+            save_settings(s)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._meld(f"Fenstereffekt nicht gespeichert: {exc}")
             return
-        self._themes_auffrischen()
-        self._liste_waehlen(name)
-        self.theme = t
-        self._werte_in_ui()
-        self._live_anwenden()
-        QMessageBox.information(
-            self, "Import",
-            f"Theme '{name}' importiert und als Vorschau aktiviert.\n"
-            "Mit 'Speichern & aktivieren' dauerhaft übernehmen.")
+        self._gespeicherter_fenstereffekt = modus
+        self._gespeicherte_glasstufe = stufe
+        glas = getattr(self.app, "fensterglas", None)
+        if glas is not None and glas.modus == modus:
+            glas.stufe_setzen(stufe)
+        if self.owner is not None and isinstance(getattr(self.owner, "settings", None), dict):
+            self.owner.settings.update({modus_key: modus, stufe_key: stufe})
+        self._fenstereffekt_status()
 
-    def _theme_exportieren(self):
-        pfad, _ = QFileDialog.getSaveFileName(
-            self, "Theme exportieren",
-            f"theme_{self.e_name.text().strip() or 'standard'}.json",
-            "Theme-Dateien (*.json)")
-        if not pfad:
+    def _theme_aktivieren(self):
+        auswahl = self._auswahl()
+        if not auswahl:
             return
-        ziel = theme_exportieren(self.aktuelles_theme(), pfad)
-        QMessageBox.information(self, "Export",
-                                f"Gespeichert unter:\n{ziel}")
+        quelle, kennung = auswahl
+        t = theme_vorlage(kennung) if quelle == "vorlage" else theme_laden(kennung)
+        if t:
+            self._werte_in_ui(t, kennung if quelle == "vorlage" else "")
+            self._live_anwenden()
 
-    # --------------------------------------------------- Persistenz/Standard
+    def _theme_name_erfragen(self, vorbelegung=""):
+        from PySide6.QtWidgets import QInputDialog
+
+        name, ok = QInputDialog.getText(self, "Theme speichern", "Name des Themes:",
+                                        text=vorbelegung)
+        return name.strip() if ok else ""
+
+    def _theme_schreiben(self, t, name, *, ueberschreiben=False):
+        from core import database
+        from core.theme import theme_pfad
+
+        fehler = self._validieren(t)
+        if fehler:
+            self._meld(fehler)
+            return False
+        if not ueberschreiben and database.json_exists(theme_pfad(name)):
+            if QMessageBox.question(self, "Theme überschreiben", f"„{name}“ ersetzen?",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
+        try:
+            theme_speichern({**t, "name": name})
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._meld(f"Theme nicht gespeichert: {exc}")
+            return False
+        return True
+
+    def _theme_speichern_unter(self):
+        name = self._theme_name_erfragen(self.e_name.text().strip() or "Mein Theme")
+        if name and self._theme_schreiben(self.aktuelles_theme(), name):
+            self._vorlage = ""
+            self.e_name.setText(name)
+            self._themes_auffrischen(("eigen", name))
+            self._meld(f"„{name}“ gespeichert. Noch nicht aktiviert.")
+
+    def _theme_überschreiben(self):
+        auswahl = self._auswahl()
+        if auswahl and auswahl[0] == "eigen":
+            name = auswahl[1]
+            if self._theme_schreiben(self.aktuelles_theme(), name):
+                self._vorlage = ""
+                self.e_name.setText(name)
+                self._themes_auffrischen(auswahl)
+                self._live_anwenden()
+                self._meld(f"„{name}“ gespeichert.")
+
+    def _persistieren(self, name, kennung):
+        from settings import load_settings, save_settings
+
+        s = load_settings(include_secrets=False)
+        if s.get("theme_aktiv") != name or s.get("theme_vorlage") != kennung:
+            s.update(theme_aktiv=name, theme_vorlage=kennung)
+            save_settings(s)
+        if self.owner is not None and isinstance(getattr(self.owner, "settings", None), dict):
+            self.owner.settings.update(theme_aktiv=name, theme_vorlage=kennung)
+
     def _speichern_aktivieren(self):
         t = self.aktuelles_theme()
         fehler = self._validieren(t)
         if fehler:
-            QMessageBox.warning(self, "Darstellung",
-                                "Bitte zuerst korrigieren:\n" + fehler)
+            self._meld(fehler)
             return
-        name = t["name"]
-        if not name:
-            QMessageBox.warning(
-                self, "Darstellung",
-                "Bitte dem Theme einen Namen geben, bevor es "
-                "aktiviert wird.")
-            return
-        theme_speichern(t)
-        # settings.json aktualisieren - Basis ist IMMER die frisch
-        # geladene Datei, NICHT owner.settings: Ein veraltetes/partielles
-        # In-Memory-Dict würde sonst ALLE übrigen Einstellungen
-        # (Ribbon-Konfiguration, Modul-Schalter, ...) beim Speichern
-        # unwiderruflich löschen.
+        vorlage = self._unveraenderte_vorlage(t)
+        name = "" if vorlage else t["name"]
+        if not vorlage:
+            if not name or (self._vorlage and name == theme_vorlage(self._vorlage)["name"]):
+                name = self._theme_name_erfragen(f"{name} (eigen)" if name else "Mein Theme")
+            if not name:
+                return
+            alt = theme_laden(name)
+            if alt != {**t, "name": name} and not self._theme_schreiben(
+                    t, name, ueberschreiben=bool(alt and self._auswahl() == ("eigen", name))):
+                return
         try:
-            from settings import load_settings, save_settings
-            s = load_settings()
-            s["theme_aktiv"] = name
-            save_settings(s)
-        except Exception:
-            pass
-        self._themes_auffrischen()
-        self._liste_waehlen(name)
+            self._persistieren(name, vorlage or "standard")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._meld(f"Theme nicht aktiviert: {exc}")
+            return
+        self.e_name.setText(name or t["name"])
+        self._vorlage = vorlage
+        self._themes_auffrischen(("vorlage", vorlage) if vorlage else ("eigen", name))
         self._live_anwenden()
-        QMessageBox.information(
-            self, "Darstellung",
-            f"Theme '{name}' gespeichert und aktiviert.")
+        self._meld(f"„{name or t['name']}“ ist aktiv.")
 
-    def _auf_standard(self):
-        self.theme = dict(DEFAULT_THEME)
-        self.theme["name"] = ""
-        self._werte_in_ui()
+    def _theme_loeschen(self):
+        auswahl = self._auswahl()
+        if not auswahl or auswahl[0] != "eigen":
+            return
+        name = auswahl[1]
+        if QMessageBox.question(self, "Theme löschen", f"„{name}“ wirklich löschen?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        from settings import load_settings
+
+        try:
+            aktiv = load_settings(include_secrets=False).get("theme_aktiv") == name
+            if aktiv:
+                self._persistieren("", "standard")
+            theme_loeschen(name)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._meld(f"Theme konnte nicht gelöscht werden: {exc}")
+            return
+        if aktiv:
+            self._gespeicherten_stand_laden()
+        else:
+            self._themes_auffrischen()
+        self._meld(f"„{name}“ gelöscht.")
+
+    def _theme_importieren(self):
+        pfad, _ = QFileDialog.getOpenFileName(self, "Theme importieren", "", "Theme-Dateien (*.json)")
+        if not pfad:
+            return
+        try:
+            try:
+                name, t = theme_importieren(pfad, ueberschreiben=False)
+            except FileExistsError as exc:
+                if QMessageBox.question(self, "Theme überschreiben", f"„{exc}“ ersetzen?",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+                name, t = theme_importieren(pfad)
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            self._meld(f"Import fehlgeschlagen: {exc}")
+            return
+        self._themes_auffrischen(("eigen", name))
+        self._werte_in_ui(t)
         self._live_anwenden()
+        self._meld(f"„{name}“ importiert, noch nicht aktiviert.")
 
-
-def QApplication_instanz():
-    from PySide6.QtWidgets import QApplication
-    return QApplication.instance()
+    def _theme_exportieren(self):
+        t = self.aktuelles_theme()
+        fehler = self._validieren(t)
+        if fehler:
+            self._meld(fehler)
+            return
+        pfad, _ = QFileDialog.getSaveFileName(
+            self, "Theme exportieren", f"theme_{t['name'] or 'standard'}.json", "Theme-Dateien (*.json)")
+        if not pfad:
+            return
+        try:
+            theme_exportieren(t, pfad)
+        except (OSError, ValueError) as exc:
+            self._meld(f"Export fehlgeschlagen: {exc}")
+            return
+        self._meld("Theme exportiert.")

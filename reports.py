@@ -18,9 +18,10 @@ Windows-/macOS-kompatibel.
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from collections import defaultdict
+from html import escape
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtCore import QEvent, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QFrame, QFileDialog, QMessageBox, QScrollArea, QSizePolicy,
@@ -117,9 +118,10 @@ class BarChartWidget(QWidget):
             bh = max(3, (value / vmax) * (bottom - 12))
             x = slot * i + (slot - bar_w) / 2
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(color))
+            p.setBrush(self.palette().color(QPalette.ColorRole.Link)
+                       if color == ACCENT else QColor(color))
             p.drawRoundedRect(QRectF(x, bottom - bh, bar_w, bh), 3, 3)
-            p.setPen(QColor(TEXT_DIM))
+            p.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
             p.drawText(QRectF(slot * i, bottom + 2, slot, 14),
                        Qt.AlignHCenter | Qt.AlignTop, label)
         p.end()
@@ -148,7 +150,8 @@ class DonutWidget(QWidget):
         for _label, value, color in self._slices:
             span = int(360 * 16 * value / total)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(color))
+            p.setBrush(self.palette().color(QPalette.ColorRole.Link)
+                       if color == ACCENT else QColor(color))
             p.drawPie(rect, start, -span)
             start -= span
         p.end()  # volle Pie-Flaeche (wie Prototyp, ohne Donut-Loch)
@@ -162,6 +165,7 @@ class ReportsTab(QWidget):
         super().__init__()
         self.app = app
         self._pill_buttons = {}
+        self._sichtbare_daten = None
         self._build_ui()
         # Reports-Daten erst laden, sobald dieser Tab benutzt wird.
         # Das explizite refresh() und eigenständige Instanzen bleiben gleich.
@@ -230,7 +234,7 @@ class ReportsTab(QWidget):
         self.donut_typ = DonutWidget()
         self.lbl_legende = QLabel("")
         self.lbl_legende.setStyleSheet(
-            "color: #d4d4d4; font-size: 12px; background: transparent;")
+            "color: palette(text); font-size: 12px; background: transparent;")
         self.lbl_legende.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.lbl_legende.setTextFormat(Qt.RichText)
         row = QHBoxLayout()
@@ -261,6 +265,7 @@ class ReportsTab(QWidget):
         self._panel_frames = [box_monat, box_typ, box_top,
                               box_faellig, box_lager, box_za]
         grid_host = QWidget()
+        grid_host.setObjectName("reportGlasInhalt")
         grid_host.setLayout(self.grid)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -320,13 +325,13 @@ class ReportsTab(QWidget):
         frame = QFrame()
         frame.setObjectName("dashPanel")
         frame.setStyleSheet(
-            "QFrame#dashPanel { background: #252526; border: 1px solid #3c3c3c;"
+            "QFrame#dashPanel { border: 1px solid palette(mid);"
             " border-radius: 8px; }")
         v = QVBoxLayout(frame)
         v.setContentsMargins(14, 12, 14, 12)
         v.setSpacing(8)
         t = QLabel(titel)
-        t.setStyleSheet("color: #ffffff; font-weight: 600; font-size: 13px;"
+        t.setStyleSheet("color: palette(window-text); font-weight: 600; font-size: 13px;"
                         " border: none; background: transparent;")
         v.addWidget(t)
         return frame
@@ -344,21 +349,24 @@ class ReportsTab(QWidget):
     def _card(self, titel, farbe):
         """KPI-Karte wie im Prototyp: Label oben, Mono-Wert darunter."""
         frame = QFrame()
+        frame.setObjectName("reportKpiCard")
+        if farbe == ACCENT:
+            farbe = "palette(link)"
         frame.setStyleSheet(
-            f"QFrame {{ background: #252526; border: 1px solid #3c3c3c;"
+            f"QFrame#reportKpiCard {{ border: 1px solid palette(mid);"
             f" border-top: 3px solid {farbe}; border-radius: 6px; }}")
         v = QVBoxLayout(frame)
         v.setContentsMargins(14, 12, 14, 12)
         v.setSpacing(4)
         t = QLabel(titel)
-        t.setStyleSheet("color: #8a8a8a; font-size: 10px; border: none;"
+        t.setStyleSheet("color: palette(placeholder-text); font-size: 10px; border: none;"
                         " background: transparent;")
         val = QLabel("–")
         f = QFont("Consolas")
         f.setPointSize(15)
         f.setBold(True)
         val.setFont(f)
-        val.setStyleSheet("color: #d4d4d4; border: none;"
+        val.setStyleSheet("color: palette(text); border: none;"
                           " background: transparent;")
         v.addWidget(t)
         v.addWidget(val)
@@ -487,6 +495,16 @@ class ReportsTab(QWidget):
         if not hasattr(self, "card_umsatz"):
             return
         daten = self._berichtsdaten(datetime.now().date(), self._aktive_periode())
+        self._sichtbare_daten = daten
+        self._daten_anzeigen(daten)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and getattr(self, "_sichtbare_daten", None):
+            # Bereits berechnete Werte neu zeichnen, ohne das Archiv neu zu laden.
+            self._daten_anzeigen(self._sichtbare_daten)
+
+    def _daten_anzeigen(self, daten):
         self.card_umsatz["value"].setText(_fmt_eur(daten.umsatz))
         self.card_gewinn["value"].setText(_fmt_eur(daten.gewinn))
         self.card_offen["value"].setText(_fmt_eur(daten.offen))
@@ -502,12 +520,13 @@ class ReportsTab(QWidget):
             if betrag:
                 anteil = (betrag / total * 100) if total else 0
                 slices.append((name, betrag, PIE_COLORS[name]))
+                farbe = (self.palette().color(QPalette.ColorRole.Link).name()
+                         if PIE_COLORS[name] == ACCENT else PIE_COLORS[name])
                 legend.append(
-                    f"<span style='color:{PIE_COLORS[name]};font-size:13px;'"
+                    f"<span style='color:{farbe};font-size:13px;'"
                     f"'>■</span> {name} — {anteil:.0f}%")
         self.donut_typ.set_data(slices)
-        self.lbl_legende.setText("<br>".join(legend) if legend else
-                                 "<span style='color:#8a8a8a;'>Keine Belege im Zeitraum</span>")
+        self.lbl_legende.setText("<br>".join(legend) if legend else "Keine Belege im Zeitraum")
 
         self._fill_list(self.lbl_top,
                         [(name, _fmt_eur(wert[1]), "") for name, wert in daten.kunden])
@@ -543,22 +562,24 @@ class ReportsTab(QWidget):
             rows.append(("Trinkgeld (nicht im Umsatz)", _fmt_eur(daten.trinkgeld), TEXT_DIM))
         self._fill_list(self.lbl_zahlarten, rows)
 
-    @staticmethod
-    def _fill_list(lbl, rows):
+    def _fill_list(self, lbl, rows):
         """Fuellt ein Rich-Text-Label als zweispaltige Liste
         (Text links, Wert rechtsbuendig)."""
         if not rows:
-            lbl.setText("<span style='color:#8a8a8a;'>Keine Daten</span>")
+            lbl.setText("Keine Daten")
             return
+        gedimmt = self.palette().color(QPalette.ColorRole.PlaceholderText).name()
         html = ["<table width='100%' cellspacing='0' cellpadding='2'>"]
         for row in rows:
-            text = str(row[0])
-            wert = str(row[1])
-            farbe = row[2] if len(row) > 2 and row[2] else "#d4d4d4"
+            text, wert = (escape(str(wert)) for wert in row[:2])
+            farbe = row[2] if len(row) > 2 else None
+            if farbe == TEXT_DIM:
+                farbe = gedimmt
+            farbstil = f"color:{farbe}; " if farbe else ""
             html.append(
                 "<tr>"
-                f"<td style='color:#d4d4d4; padding:4px 0;'>{text}</td>"
-                f"<td align='right' style='color:{farbe}; padding:4px 0;'>"
+                f"<td style='padding:4px 0;'>{text}</td>"
+                f"<td align='right' style='{farbstil}padding:4px 0;'>"
                 f"{wert}</td>"
                 "</tr>")
         html.append("</table>")

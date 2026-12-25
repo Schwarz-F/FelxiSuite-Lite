@@ -167,7 +167,7 @@ class Bibliothek:
             spec = json.load(fh)
         return {"meta": copy.deepcopy(m), "revision": rev, "spec": spec}
 
-    def anlegen(self, name, dokumenttyp="", unternehmen="", spec=None, eigentuemer=""):
+    def anlegen(self, name, dokumenttyp="", unternehmen="", spec=None, eigentuemer="", *, builtin_key=""):
         name = str(name).strip()
         if not name or len(name) > 160:
             raise VorlagenFehler("Bitte einen Vorlagennamen bis 160 Zeichen angeben.")
@@ -179,6 +179,12 @@ class Bibliothek:
                 "status": "Entwurf", "archiviert": False}
         with _lock(self.root):
             catalog = self._catalog()
+            if builtin_key:
+                aktiv = next((entry for entry in catalog["vorlagen"].values()
+                              if entry.get("builtin_key") == builtin_key and not entry.get("archiviert")), None)
+                if aktiv is not None:
+                    return copy.deepcopy(aktiv)
+                meta["builtin_key"] = str(builtin_key)
             _write_atomic(self._spec_path(ident, 1), spec)
             catalog["vorlagen"][ident] = meta
             _write_atomic(self.root / "katalog.json", catalog)

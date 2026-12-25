@@ -11,11 +11,14 @@ class ComboWheelGuard(QObject):
     def eventFilter(self, watched, event):
         if event.type() != QEvent.Wheel:
             return False
-        # Qt schickt das Rad sowohl an geschlossene Combos als auch an
-        # Viewports der ausklappbaren Listen. Beides muss abgefangen werden.
+        # Geschlossene Combos ändern bei einem Scrollen nicht den Wert.
+        # Die offene Liste muss dagegen normal mit dem Rad scrollen.
         candidate = watched
         while candidate is not None:
             if isinstance(candidate, QComboBox):
+                view = candidate.view()
+                if view.isVisible() and (watched is view or view.isAncestorOf(watched)):
+                    return False
                 event.accept()
                 return True
             candidate = candidate.parent() if hasattr(candidate, 'parent') else None

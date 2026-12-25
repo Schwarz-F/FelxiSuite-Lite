@@ -15,6 +15,15 @@ class DokumentVorschauMixin:
     """Wiederverwendbare Vorschau-Methoden fuer den Belegeditor."""
 
     def _render_pdf_preview(self):
+        if getattr(self, "_reiseplanungs_host", None) is not None:
+            self._reiseplanungs_host._reisevertrag_preview()
+            return
+        if getattr(self, "_vertragsmodus", False):
+            if self._reisevertragsmodus:
+                self._reisevertrag_preview()
+            else:
+                self._vertrags_preview()
+            return
         if getattr(self, "_embedded_designer", False):
             from ui.embedded_designer import sync_designer
             sync_designer(self)
@@ -112,6 +121,7 @@ class DokumentVorschauMixin:
         # Vorschau geladen wurde. Sonst bleibt nach einem QtPdf-Fehler
         # die Signatur als Cache-Treffer bestehen und die Vorschau leer.
         vorher = getattr(self, "_tmp_preview_pdf", None)
+        self._preview_anhaenge_fehler=False
         if getattr(self, "_pdf_doc", None) is not None:
             try:
                 if getattr(self, '_pdf_raster', False):
@@ -150,7 +160,7 @@ class DokumentVorschauMixin:
             self.preview.setPlainText(
                 f"[reportlab-Vorschau: {os.path.basename(pdf)}]")
         self._tmp_preview_pdf = pdf
-        self._preview_reportlab_signature = signature
+        self._preview_reportlab_signature = (None if getattr(self,"_preview_anhaenge_fehler",False) else signature)
         # Alte Vorschaudatei nicht anhäufen
         if vorher and vorher != pdf and os.path.isfile(vorher):
             try:
@@ -162,15 +172,17 @@ class DokumentVorschauMixin:
         """Mehrseitige Vorschau mit Anlagen; Basis-PDF/Word-Cache unverändert."""
         eintraege = (self.anhaenge_editor.eintraege()
                      if hasattr(self, "anhaenge_editor") else [])
-        if not eintraege:
+        from services.dokument_anhaenge import pdf_mit_anhaengen, pdf_anlagen
+        self._preview_anhaenge_fehler=False
+        if not pdf_anlagen(eintraege):
             return basis_pdf
-        from services.dokument_anhaenge import pdf_mit_anhaengen
         try:
             neu = pdf_mit_anhaengen(basis_pdf, eintraege)
         except Exception as exc:
+            self._preview_anhaenge_fehler=True
             bar = getattr(self.app, "statusBar", lambda: None)()
             if bar is not None:
-                bar.showMessage(f"Anlagenvorschau: {exc}", 8000)
+                bar.showMessage(f"Anlagenvorschau unvollständig: {exc}", 8000)
             return basis_pdf
         alt = getattr(self, "_preview_anhang_pdf", None)
         self._preview_anhang_pdf = neu
@@ -190,6 +202,8 @@ class DokumentVorschauMixin:
         """Die gegebene (vom Dispatcher gebaute) DOCX im Hintergrund
         nach PDF konvertieren und in die Vorschau laden. Rückgabe
         False, wenn kein Konverter verfügbar ist."""
+        if getattr(self, "_vertragsmodus", False):
+            return False
         import tempfile
         from services.docx2pdf import konvertierer_art, _cache_pfad
         # Auch ohne Word oder LibreOffice darf die PDF-Vorschau auf macOS
@@ -347,6 +361,8 @@ class DokumentVorschauMixin:
             self.preview.setPlainText(f"(Vorschau-Fehler: {exc})")
 
     def _toggle_bon_preview(self):
+        if not (self.cfg or {}).get("bon_druck", True):
+            return
         show = not self.bon_preview.isVisible()
         self.bon_preview.setVisible(show)
         self.btn_bon_prev.setText(("▾ " if show else "▸ ") + "Bon-Vorschau")
@@ -414,7 +430,21 @@ class DokumentVorschauMixin:
                     pass
                 setattr(self, name, None)
 
+    def _reiseplanungs_stand(self):
+        from copy import deepcopy
+        return deepcopy((self._formular_werte(), self._formular_datensaetze(), self._empfaenger(),
+                         self._items_final(), self._zahlung(), self.anhaenge_editor.eintraege(),
+                         self.e_nummer.text(), self.e_betreff.text(), self.t_bemerkung.toPlainText()))
+
     def _update_preview(self):
+        planungs_host = getattr(self, "_reiseplanungs_host", None)
+        if planungs_host is not None:
+            self._dirty = self._reiseplanungs_stand() != self._reiseplanungs_formstand
+            if planungs_host._reisevertragsmodus:
+                planungs_host._prev_timer.start(300)
+            return
+        if getattr(self, "_vertragsmodus", False):
+            return
         if (getattr(self, "cfg", None) or {}).get("bon_only"):
             self._update_bon_preview()
             return

@@ -13,10 +13,13 @@ class ProfilBelegt(RuntimeError):
 
 
 @contextmanager
-def profilsperre(profil, *, exklusiv=False):
+def profilsperre(profil, *, exklusiv=False, existing_only=False):
     pfad = Path(profil).resolve()
-    pfad.mkdir(parents=True, exist_ok=True)
-    with (pfad / DATEINAME).open("a+b") as sperre:
+    if not existing_only:
+        pfad.mkdir(parents=True, exist_ok=True)
+    # A migration taking an existing lock must never create a new source
+    # file, even if the original lock disappears between check and open.
+    with (pfad / DATEINAME).open("r+b" if existing_only else "a+b") as sperre:
         if os.name == "nt":
             import ctypes
             from ctypes import wintypes

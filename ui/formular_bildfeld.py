@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel, QPushButton, QFileDi
 class BildFeld(QWidget):
     changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, hover_aktionen=False):
         super().__init__(parent)
         self._value = ''
         self._preview_size = (120, 50)
@@ -23,8 +23,23 @@ class BildFeld(QWidget):
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumWidth(90)
         self.preview.setFixedHeight(54)
-        self.preview.setStyleSheet('QLabel {border:1px solid #444; border-radius:5px;}')
+        self.preview.setStyleSheet('QLabel {border:1px solid palette(mid); border-radius:5px; background:palette(base);}')
         row.addWidget(self.preview, 1)
+        self.bild_aktionen = None
+        if hover_aktionen:
+            from ui.bild_aktionen import BildAktionen
+            from ui.placeholder_images import set_placeholder
+            row.removeWidget(self.preview)
+            self._preview_size = (90, 90)
+            self.preview.setFixedSize(96, 96)
+            set_placeholder(self.preview)
+            self.bild_aktionen = BildAktionen(self.preview, self._waehlen, lambda: self.setText(''),
+                                               titel='Hotelfoto')
+            self.waehlen, self.entfernen = self.bild_aktionen.stift, self.bild_aktionen.kreuz
+            self.entfernen.setEnabled(False)
+            row.addWidget(self.bild_aktionen)
+            row.addStretch(1)
+            return
         self.waehlen = QPushButton('Bild wählen …')
         self.waehlen.clicked.connect(self._waehlen)
         row.addWidget(self.waehlen)
@@ -51,14 +66,23 @@ class BildFeld(QWidget):
         if pix.isNull():
             self.preview.setPixmap(QPixmap())
             self.preview.setText('Kein Bild')
+            if self.bild_aktionen is not None:
+                from ui.placeholder_images import set_placeholder
+                set_placeholder(self.preview)
         else:
             self.preview.setText('')
             self.preview.setPixmap(pix.scaled(*self._preview_size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        if self.bild_aktionen is not None:
+            self.entfernen.setEnabled(bool(value))
         self.changed.emit()
 
     def setPreviewSize(self, width, height):
         self._preview_size = (width, height)
-        self.preview.setFixedHeight(height + 6)
+        if self.bild_aktionen is not None:
+            self.preview.setFixedSize(width + 6, height + 6)
+            self.bild_aktionen.setFixedSize(self.preview.size())
+        else:
+            self.preview.setFixedHeight(height + 6)
         from PySide6.QtCore import QSignalBlocker
         with QSignalBlocker(self):
             self.setText(self._value)

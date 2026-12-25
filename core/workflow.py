@@ -32,6 +32,8 @@ import os
 import json
 
 from core import storage as _storage
+from core.beleg_hierarchie import auftragskinder, firmenindex, gleiche_firma
+from math import isfinite
 
 _DESIGN_KEY = "workflows"
 
@@ -75,7 +77,7 @@ def _voll(cfg):
         for key in d:
             wert = cfg.get(key)
             if key == "quittung_bei_zahlung":
-                d[key] = bool(wert)
+                if isinstance(wert, bool):d[key] = wert
             elif isinstance(wert, list):
                 d[key] = [str(t) for t in wert if str(t).strip()]
     return d
@@ -102,7 +104,7 @@ def workflow_fuer(auftragsart):
     wf = dict(basis)
     for key, wert in spez.items():
         if key == "quittung_bei_zahlung":
-            wf[key] = bool(wert)
+            if isinstance(wert,bool):wf[key] = wert
         elif isinstance(wert, list):
             wf[key] = [str(t) for t in wert if str(t).strip()]
     return wf
@@ -110,7 +112,10 @@ def workflow_fuer(auftragsart):
 
 def auto_dokumente(auftragsart):
     """Beim Erstellen/Abschließen automatisch erzeugte Dokumenttypen."""
-    return list(workflow_fuer(auftragsart)["auto_dokumente"])
+    from core.doktypen import load_doktypen
+    typen = load_doktypen()
+    return [name for name in workflow_fuer(auftragsart)["auto_dokumente"]
+            if typen.get(name, {}).get("art") != "vertrag"]
 
 
 def save_workflow(auftragsart, workflow):
@@ -154,43 +159,88 @@ def workflow_kette(typ):
     return kette
 
 
+def _aktiv(rec):
+    return not (rec.get("entwurf") or rec.get("historische_fassung")
+                or rec.get("status") in ("entwurf", "storniert", "abgebrochen"))
+
+
+def aktive_auftragskinder(bestellung, records, index=None):
+    return [r for r in auftragskinder(bestellung, records, index) if _aktiv(r)]
+
+
+def _nummernfolge(rec, records, referenzfeld, typ, index=None):
+    nummer = rec.get("rechnungsnummer")
+    if not nummer:
+        return []
+    if index is None:
+        index = firmenindex()
+    return [r for r in records if r.get("typ") == typ and _aktiv(r)
+            and r.get(referenzfeld) == nummer and gleiche_firma(rec, r, index)]
+
+
+def freie_rechnungsgrundlagen(bestellung, records, workflow):
+    index = firmenindex()
+    mutter = [r for r in aktive_auftragskinder(bestellung, records, index)
+              if r.get("typ") in workflow["rechnung_auf"]]
+    return [r for r in mutter
+            if not _nummernfolge(r, records, "rechnung_fuer", "Rechnung", index)]
+
+
+def _betrag(wert):
+    try:
+        zahl = float(wert or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return zahl if isfinite(zahl) else 0.0
+
+
+def quittungs_restbetrag(rechnung, records, index=None):
+    """Nur verbuchte, noch nicht quittierte Zahlungen; niemals Restschuld."""
+    from core.beleg_regeln import ist_eingang
+    from core.sammelrechnung import ist_sammelbeleg,historische_sammelbindung
+    if (ist_sammelbeleg(rechnung) or historische_sammelbindung(rechnung,records,index) or rechnung.get("typ") not in ("Rechnung","Anforderung") or not _aktiv(rechnung)
+            or ist_eingang(rechnung) or not rechnung.get("rechnungsnummer")):
+        return 0.0
+    quittungen = _nummernfolge(rechnung, records, "quittung_fuer", "Quittung", index)
+    bezahlt = max(0.0, _betrag(rechnung.get("bezahlter_betrag")))
+    quittiert = sum(max(0.0, _betrag(r.get("gesamtbetrag"))) for r in quittungen)
+    return max(0.0, round(bezahlt - quittiert, 2))
+
+
 def schritte_fuer_bestellung(rec, workflows=None):
-    """Workflow-Schritte eines Auftrags (Bestellung): Auto-Dokumente,
-    LS/LN nach Positionarten, Rechnung (nur mit Mutterdokument),
-    Quittung (falls konfiguriert). Rückgabe: Liste von Dicts:
-    {typ, beschreibung, erstellt: bool, moeglich: bool, aktion}."""
-    nr = rec.get("rechnungsnummer", "")
-    alle = [r for r in (workflows if workflows is not None else [])
-            if r.get("bestellnr") == nr and r.get("status") != "storniert"]
+    """Nur mögliche, noch fehlende Schritte der mandantengleichen Belegkette."""
+    if not _aktiv(rec):
+        return []
+    records = list(workflows or [])
+    index = firmenindex()
+    alle = aktive_auftragskinder(rec, records, index)
     typen_vorhanden = {r.get("typ") for r in alle}
     wf = workflow_fuer(rec.get("auftragsart") or "Bestellung")
 
     schritte = []
-    # 1) Automatisch erzeugte Dokumente
-    for t in wf["auto_dokumente"]:
+    for t in auto_dokumente(rec.get("auftragsart") or "Bestellung"):
         schritte.append({"typ": t, "automatisch": True,
                          "erstellt": t in typen_vorhanden, "moeglich": True,
                          "aktion": None})
-    # 2) LS/LN je nach Positionen des Auftrags
     teile = aufteilen_nach_art(rec.get("items") or [])
     for t, pos in teile.items():
+        if t not in wf["rechnung_auf"]:
+            continue
         schritte.append({"typ": t,
                          "beschreibung": f"{len(pos)} Position(en)",
                          "erstellt": t in typen_vorhanden, "moeglich": True,
                          "aktion": "erstellen"})
-    # 3) Rechnung (nur wenn zulässiges Mutterdokument existiert)
-    mutter_da = bool(typen_vorhanden & set(wf["rechnung_auf"])) \
-        or any(r.get("rechnung_fuer") for r in alle)
     rechnungen = [r for r in alle if r.get("typ") == "Rechnung"]
+    frei = freie_rechnungsgrundlagen(rec, records, wf)
     schritte.append({"typ": "Rechnung",
-                     "erstellt": bool(rechnungen),
-                     "moeglich": mutter_da,
+                     "erstellt": bool(rechnungen) and not frei,
+                     "moeglich": bool(frei),
                      "aktion": "erstellen"})
-    # 4) Quittung (nur wenn konfiguriert)
     if wf["quittung_bei_zahlung"]:
-        bezahlt = [r for r in alle if r.get("typ") == "Quittung"]
-        schritte.append({"typ": "Quittung", "erstellt": bool(bezahlt),
-                         "moeglich": bool(rechnungen), "aktion": "erstellen"})
+        offen = any(quittungs_restbetrag(r, records, index)>0 for r in rechnungen)
+        schritte.append({"typ": "Quittung",
+                         "erstellt": "Quittung" in typen_vorhanden and not offen,
+                         "moeglich": offen, "aktion": "erstellen"})
     return schritte
 
 
@@ -203,6 +253,8 @@ def workflow_schritte(rec, alle_belege=None):
     typ = rec.get("typ", "")
     belege = alle_belege if alle_belege is not None else []
 
+    if not _aktiv(rec):
+        return []
     if typ == "Bestellung":
         return schritte_fuer_bestellung(rec, belege)
 
@@ -220,11 +272,12 @@ def workflow_schritte(rec, alle_belege=None):
             return [{"typ": "Bestellung", "erstellt": False,
                      "moeglich": False, "aktion": None,
                      "beschreibung": "Angebot abgelehnt"}]
+        index = firmenindex()
+        bestnr = rec.get("bestellung_fuer")
         best = [r for r in belege
-                if r.get("rechnungsnummer")
-                == rec.get("bestellung_fuer", "")
-                and r.get("typ") == "Bestellung"
-                and r.get("status") != "storniert"]
+                if bestnr and r.get("rechnungsnummer") == bestnr
+                and r.get("typ") == "Bestellung" and _aktiv(r)
+                and gleiche_firma(rec, r, index)]
         return [{"typ": "Bestellung",
                  "beschreibung": (best[0].get("rechnungsnummer", "")
                                   if best else ""),
@@ -232,10 +285,7 @@ def workflow_schritte(rec, alle_belege=None):
                  "aktion": None if best else "erstellen"}]
 
     if typ in ("Lieferschein", "Leistungsnachweis"):
-        rechnungen = [r for r in belege
-                      if r.get("rechnung_fuer") == nr
-                      and r.get("typ") == "Rechnung"
-                      and r.get("status") != "storniert"]
+        rechnungen = _nummernfolge(rec, belege, "rechnung_fuer", "Rechnung")
         return [{"typ": "Rechnung",
                  "beschreibung": (rechnungen[0].get("rechnungsnummer", "")
                                   if rechnungen else ""),
@@ -249,22 +299,19 @@ def workflow_schritte(rec, alle_belege=None):
                              "erstellt": False, "moeglich": True,
                              "aktion": "bezahlt"})
         if typ == "Rechnung":
-            quittungen = [r for r in belege
-                          if r.get("quittung_fuer") == nr
-                          and r.get("typ") == "Quittung"]
-            zahlung_vorhanden = (rec.get("status") == "bezahlt"
-                                or float(rec.get("bezahlter_betrag") or 0) > 0)
+            quittungen = _nummernfolge(rec, belege, "quittung_fuer", "Quittung")
+            quittungsbetrag = quittungs_restbetrag(rec, belege)
             schritte.append({"typ": "Quittung",
-                             "erstellt": bool(quittungen),
-                             "moeglich": zahlung_vorhanden,
-                             "aktion": None if quittungen else "quittung"})
-            offene = max(0, float(rec.get("gesamtbetrag") or 0)
-                             - float(rec.get("bezahlter_betrag") or 0))
+                             "erstellt": bool(quittungen) and not quittungsbetrag,
+                             "moeglich": quittungsbetrag > 0,
+                             "aktion": "quittung" if quittungsbetrag else None})
+            offene = max(0, _betrag(rec.get("gesamtbetrag"))
+                             - _betrag(rec.get("bezahlter_betrag")))
             aktiv = [m for m in rec.get("mahnungen", [])
                      if m.get("status") != "storniert"]
             # Mahnung nur für offene, zahlungsfällige Rechnungen;
             # bereits bestehende Mahnstufen erscheinen als erledigt.
-            if offene > 0 and rec.get("status") != "storniert":
+            if offene > 0 and rec.get("status") not in ("storniert", "bezahlt"):
                 from datetime import datetime, date
                 due = None
                 try:
@@ -315,7 +362,7 @@ def aushang_typen_fuer(items, rechnung_auf=None):
     """Welche Aushang-Typen sind für die Positionen relevant? Liefert
     die durch die Positionen nahegelegten Typen, gefiltert auf die im
     Workflow erlaubten Mutterdokumente (rechnung_auf)."""
-    erlaubt = set(rechnung_auf) if rechnung_auf else \
+    erlaubt = set(rechnung_auf) if rechnung_auf is not None else \
         {"Lieferschein", "Leistungsnachweis"}
     teile = aufteilen_nach_art(items or [])
     return [t for t in ("Lieferschein", "Leistungsnachweis")

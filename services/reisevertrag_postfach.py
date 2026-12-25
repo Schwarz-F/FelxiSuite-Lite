@@ -13,7 +13,7 @@ from services.https_zertifikate import verifizierter_kontext
 _ABRUFLIMIT = 40
 
 
-def automatische_antworten_abrufen(datenprofil):
+def automatische_antworten_abrufen(datenprofil, aerion_quellen=None):
     if storage.data_dir() != datenprofil:
         return
     for profil in storage.load_profiles():
@@ -21,7 +21,11 @@ def automatische_antworten_abrufen(datenprofil):
             return
         if reisevertrag.postfach(profil).get('automatisch'):
             try:
-                antworten_abrufen(profil)
+                quelle = (aerion_quellen or {}).get(profil.get("profil_name"))
+                if quelle is None:
+                    antworten_abrufen(profil)
+                elif quelle is not False:
+                    antworten_abrufen(profil, transport=quelle)
             except (ValueError, RuntimeError, OSError, SQLiteError):
                 logging.getLogger(__name__).info('Automatischer IMAP-Abruf fehlgeschlagen')
 
@@ -44,9 +48,15 @@ def _ankunft(metadata):
         return None
 
 
-def antworten_abrufen(profil, *, imap_factory=imaplib.IMAP4_SSL):
+def antworten_abrufen(profil, *, imap_factory=imaplib.IMAP4_SSL, transport=None):
     datenprofil = storage.data_dir()
     konfig = reisevertrag.postfach(profil)
+    if transport is not None:
+        uidvalidity, antworten, weitere = transport(reisevertrag.imap_stand(profil))
+        if storage.data_dir() != datenprofil or reisevertrag.postfach(profil) != konfig:
+            raise RuntimeError("Das Datenprofil oder Postfach hat sich geändert.")
+        angenommen, ignoriert = reisevertrag.antworten_verbuchen(profil, konfig, uidvalidity, antworten)
+        return angenommen, ignoriert, weitere
     passwort = reisevertrag.postfach_passwort(profil) if konfig else ''
     if not konfig or not passwort:
         raise ValueError('Für dieses Unternehmen ist kein IMAP-Postfach mit Passwort eingerichtet.')

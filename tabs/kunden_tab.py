@@ -46,19 +46,55 @@ ANREDEN = ["", "Herr", "Frau", "Firma", "Divers"]
 from ui.literal_tabs import LiteralTabWidget as QTabWidget
 
 
+class _KundenStammBlock(QGroupBox):
+    """Logo und Felder bleiben auch in schmalen Dialogen im selben Block."""
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        from PySide6.QtWidgets import QBoxLayout
+        self.layout().setDirection(QBoxLayout.LeftToRight if event.size().width() >= 545
+                                   else QBoxLayout.BottomToTop)
+
+
+class _KundenKontaktSplit(QSplitter):
+    def resizeEvent(self, event):
+        richtung = Qt.Horizontal if event.size().width() >= 500 else Qt.Vertical
+        if richtung != self.orientation():
+            self.setOrientation(richtung)
+        super().resizeEvent(event)
+
+
+def _kunden_aktion(name, symbol, slot, *, gefahr=False):
+    from ui.shell import svg_icon
+    from ui.ribbon import ICONS
+    button = QPushButton()
+    button.setProperty("class", "danger" if gefahr else "secondary")
+    button.setFixedSize(32, 30)
+    button.setIcon(svg_icon(ICONS[symbol], "#dedede", 17))
+    button.setToolTip(name)
+    button.setAccessibleName(name)
+    button.clicked.connect(slot)
+    return button
+
+
 class KundenTab(QWidget):
-    def __init__(self, app):
+    def __init__(self, app, *, data_source=None):
         super().__init__()
         self.setMinimumSize(1, 1)
         self.app = app
+        self._data_source = data_source
+        self._server_source = data_source is not None
+        self._source_read_only = bool(self._server_source and data_source.read_only)
+        self._server_form_baseline = None
         self._mandat_datei = None
         self._original_name = None
         self._original_nr = None
         self._loaded_version = None
-        self.kunden_service = KundenService(session=getattr(app, "session", None))
+        self.kunden_service = (None if self._server_source else
+                               KundenService(session=getattr(app, "session", None)))
         self._kontakt_id = None
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 12, 14, 12)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(outer, oben=12, unten=12)
         outer.setSpacing(12)
 
         # ================= Werkzeugleiste =================
@@ -88,6 +124,7 @@ class KundenTab(QWidget):
         self._suche_label = QLabel("Kunden suchen:")
         tools.addWidget(self._suche_label)
         self.e_search = QLineEdit()
+        self.e_search.setProperty("glasSuchfeld", True)
         self.e_search.setMinimumWidth(110)
         self.e_search.setMaximumWidth(320)
         self.e_search.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -97,12 +134,14 @@ class KundenTab(QWidget):
         self._firma_label = QLabel("Unternehmen:")
         tools.addWidget(self._firma_label)
         self.firmen_filter = QComboBox()
+        self.firmen_filter.setProperty("glasSuchfeld", True)
         self.firmen_filter.setMinimumWidth(130)
         self.firmen_filter.setMaximumWidth(250)
         self.firmen_filter.setToolTip("Kunden nach zugeordnetem Unternehmen filtern")
         self.firmen_filter.currentIndexChanged.connect(self._firmenfilter_gewechselt)
         tools.addWidget(self.firmen_filter)
         self.archiv_filter = QComboBox()
+        self.archiv_filter.setProperty("glasSuchfeld", True)
         self.archiv_filter.addItem("Aktiv", "aktiv")
         self.archiv_filter.addItem("Archiviert", "archiv")
         self.archiv_filter.addItem("Alle Status", "alle")
@@ -153,9 +192,6 @@ class KundenTab(QWidget):
         # Fachliche Stammdatenregister bleiben zugänglich; die vom
         # Daten-Designer verwalteten Felder/Tabs richten sich nach dem Modus.
         self._typ_filter = "alle"
-        self.lbl_anzahl = QLabel("[0]")
-        self.lbl_anzahl.setStyleSheet("color:#8a8a8a;")
-        tools.addWidget(self.lbl_anzahl)
         outer.addLayout(tools)
 
         # ================= Tabelle + Details im Splitter =================
@@ -186,20 +222,23 @@ class KundenTab(QWidget):
         from ui.responsive_tables import dynamische_spalten
         dynamische_spalten(self.tree, mindestbreite=95)
         # Rechtsklick -> Spalten ein-/ausblenden (persistiert)
-        try:
-            from ui.spalten_wahl import installiere_spaltenwahl
-            installiere_spaltenwahl(
-                self.tree, "kunden.liste",
-                default_sichtbar=("Kundennummer", "Empfänger", "Ort",
-                                 "Unternehmen", "Übergreifend", "Status"))
-        except Exception:
-            pass
+        if self._server_source:
+            for i in range(self.tree.columnCount()):
+                self.tree.setColumnHidden(i, i not in (0,1,4,10,12))
+        else:
+            try:
+                from ui.spalten_wahl import installiere_spaltenwahl
+                installiere_spaltenwahl(
+                    self.tree, "kunden.liste",
+                    default_sichtbar=("Kundennummer", "Empfänger", "Ort",
+                                     "Unternehmen", "Übergreifend", "Status"))
+            except Exception:
+                pass
         # Mindesthöhe: bei kleinen Fenstern scrollt der umgebende
         # Scrollbereich, statt die Tabelle zusammenzudrücken.
         self.tree.setMinimumHeight(260)
         self.tree.itemSelectionChanged.connect(self._auswahl_geaendert)
         self.tree.viewport().installEventFilter(self)
-        self.tree.itemDoubleClicked.connect(lambda *_: self.load_selected())
         # Tastatur: Eingabe lädt den Kunden ins Formular, Entf löscht
         # (mit Bestätigung) - nur wenn der Baum den Fokus hat.
         from ui.context_menu import attach_keyboard_navigation
@@ -230,7 +269,7 @@ class KundenTab(QWidget):
         self.detail_host = detail_host
         details = QVBoxLayout(detail_host)
         details.setContentsMargins(6, 2, 8, 8)
-        details.setSpacing(8)
+        details.setSpacing(2)
         tab_row = QHBoxLayout()
         tab_row.setContentsMargins(0, 0, 0, 0)
         tab_row.setSpacing(8)
@@ -240,21 +279,27 @@ class KundenTab(QWidget):
         self.detail_tabs = QTabWidget()
         self.detail_tabs.setObjectName("segmented")
         self.detail_tabs.tabBar().setFixedHeight(0)
+        self.detail_tabs.tabBar().hide()
         ohne_register_trennlinie(self.detail_tabs)
         self.detail_tabs.currentChanged.connect(self._detail_tab_gewechselt)
         details.addWidget(self.detail_tabs, 1)
 
         # --- Kunde ---
-        gb_k = QGroupBox("Kunde")
-        fk = QFormLayout(gb_k)
+        gb_k = _KundenStammBlock("Kunde")
+        kunden_felder = QWidget(gb_k)
+        kunden_felder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        fk = QFormLayout(kunden_felder)
+        self._kunden_adressform = fk
         fk.setRowWrapPolicy(QFormLayout.WrapLongRows)
         fk.setHorizontalSpacing(12)
-        fk.setVerticalSpacing(7)
-        fk.setContentsMargins(12, 14, 12, 10)
+        from ui.responsive_forms import DETAIL_FELDABSTAND, detail_gruppentrenner
+        fk.setVerticalSpacing(DETAIL_FELDABSTAND)
+        fk.setContentsMargins(0, 0, 0, 0)
         self.e_kundennr = QLineEdit()
         self.e_kundennr.setReadOnly(True)
         self.e_kundennr.setFixedWidth(110)
         krow = QHBoxLayout()
+        krow.setSpacing(10)
         krow.addWidget(self.e_kundennr)
         self.typ_combo = QComboBox()
         self.typ_combo.addItems(["Privat", "Geschäft"])
@@ -262,13 +307,15 @@ class KundenTab(QWidget):
         krow.addStretch()
         fk.addRow("Kundennummer:", krow)
         self.e_unternehmen = QComboBox()
-        self.e_unternehmen.setMinimumWidth(220)
+        self.e_unternehmen.setMinimumWidth(0)
+        self.e_unternehmen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.e_unternehmen.setToolTip("Unternehmen auswählen oder 'Alle Unternehmen' für globale Sichtbarkeit")
         fk.addRow("Zugeordnet zu:", self.e_unternehmen)
 
         # USt-IdNr. (nur bei Geschäftskunden sichtbar)
         self.lbl_ustid = QLabel("USt-IdNr.:")
         urow = QHBoxLayout()
+        urow.setSpacing(8)
         self.e_ustid = QLineEdit()
         self.e_ustid.setPlaceholderText("z. B. DE123456789")
         self.b_ust = QPushButton("Prüfen")
@@ -279,6 +326,7 @@ class KundenTab(QWidget):
         fk.addRow(self.lbl_ustid, urow)
         self.typ_combo.currentTextChanged.connect(self._typ_changed)
 
+        detail_gruppentrenner(fk)
         self.e_name = QLineEdit()
         self.e_name2 = QLineEdit()
         self.e_name2.setPlaceholderText("Namenszusatz / 2. Zeile (optional)")
@@ -286,7 +334,11 @@ class KundenTab(QWidget):
         fk.addRow("", self.e_name2)
         self.e_strasse = QLineEdit()
         fk.addRow("Straße, Hausnummer:", self.e_strasse)
+        self.e_adresszusatz = QLineEdit()
+        self.e_adresszusatz.setPlaceholderText("z. B. Gebäude, Etage oder Postfachzusatz")
+        fk.addRow("Adresszusatz:", self.e_adresszusatz)
         prow = QHBoxLayout()
+        prow.setSpacing(8)
         self.e_plz = QLineEdit()
         self.e_plz.setFixedWidth(80)
         prow.addWidget(self.e_plz)
@@ -298,6 +350,7 @@ class KundenTab(QWidget):
         self.land_combo.setEditable(True)
         self.land_combo.addItems(LAENDER)
         fk.addRow("Land:", self.land_combo)
+        detail_gruppentrenner(fk)
         self.e_email = QLineEdit()
         self.e_email.setObjectName("kundenRechnungsEmail")
         self.e_email.setPlaceholderText("rechnungen@beispiel.de")
@@ -305,57 +358,100 @@ class KundenTab(QWidget):
         fk.addRow("E-Mail-Adresse:", self.e_email)
         self.e_telefon = QLineEdit()
         fk.addRow("Telefon:", self.e_telefon)
+        detail_gruppentrenner(fk)
         self.cb_lieferadresse = QCheckBox("Abweichende Lieferadresse")
         fk.addRow("", self.cb_lieferadresse)
+        self._lieferblock = QGroupBox("Lieferempfänger und Anschrift")
+        liefer = QFormLayout(self._lieferblock)
+        liefer.setContentsMargins(10, 10, 10, 8)
+        liefer.setHorizontalSpacing(12)
+        liefer.setVerticalSpacing(6)
+        liefer.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self._lieferfelder = {}
+        for key, label in (("anrede", "Anrede"), ("name", "Empfänger"), ("name2", "Namenszusatz"),
+                           ("strasse", "Straße, Hausnummer"), ("adresszusatz", "Adresszusatz"),
+                           ("plz", "PLZ"), ("ort", "Ort"), ("land", "Land")):
+            if key in ("anrede", "land"):
+                feld = QComboBox()
+                feld.setEditable(True)
+                feld.addItems(ANREDEN if key == "anrede" else ["", *LAENDER])
+                feld.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            else:
+                feld = QLineEdit()
+            feld.setAccessibleName("Lieferadresse: " + label)
+            self._lieferfelder[key] = feld
+            if key not in ("plz", "ort"):
+                liefer.addRow(label + ":", feld)
+            elif key == "ort":
+                zeile = QHBoxLayout()
+                zeile.setSpacing(8)
+                plz = self._lieferfelder["plz"]
+                plz.setMaximumWidth(80)
+                zeile.addWidget(plz)
+                ort_label = QLabel("Ort:")
+                ort_label.setBuddy(feld)
+                zeile.addWidget(ort_label)
+                zeile.addWidget(feld, 1)
+                liefer.addRow("PLZ:", zeile)
         self.e_lieferadresse = QPlainTextEdit()
-        self.e_lieferadresse.setPlaceholderText("Lieferanschrift, falls abweichend")
         self.e_lieferadresse.setMaximumHeight(70)
-        fk.addRow("Lieferanschrift:", self.e_lieferadresse)
-        self.cb_lieferadresse.toggled.connect(
-            lambda sichtbar: fk.setRowVisible(self.e_lieferadresse, sichtbar))
-        fk.setRowVisible(self.e_lieferadresse, False)
+        self.e_lieferadresse.setPlaceholderText("Vorhandener Freitext, falls noch nicht aufgeteilt")
+        liefer.addRow("Bisherige Anschrift:", self.e_lieferadresse)
+        self._lieferform = liefer
+        liefer.setRowVisible(self.e_lieferadresse, False)
+        fk.addRow(self._lieferblock)
+        self.cb_lieferadresse.toggled.connect(lambda sichtbar: fk.setRowVisible(self._lieferblock, sichtbar))
+        fk.setRowVisible(self._lieferblock, False)
         # Firmenlogo gehört zu den Stammdaten (statt als Fremdblock über
         # der Dateiliste zu stehen), nach dem Vorbild der Artikelverwaltung.
         stamm_page = QWidget()
         # Vertical root is required: user-defined fields attach below the
         # main form instead of becoming an accidental third horizontal pane.
         stamm_outer = QVBoxLayout(stamm_page)
-        stamm_outer.setContentsMargins(4, 4, 4, 4)
-        stamm_outer.setSpacing(6)
-        stamm_main = QWidget()
-        stamm_row = QHBoxLayout(stamm_main)
-        stamm_row.setContentsMargins(0, 0, 0, 0)
+        stamm_outer.setContentsMargins(0, 0, 0, 0)
+        stamm_outer.setSpacing(4)
+        from PySide6.QtWidgets import QBoxLayout
+        stamm_row = QBoxLayout(QBoxLayout.TopToBottom, gb_k)
+        stamm_row.setContentsMargins(10, 12, 10, 8)
         stamm_row.setSpacing(12)
         self.logo_vorschau = QLabel("")
         self.logo_vorschau.setObjectName("kundenLogoVorschau")
         self.logo_vorschau.setAlignment(Qt.AlignCenter)
         self.logo_vorschau.setFixedSize(136, 112)
         self.logo_vorschau.setStyleSheet(
-            "QLabel#kundenLogoVorschau { border: 1px dashed #555; "
-            "border-radius: 7px; background: #29292a; color: #9a9a9a; }")
+            "QLabel#kundenLogoVorschau { border: 1px dashed palette(mid); "
+            "border-radius: 7px; background: palette(base); color: palette(placeholder-text); }")
         self._logo_pfad = ""
         from ui.bild_aktionen import BildAktionen
         logo_host = BildAktionen(self.logo_vorschau, self.logo_waehlen,
                                  self.logo_entfernen, titel="Logo")
-        stamm_row.addWidget(logo_host, 0, Qt.AlignTop)
-        stamm_row.addWidget(gb_k, 1, Qt.AlignTop)
-        stamm_outer.addWidget(stamm_main)
+        stamm_row.addWidget(kunden_felder, 1)
+        stamm_row.addWidget(logo_host, 0, Qt.AlignTop | Qt.AlignRight)
+        if self._server_source:
+            logo_host.hide()
+            fk.setRowVisible(self.cb_lieferadresse, False)
+            fk.setRowVisible(self._lieferblock, False)
+            self.e_unternehmen.setEnabled(False)
+        stamm_outer.addWidget(gb_k)
         stamm_outer.addStretch(1)
         from ui.responsive_forms import form_scroll
-        self.detail_tabs.addTab(form_scroll(stamm_page), "Stammdaten")
+        self.detail_tabs.addTab(form_scroll(stamm_page, rahmen=False, detail=True), "Stammdaten")
 
         # Vorgänge direkt beim Kunden, statt nur im modalen Historie-Dialog.
         vorg_page = QWidget()
         vorg_layout = QVBoxLayout(vorg_page)
-        vorg_layout.setContentsMargins(2, 2, 2, 2)
+        vorg_layout.setContentsMargins(0, 0, 0, 0)
         vorg_layout.setSpacing(0)
         self.vorgaenge_tabelle = QTreeWidget()
+        self.vorgaenge_tabelle.setObjectName("kundenVorgaenge")
         self.vorgaenge_tabelle.setColumnCount(5)
         self.vorgaenge_tabelle.setHeaderLabels(
             ["Beleg-Nr.", "Typ", "Datum", "Betrag", "Status"])
         self.vorgaenge_tabelle.setRootIsDecorated(False)
         self.vorgaenge_tabelle.setAlternatingRowColors(True)
-        self.vorgaenge_tabelle.header().setSectionResizeMode(QHeaderView.Stretch)
+        for spalte in range(5):
+            self.vorgaenge_tabelle.header().setSectionResizeMode(
+                spalte, QHeaderView.Stretch if spalte == 1 else QHeaderView.ResizeToContents)
         self.vorgaenge_tabelle.itemDoubleClicked.connect(self._vorgang_vorschau)
         vorg_layout.addWidget(self.vorgaenge_tabelle, 1)
         self.detail_tabs.addTab(vorg_page, "Vorgänge")
@@ -364,6 +460,7 @@ class KundenTab(QWidget):
         # ausgelagert: alle primären Eingaben passen ohne Scrollen hinein.
         gb_billing = QGroupBox("Bank & SEPA")
         fbilling = QFormLayout(gb_billing)
+        fbilling.setRowWrapPolicy(QFormLayout.WrapLongRows)
         fbilling.setHorizontalSpacing(12)
         fbilling.setVerticalSpacing(9)
         self.cb_rechnung = QCheckBox("Kauf auf Rechnung erlaubt")
@@ -382,25 +479,15 @@ class KundenTab(QWidget):
         self.lbl_mandat.setStyleSheet("color:#8a8a8a;")
         mrow.addStretch()
         fbilling.addRow("SEPA:", mrow)
-        fbilling.addRow("Mandatsdatei:", self.lbl_mandat)
-        sepa_page = QWidget()
-        sepa_layout = QVBoxLayout(sepa_page)
-        sepa_layout.setContentsMargins(4, 4, 4, 4)
-        sepa_layout.setSpacing(8)
-        sepa_layout.addWidget(gb_billing)
-        sepa_buttons = QHBoxLayout()
-        b_mandat_upload = QPushButton("Unterschriebenes Mandat hinterlegen …")
-        b_mandat_upload.setProperty("class", "secondary")
-        b_mandat_upload.clicked.connect(self._pick_mandat)
-        sepa_buttons.addWidget(b_mandat_upload)
-        b_mandat_open = QPushButton("Mandat ansehen")
-        b_mandat_open.setProperty("class", "secondary")
-        b_mandat_open.clicked.connect(self._open_mandat)
-        sepa_buttons.addWidget(b_mandat_open)
-        sepa_buttons.addStretch(1)
-        sepa_layout.addLayout(sepa_buttons)
-        sepa_layout.addStretch(1)
-        self.detail_tabs.addTab(sepa_page, "Bank & SEPA")
+        mandatsdatei = QHBoxLayout()
+        mandatsdatei.setSpacing(6)
+        self.lbl_mandat.setWordWrap(True)
+        self.lbl_mandat.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        mandatsdatei.addWidget(self.lbl_mandat, 1)
+        mandatsdatei.addWidget(_kunden_aktion("Unterschriebenes Mandat hinterlegen …", "upload", self._pick_mandat))
+        mandatsdatei.addWidget(_kunden_aktion("Mandat ansehen", "eye", self._open_mandat))
+        fbilling.addRow("Mandatsdatei:", mandatsdatei)
+        self.detail_tabs.addTab(self._tab_with_group(gb_billing), "Bank & SEPA")
 
         gb_konditionen = QGroupBox("Konditionen")
         fcond = QFormLayout(gb_konditionen)
@@ -412,7 +499,8 @@ class KundenTab(QWidget):
         self.e_kreditlimit = QLineEdit("0,00 €")
         self.e_rabattgruppe = QLineEdit()
         self.e_preisliste = QLineEdit()
-        fcond.addRow("Kauf auf Rechnung:", self.cb_rechnung)
+        fcond.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        fcond.addRow(self.cb_rechnung)
         fcond.addRow("Zahlungsziel:", self.e_zahlungsziel)
         fcond.addRow("Skonto:", self.e_skonto)
         fcond.addRow("Kreditlimit:", self.e_kreditlimit)
@@ -424,7 +512,10 @@ class KundenTab(QWidget):
 
         # --- Ansprechpartner ---
         gb_c = QGroupBox("Ansprechpartner")
-        fc = QFormLayout(gb_c)
+        kontakt_bereich = QVBoxLayout(gb_c)
+        fc = QFormLayout()
+        fc.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        kontakt_bereich.addLayout(fc)
         arow = QHBoxLayout()
         self.anrede_combo = QComboBox()
         self.anrede_combo.addItems(ANREDEN)
@@ -435,33 +526,32 @@ class KundenTab(QWidget):
         fc.addRow("Ansprechpartner:", arow)
         contact_page = QWidget()
         contact_layout = QVBoxLayout(contact_page)
-        contact_layout.setContentsMargins(3, 3, 3, 3)
+        contact_layout.setContentsMargins(0, 0, 0, 0)
         contact_layout.setSpacing(6)
-        contact_layout.addWidget(gb_c)
+        contact_layout.addWidget(gb_c, 1)
         kontakt_bar = QHBoxLayout()
         self.kontakt_suche = QLineEdit()
+        self.kontakt_suche.setProperty("glasSuchfeld", True)
         self.kontakt_suche.setPlaceholderText("Ansprechpartner suchen …")
         self.kontakt_suche.setProperty("splitDetailIgnoreDirty", True)
         self.kontakt_suche.textChanged.connect(self._kontakte_anzeigen)
         kontakt_bar.addWidget(self.kontakt_suche, 1)
-        self.b_kontakt_neu = QPushButton("Neu")
-        self.b_kontakt_neu.clicked.connect(self.kontakt_neu)
+        self.b_kontakt_neu = _kunden_aktion("Ansprechpartner hinzufügen", "plus", self.kontakt_neu)
         kontakt_bar.addWidget(self.b_kontakt_neu)
-        self.b_kontakt_speichern = QPushButton("Speichern")
-        self.b_kontakt_speichern.clicked.connect(self.kontakt_speichern)
+        self.b_kontakt_speichern = _kunden_aktion("Ansprechpartner speichern", "save", self.kontakt_speichern)
         kontakt_bar.addWidget(self.b_kontakt_speichern)
-        self.b_kontakt_loeschen = QPushButton("Löschen")
-        self.b_kontakt_loeschen.setProperty("class", "danger")
-        self.b_kontakt_loeschen.clicked.connect(self.kontakt_loeschen)
+        self.b_kontakt_loeschen = _kunden_aktion("Ansprechpartner löschen", "trash", self.kontakt_loeschen, gefahr=True)
         kontakt_bar.addWidget(self.b_kontakt_loeschen)
-        contact_layout.addLayout(kontakt_bar)
-        contact_split = QSplitter(Qt.Horizontal)
+        kontakt_bereich.addLayout(kontakt_bar)
+        contact_split = _KundenKontaktSplit(Qt.Horizontal)
+        contact_split.setChildrenCollapsible(False)
         self.kontakt_liste = QListWidget()
         self.kontakt_liste.currentItemChanged.connect(self._kontakt_auswahl)
         contact_split.addWidget(self.kontakt_liste)
         kontakt_rechts = QWidget()
         kontakt_rechts_form = QVBoxLayout(kontakt_rechts)
         edit_form = QFormLayout()
+        edit_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.kontakt_name = QLineEdit()
         self.kontakt_name.setPlaceholderText("Vor- und Nachname")
         self.kontakt_position = QLineEdit()
@@ -480,7 +570,8 @@ class KundenTab(QWidget):
         contact_split.addWidget(kontakt_rechts)
         contact_split.setStretchFactor(0, 3)
         contact_split.setStretchFactor(1, 2)
-        contact_layout.addWidget(contact_split, 1)
+        kontakt_bereich.addWidget(contact_split, 1)
+        kontakt_bereich.setStretch(1, 1)
         self.ansprechpartner_tab_index = self.detail_tabs.addTab(contact_page, "Ansprechpartner")
 
         # --- Notiz ---
@@ -492,15 +583,15 @@ class KundenTab(QWidget):
         vn.addWidget(self.t_notiz)
         self.notiz_kategorie = QComboBox()
         self.notiz_kategorie.addItems(["Allgemein", "Vertrieb", "Service", "Buchhaltung", "Sonstiges"])
-        vn.addWidget(self.notiz_kategorie)
+        notiz_aktionen = QHBoxLayout()
+        notiz_aktionen.addWidget(self.notiz_kategorie, 1)
         self.notiz_historie = QTreeWidget()
         self.notiz_historie.setColumnCount(4)
         self.notiz_historie.setHeaderLabels(["Datum", "Benutzer", "Kategorie", "Notiz"])
         self.notiz_historie.header().setSectionResizeMode(QHeaderView.Stretch)
-        b_notiz_speichern = QPushButton("Notiz hinzufügen")
-        b_notiz_speichern.setProperty("class", "secondary")
-        b_notiz_speichern.clicked.connect(self.notiz_hinzufuegen)
-        vn.addWidget(b_notiz_speichern, 0, Qt.AlignRight)
+        b_notiz_speichern = _kunden_aktion("Notiz hinzufügen", "plus", self.notiz_hinzufuegen)
+        notiz_aktionen.addWidget(b_notiz_speichern)
+        vn.addLayout(notiz_aktionen)
         vn.addWidget(self.notiz_historie, 1)
         self._notiz_eintraege = []
         self.detail_tabs.addTab(self._tab_with_group(gb_n, expand=True), "Notizen")
@@ -510,16 +601,11 @@ class KundenTab(QWidget):
         vd = QVBoxLayout(gb_d)
         vd.setSpacing(7)
         datei_aktionen = QHBoxLayout()
-        self.b_datei_upload = QPushButton("Dokument hochladen …")
-        self.b_datei_upload.clicked.connect(self._datei_hinzufuegen)
+        self.b_datei_upload = _kunden_aktion("Dokument hochladen …", "upload", self._datei_hinzufuegen)
         datei_aktionen.addWidget(self.b_datei_upload)
-        self.b_datei_ansehen = QPushButton("Ansehen")
-        self.b_datei_ansehen.setProperty("class", "secondary")
-        self.b_datei_ansehen.clicked.connect(self._datei_oeffnen)
+        self.b_datei_ansehen = _kunden_aktion("Dokument ansehen", "eye", self._datei_oeffnen)
         datei_aktionen.addWidget(self.b_datei_ansehen)
-        self.b_datei_loeschen = QPushButton("Entfernen")
-        self.b_datei_loeschen.setProperty("class", "danger")
-        self.b_datei_loeschen.clicked.connect(self._datei_entfernen)
+        self.b_datei_loeschen = _kunden_aktion("Dokument entfernen", "trash", self._datei_entfernen, gefahr=True)
         datei_aktionen.addWidget(self.b_datei_loeschen)
         datei_aktionen.addStretch(1)
         vd.addLayout(datei_aktionen)
@@ -545,15 +631,16 @@ class KundenTab(QWidget):
         # Gemeinsames, konfigurierbares Feldsystem wie in Dokument-/Auftragsmasken.
         from ui.stammdaten_eigenschaften import EigenschaftenBereich
         # Eigene Felder werden fachlich in die bestehenden Tabs eingebettet.
-        self.eigenschaften = EigenschaftenBereich("kunden", self)
+        self.eigenschaften = EigenschaftenBereich("kunden", self, configuration_loader=self._properties)
         self.eigenschaften.einbetten(self.detail_tabs, "Stammdaten")
         firma_page = QWidget()
         firma_layout = QVBoxLayout(firma_page)
-        firma_layout.setContentsMargins(8, 8, 8, 8)
+        firma_layout.setContentsMargins(0, 0, 0, 0)
         firma_layout.addStretch()
         self.firmen_tab_index = self.detail_tabs.addTab(firma_page, "Firma")
-        self.firmen_eigenschaften = EigenschaftenBereich("firmen", self)
+        self.firmen_eigenschaften = EigenschaftenBereich("firmen", self, configuration_loader=self._properties)
         self.firmen_eigenschaften.einbetten(self.detail_tabs, "Firma")
+        self.detail_tabs.tabBar().hide()
         for index in range(self.detail_tabs.count()):
             self.tab_selector.addTab(self.detail_tabs.tabText(index))
         self._firmen_filter_fuellen()
@@ -591,12 +678,8 @@ class KundenTab(QWidget):
         # Die sichtbare Registerleiste ist der externe tab_selector; die
         # interne QTabWidget-Leiste hat Hoehe 0. Aktionen daher IN diese
         # Registerzeile setzen, statt darunter zu schweben.
-        tab_row.addWidget(self.detail_edit_mode.cancel_button)
-        tab_row.addWidget(self.detail_edit_mode.button)
         tab_row.addSpacing(14)  # Luft zur rechten Splitview-Fensterkante
         self.detail_edit_mode.tabwechsel_schuetzen(self.tab_selector)
-        self.detail_edit_mode.button.clicked.connect(self._aktualisiere_bearbeitungsaktionen)
-        self.detail_edit_mode.cancel_button.clicked.connect(self._aktualisiere_bearbeitungsaktionen)
         split.addWidget(detail_host)
         splitter_absichern(split)
         split.setStretchFactor(0, 11)
@@ -613,7 +696,12 @@ class KundenTab(QWidget):
         app.kunden_tree = self.tree                 # Kompatibilität
         app.refresh_kunden_view = self.refresh
         self.refresh()
-        self.neu()
+        if self._server_source:
+            self.detail_edit_mode.reset(bearbeitbar=False)
+            self.b_save_bottom.hide()
+            self.b_delete_bottom.hide()
+        else:
+            self.neu()
         self._panel_zu()
         self._filter_responsive_aktualisieren(self.width())
         self._splitter_responsive_aktualisieren(self.width())
@@ -650,10 +738,9 @@ class KundenTab(QWidget):
         self.archiv_filter.setVisible(not kompakt)
         self.ansicht_modus.hide()
         self.filter_menu_button.setVisible(kompakt)
-        self.layout().setContentsMargins(8 if kompakt else 14,
-                                         8 if kompakt else 12,
-                                         8 if kompakt else 14,
-                                         8 if kompakt else 12)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        vertikal = 8 if kompakt else 12
+        tabellen_seitenrand(self.layout(), oben=vertikal, unten=vertikal)
 
     def _filter_menu_aufbauen(self):
         """Filteraktionen aktualisieren, ohne die Untermenüs zu zerstören."""
@@ -678,7 +765,7 @@ class KundenTab(QWidget):
         """
         page = QWidget()
         column = QVBoxLayout(page)
-        column.setContentsMargins(3, 3, 3, 3)
+        column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(4)
         if expand:
             group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -688,7 +775,7 @@ class KundenTab(QWidget):
             column.addStretch(1)
         if not expand:
             from ui.responsive_forms import form_scroll
-            return form_scroll(page)
+            return form_scroll(page, rahmen=False, detail=True)
         return page
 
     def eventFilter(self, obj, event):
@@ -733,8 +820,8 @@ class KundenTab(QWidget):
         loeschen = offen and bool(self._original_nr)
         # Parent controls visibility; before a detached dialog is shown,
         # isVisible() is still false and must not hide its save button.
-        self.b_save_bottom.setVisible(True)
-        self.b_save_bottom.setEnabled(speichern and self.detail_edit_mode.editing)
+        self.b_save_bottom.setVisible(not self._source_read_only)
+        self.b_save_bottom.setEnabled(not self._source_read_only and speichern and self.detail_edit_mode.editing)
         # Nicht im Layout befindliche Widget-Referenzen sind ausschließlich
         # für Altaufrufer da und dürfen keine zusätzlichen Buttons erzeugen.
         self.b_save.hide()
@@ -746,6 +833,8 @@ class KundenTab(QWidget):
             fn()
 
     def duplizieren(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         """Ausgewählten Kunden als neuen Entwurf übernehmen."""
         if not self._original_nr:
             return
@@ -767,6 +856,7 @@ class KundenTab(QWidget):
         self.detail_edit_mode.reset()
         self.detail_edit_mode.set_editing(True)
         self.detail_tabs.setCurrentIndex(0)
+        self.detail_manager.oeffnen()
         self._aktualisiere_bearbeitungsaktionen()
 
     def suche_fokus(self):
@@ -804,8 +894,33 @@ class KundenTab(QWidget):
         if index >= 0 and self.tab_selector.currentIndex() != index:
             self.tab_selector.setCurrentIndex(index)
 
+    def set_server_customer_source(self,source):
+        if not self._server_source:raise RuntimeError("Not a server customer view")
+        self._data_source=source
+        self._source_read_only=source.read_only
+        self._server_form_baseline=None
+        self.detail_edit_mode.reset(bearbeitbar=False)
+        self._aktualisiere_bearbeitungsaktionen()
+
+    def _customers(self):
+        return self._data_source.customers() if self._data_source is not None else load_kunden()
+
+    def _profiles(self):
+        return self._data_source.profiles() if self._data_source is not None else load_profiles()
+
+    def _contacts(self):
+        return self._data_source.contacts() if self._data_source is not None else kontakt_store.laden()
+
+    def _properties(self, target):
+        if self._data_source is not None:
+            return self._data_source.properties(target)
+        from core.stammdaten_eigenschaften import laden
+        return laden(target)
+
     def _aktives_unternehmen(self):
         """Ausgewähltes Firmenprofil der Hauptnavigation, ohne DB-Neulesung."""
+        if self._data_source is not None:
+            return self._data_source.company()
         top = getattr(self.app, "tabs", None)
         auswahl = getattr(top, "company_pick", None)
         if auswahl is not None and auswahl.currentText().strip():
@@ -821,7 +936,7 @@ class KundenTab(QWidget):
                              ("Übergreifend geteilt", "geteilt"),
                              ("Ohne Zuordnung (Altbestand)", "unzugeordnet")):
             self.firmen_filter.addItem(title, value)
-        for profil in load_profiles():
+        for profil in self._profiles():
             name = kunden_scope.profilname(profil)
             if name:
                 self.firmen_filter.addItem(name, "firma:" + name)
@@ -859,12 +974,16 @@ class KundenTab(QWidget):
         self.refresh()
 
     def aktuellem_unternehmen_zuordnen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if not self.detail_host.isVisible():
             return
         self._unternehmen_vorbelegen()
 
 
     def archivieren_umschalten(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if not self._original_nr:
             return
         kunde, _fingerprint = self.kunden_service.repository.hole(self._original_nr)
@@ -888,7 +1007,7 @@ class KundenTab(QWidget):
         self.e_unternehmen.clear()
         self.e_unternehmen.addItem("Alle Unternehmen", "__ALLE__")
         profile = []
-        for profil in load_profiles():
+        for profil in self._profiles():
             name = kunden_scope.profilname(profil)
             if name:
                 profile.append(name)
@@ -905,6 +1024,7 @@ class KundenTab(QWidget):
         if idx >= 0:
             self.e_unternehmen.setCurrentIndex(idx)
         self.e_unternehmen.blockSignals(False)
+        if self._server_source:self.e_unternehmen.setEnabled(False)
 
     def _unternehmen_vorbelegen(self):
         self._unternehmen_felder_fuellen(self._aktives_unternehmen())
@@ -916,7 +1036,7 @@ class KundenTab(QWidget):
         if not hasattr(self, "kontakt_liste"):
             return
         nummer = self._kontakt_firma_nummer()
-        kontakte = [k for k in kontakt_store.laden()
+        kontakte = [k for k in self._contacts()
                     if str(k.get("firma_kundennr") or "").strip() == nummer]
         suche = self.kontakt_suche.text().strip().casefold()
         if suche:
@@ -948,7 +1068,7 @@ class KundenTab(QWidget):
     def _kontakt_auswahl(self, item, *_):
         if item is None:
             return
-        kontakt = next((x for x in kontakt_store.laden()
+        kontakt = next((x for x in self._contacts()
                         if x.get("id") == item.data(Qt.UserRole)), None)
         if kontakt is None:
             return
@@ -960,6 +1080,8 @@ class KundenTab(QWidget):
         self.kontakt_anrede.setCurrentText(kontakt.get("anrede", ""))
 
     def kontakt_neu_ribbon(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if self.typ_combo.currentText() != "Geschäft":
             QMessageBox.information(self, "Ansprechpartner",
                 "Dieser Bereich ist für Geschäftskunden vorgesehen.")
@@ -984,6 +1106,8 @@ class KundenTab(QWidget):
         self.kontakt_liste.blockSignals(False)
 
     def kontakt_speichern(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if not self._original_nr and not self.e_kundennr.text().strip():
             QMessageBox.information(self, "Kontakt", "Bitte zuerst den Kunden speichern.")
             return
@@ -991,7 +1115,7 @@ class KundenTab(QWidget):
         if not name:
             QMessageBox.warning(self, "Kontakt", "Bitte einen Kontaktnamen eingeben.")
             return
-        kontakte = kontakt_store.laden()
+        kontakte = self._contacts()
         original = next((x for x in kontakte if x.get("id") == self._kontakt_id), None)
         nummer = self._kontakt_firma_nummer()
         record = dict(original) if original else kontakt_store.neu(name, nummer)
@@ -1012,12 +1136,14 @@ class KundenTab(QWidget):
         self._kontakte_anzeigen()
 
     def kontakt_loeschen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if self._kontakt_id is None:
             return
         if QMessageBox.question(self, "Kontakt löschen",
                                 "Diesen Ansprechpartner wirklich entfernen?") != QMessageBox.Yes:
             return
-        kontakte = [x for x in kontakt_store.laden() if x.get("id") != self._kontakt_id]
+        kontakte = [x for x in self._contacts() if x.get("id") != self._kontakt_id]
         kontakt_store.speichern(kontakte)
         self.kontakt_neu()
         self._kontakte_anzeigen()
@@ -1031,7 +1157,7 @@ class KundenTab(QWidget):
         """
         from core.sichtbarkeitsregeln import registerregeln, sichtbar_wenn
         from core.stammdaten_eigenschaften import laden
-        cfg = laden('kunden')
+        cfg = self._properties('kunden')
         conditions = registerregeln(cfg, 'kunden')
         values = {'kundentyp': t}
         for attr, title in (('firmen_tab_index', 'Firma'),
@@ -1053,16 +1179,51 @@ class KundenTab(QWidget):
         self.lbl_ustid.setVisible(steuer_visible)
         self.e_ustid.setVisible(steuer_visible)
         self.b_ust.hide()  # Ribbon ist der einzige Aufrufweg
+        zusatz_cfg = (cfg.get('system_felder') or {}).get('adresszusatz') or {}
+        self._kunden_adressform.setRowVisible(
+            self.e_adresszusatz, sichtbar_wenn(zusatz_cfg.get('sichtbar_wenn'), values))
+        if self._server_source:
+            for i in range(1, self.detail_tabs.count()):
+                self.detail_tabs.setTabVisible(i, False)
+                self.tab_selector.setTabVisible(i, False)
 
     def _adresse_zeilen(self):
-        return adresszeilen(self.e_name2.text().strip(), self.e_strasse.text().strip(),
-                            self.e_plz.text().strip(), self.e_ort.text().strip(),
-                            self.land_combo.currentText().strip())
+        return self._postzeilen(self.e_name2.text(), self.e_strasse.text(),
+                                self.e_adresszusatz.text(), self.e_plz.text(),
+                                self.e_ort.text(), self.land_combo.currentText())
+
+    @staticmethod
+    def _postzeilen(name2, strasse, zusatz, plz, ort, land):
+        return adresszeilen(name2, strasse, plz, ort, land, adresszusatz=zusatz)
+
+    def _lieferdaten(self):
+        return {key: (feld.currentText() if isinstance(feld, QComboBox) else feld.text()).strip()
+                for key, feld in self._lieferfelder.items()}
+
+    def _lieferadresse_laden(self, kunde):
+        daten = kunde.get("lieferadresse_daten")
+        if not isinstance(daten, dict):
+            daten = {}
+        for key, feld in self._lieferfelder.items():
+            text = str(daten.get(key) or "")
+            if isinstance(feld, QComboBox):
+                feld.setCurrentText(text)
+            else:
+                feld.setText(text)
+        bisher = str(kunde.get("lieferadresse_alttext") or
+                     (kunde.get("lieferadresse") if not any(daten.values()) else "") or "")
+        self.e_lieferadresse.setPlainText(bisher)
+        self._lieferform.setRowVisible(self.e_lieferadresse, bool(bisher))
 
     def _form_kunde(self):
+        liefer = self._lieferdaten()
+        alttext = self.e_lieferadresse.toPlainText().strip()
+        lieferzeilen = [" ".join(liefer[key] for key in ("anrede", "name") if liefer[key])]
+        lieferzeilen += self._postzeilen(*(liefer[k] for k in ("name2", "strasse", "adresszusatz", "plz", "ort", "land")))
         return {"name": self.e_name.text().strip(),
                 "name2": self.e_name2.text().strip(),
                 "strasse": self.e_strasse.text().strip(),
+                "adresszusatz": self.e_adresszusatz.text().strip(),
                 "plz": self.e_plz.text().strip(),
                 "ort": self.e_ort.text().strip(),
                 "land": self.land_combo.currentText().strip(),
@@ -1086,7 +1247,9 @@ class KundenTab(QWidget):
                 "unternehmensuebergreifend": (self.e_unternehmen.currentData() == "__ALLE__"),
                 "archiviert": self._aktueller_archivstatus(),
                 "lieferadresse_abweichend": self.cb_lieferadresse.isChecked(),
-                "lieferadresse": self.e_lieferadresse.toPlainText().strip(),
+                "lieferadresse": "\n".join(filter(None, lieferzeilen)) or alttext,
+                "lieferadresse_daten": liefer,
+                "lieferadresse_alttext": alttext,
                 "iban": self.e_iban.text().strip(),
                 "bic": self.e_bic.text().strip(),
                 "bankname": self.e_bankname.text().strip(),
@@ -1119,11 +1282,12 @@ class KundenTab(QWidget):
             emp = r.get("empfaenger") or {}
             if emp.get("kundennr") != kundennr:
                 continue
-            betrag = r.get("gesamtbetrag") or 0
+            betrag = kunden_scope.numerisch(r.get("gesamtbetrag"), 0)
             item = QTreeWidgetItem([
                 str(r.get("rechnungsnummer") or r.get("bestellnr") or ""),
                 str(r.get("typ") or ""), str(r.get("datum") or ""),
-                str(betrag), str(r.get("status") or "")])
+                f"{float(betrag):.2f}".replace(".", ","), str(r.get("status") or "")])
+            item.setTextAlignment(3, Qt.AlignRight | Qt.AlignVCenter)
             item.setData(0, Qt.UserRole, r.get("id"))
             self.vorgaenge_tabelle.addTopLevelItem(item)
 
@@ -1146,6 +1310,8 @@ class KundenTab(QWidget):
                 str(entry.get("kategorie") or "Allgemein"), str(entry.get("text") or "")]))
 
     def notiz_hinzufuegen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         text = self.t_notiz.toPlainText().strip()
         if not text:
             return
@@ -1165,13 +1331,16 @@ class KundenTab(QWidget):
 
     # ====================================================== Aktionen
     def neu(self):
+        if self._source_read_only:
+            return False  # no local operation in a remote view
         self._original_nr = None
         self._original_name = None
         self._loaded_version = None
+        self._server_form_baseline = None
         self._archivstatus = False
         self._unternehmen_vorbelegen()
         self.cb_lieferadresse.setChecked(False)
-        self.e_lieferadresse.clear()
+        self._lieferadresse_laden({})
         self.e_iban.clear()
         self.e_bic.clear()
         self.e_mandatsreferenz.clear()
@@ -1184,7 +1353,7 @@ class KundenTab(QWidget):
         self._mandat_datei = None
         self.e_bankname.clear()
         for w in (self.e_kundennr, self.e_name, self.e_name2,
-                  self.e_strasse, self.e_plz, self.e_ort, self.e_ansprech,
+                  self.e_strasse, self.e_adresszusatz, self.e_plz, self.e_ort, self.e_ansprech,
                   self.e_email, self.e_telefon, self.e_ustid):
             w.clear()
         self.land_combo.setCurrentText("Deutschland")
@@ -1219,6 +1388,18 @@ class KundenTab(QWidget):
     clear_form = neu
 
     def save_kunde(self):
+        if self._source_read_only:
+            return False
+        if self._server_source:
+            if not self.app._shared_can_save():return False
+            values=self._form_kunde()
+            if self._original_nr:
+                if self._server_form_baseline is None:return False
+                # The API is a full replacement: unused UI defaults must not
+                # silently overwrite absent or unchanged server fields.
+                values={k:v for k,v in values.items() if self._server_form_baseline.get(k)!=v or k=="kundennr"}
+                if len(values)==1:return False
+            return self.app._save_shared_customer(values, self._original_nr, self._loaded_version)
         try:
             eigene_werte = self.eigenschaften.werte()
             firmenwerte = (self.firmen_eigenschaften.werte()
@@ -1233,7 +1414,7 @@ class KundenTab(QWidget):
         if not k["name"]:
             QMessageBox.information(self, "Kunde", "Bitte Empfänger-Namen eingeben.")
             return False
-        if not k["unternehmen_profil"] and not self._original_nr and load_profiles():
+        if not k["unternehmen_profil"] and not self._original_nr and self._profiles():
             QMessageBox.warning(self, "Unternehmenszuordnung",
                 "Bitte vor dem Anlegen ein Unternehmen auswählen.")
             return False
@@ -1263,6 +1444,8 @@ class KundenTab(QWidget):
         return True
 
     def delete_kunde(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         # Niemals mit dem Namen aus einem noch ungespeicherten Entwurf
         # einen fremden Datensatz löschen.
         name = self._original_name
@@ -1285,6 +1468,26 @@ class KundenTab(QWidget):
         self.neu()
         self.refresh()
 
+    def _kontakt_datensatz(self):
+        sel=self.tree.selectedItems()
+        if len(sel)!=1 or not sel[0].text(0):return None
+        nr=sel[0].text(0)
+        matches=[k for k in self._customers() if str(k.get("kundennr") or "")==nr]
+        return matches[0] if len(matches)==1 else None
+
+    def kontaktieren(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
+        from ui.stammdaten_kontakt import kontaktieren
+        return kontaktieren(self,self.app,self._kontakt_datensatz(),"kunden")
+
+    def kontaktierbar(self):
+        if self._server_source:
+            return False
+        from ui.stammdaten_kontakt import kontakt_scope
+        rec=self._kontakt_datensatz()
+        return bool(rec and kontakt_scope(self.app,rec,"kunden"))
+
     def _selected_kunde(self):
         """Ausgewählten Kunden als dict (oder None) – z. B. für globale
         Aktionen wie das SEPA-Mandat aus dem Ribbon."""
@@ -1292,7 +1495,7 @@ class KundenTab(QWidget):
         if not sel:
             return None
         nr = sel[0].text(0)
-        records = load_kunden()
+        records = self._customers()
         if nr:
             return next((k for k in records if k.get("kundennr") == nr), None)
         return next((k for k in records if k.get("name") == sel[0].text(1)), None)
@@ -1302,7 +1505,7 @@ class KundenTab(QWidget):
         if not sel:
             return
         nr = sel[0].text(0)
-        records = load_kunden()
+        records = self._customers()
         if nr:
             kunde = next((k for k in records if k.get("kundennr") == nr), None)
         else:
@@ -1311,12 +1514,12 @@ class KundenTab(QWidget):
             return
         self._original_name = kunde.get("name")
         self._original_nr = kunde.get("kundennr")
-        self._loaded_version = _digest(kunde)
+        self._loaded_version = (self._data_source.revision(self._original_nr) if self._server_source else _digest(kunde))
         self._archivstatus = bool(kunde.get("archiviert"))
         auswahl = "__ALLE__" if kunde.get("unternehmensuebergreifend") else (kunde.get("unternehmen_profil") or "")
         self._unternehmen_felder_fuellen(auswahl)
         self.cb_lieferadresse.setChecked(bool(kunde.get("lieferadresse_abweichend")))
-        self.e_lieferadresse.setPlainText(kunde.get("lieferadresse") or "")
+        self._lieferadresse_laden(kunde)
         for widget, key in ((self.e_iban, "iban"), (self.e_bic, "bic"),
                             (self.e_bankname, "bankname"),
                             (self.e_mandatsreferenz, "mandatsreferenz"),
@@ -1341,6 +1544,7 @@ class KundenTab(QWidget):
             adresse = adressfelder(kunde["adresse_zeilen"], kunde)
         self.e_name2.setText(adresse.get("name2", ""))
         self.e_strasse.setText(adresse.get("strasse", ""))
+        self.e_adresszusatz.setText(adresse.get("adresszusatz", ""))
         self.e_plz.setText(adresse.get("plz", ""))
         self.e_ort.setText(adresse.get("ort", ""))
         self.land_combo.setCurrentText(adresse.get("land", "Deutschland"))
@@ -1374,13 +1578,16 @@ class KundenTab(QWidget):
         self._panel_auf()
         self._vorgaenge_anzeigen()
 
-        self.detail_edit_mode.reset()
+        self.detail_edit_mode.reset(bearbeitbar=not self._source_read_only)
+        if self._server_source:self._server_form_baseline=self._form_kunde()
         self._aktualisiere_bearbeitungsaktionen()
 
     # ====================================================== USt-ID / Historie
 
 
     def _ustid_pruefen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         """Prüfung über die offizielle VIES-REST-API der EU-Kommission."""
         ustid = self.e_ustid.text().strip().replace(" ", "").upper()
         if len(ustid) < 4 or not ustid[:2].isalpha():
@@ -1410,6 +1617,8 @@ class KundenTab(QWidget):
                                 f"Prüfung nicht möglich (offline?):\n{exc}")
 
     def _historie(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         name = self.e_name.text().strip() or self._original_name
         nr = self.e_kundennr.text().strip()
         if not name and not nr:
@@ -1506,6 +1715,8 @@ class KundenTab(QWidget):
             set_placeholder(self.logo_vorschau, "kunden_placeholder.svg")
 
     def logo_waehlen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if not self.e_name.text().strip():
             QMessageBox.information(self, "Kundenlogo", "Bitte zuerst einen Kundennamen eingeben.")
             return
@@ -1523,6 +1734,8 @@ class KundenTab(QWidget):
         self._logo_anzeigen()
 
     def logo_entfernen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         # Datei bleibt als potentiell historisch referenzierter Anhang erhalten.
         self._logo_pfad = ""
         self._logo_anzeigen()
@@ -1533,6 +1746,8 @@ class KundenTab(QWidget):
         self.b_datei_loeschen.setEnabled(vorhanden)
 
     def _datei_hinzufuegen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if not self.e_name.text().strip():
             return QMessageBox.information(self, "Dateien",
                                            "Bitte zuerst Kunden anlegen/"
@@ -1565,6 +1780,8 @@ class KundenTab(QWidget):
         self._datei_aktionen_aktualisieren()
 
     def _datei_entfernen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         # Verknüpfung lösen, Datei nicht unwiderruflich vom Laufwerk
         # löschen (kann auch in alten Belegen referenziert sein).
         for it in self.datei_liste.selectedItems():
@@ -1572,6 +1789,8 @@ class KundenTab(QWidget):
         self._datei_aktionen_aktualisieren()
 
     def _datei_oeffnen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         sel = self.datei_liste.selectedItems()
         if not sel:
             return QMessageBox.information(self, "Dateien",
@@ -1584,6 +1803,8 @@ class KundenTab(QWidget):
 
     # ====================================================== Mandat
     def _pick_mandat(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         name = self.e_name.text().strip()
         if not name:
             return QMessageBox.information(self, "Mandat",
@@ -1602,14 +1823,18 @@ class KundenTab(QWidget):
         self.cb_sepa.setChecked(True)
 
     def _mandat_erstellen(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         self.app._create_sepa_mandat(self._form_kunde())
 
     def _open_mandat(self):
+        if self._server_source:
+            return False  # no local operation in a remote view
         if self._mandat_datei and os.path.exists(self._mandat_datei):
             mandat = os.path.normcase(os.path.realpath(self._mandat_datei))
             if any(k.get("kundennr") != self._original_nr and k.get("mandat_datei")
                    and os.path.normcase(os.path.realpath(k["mandat_datei"])) == mandat
-                   for k in load_kunden()):
+                   for k in self._customers()):
                 return QMessageBox.warning(self, "Mandat",
                     "Diese Mandatsdatei ist mehreren Kunden zugeordnet. "
                     "Bitte das Original prüfen und dem richtigen Kunden erneut zuordnen.")
@@ -1636,8 +1861,8 @@ class KundenTab(QWidget):
         archivfilter = self.archiv_filter.currentData() or "aktiv"
         from core import storage as _storage
         from ui.collection_snapshot import geladene_liste
-        kunden = geladene_liste(
-            self, '_kunden_such_snapshot', _storage.KUNDEN_PATH, load_kunden)
+        kunden = (self._customers() if self._data_source is not None else geladene_liste(
+            self, '_kunden_such_snapshot', _storage.KUNDEN_PATH, load_kunden))
         # Suchtexte nur bei aktiver Suche berechnen. Bei jedem Tastendruck
         # bleiben sie fuer denselben SQLite-Lesesnapshot wiederverwendbar.
         suchtexte = None
@@ -1676,5 +1901,4 @@ class KundenTab(QWidget):
         ersetze_baumzeilen(self.tree, items,
                            auswahl=keep_nr or keep_name or None,
                            auswahl_spalte=0 if keep_nr else 1)
-        self.lbl_anzahl.setText(f"[{len(items)}]")
         self._aktualisiere_bearbeitungsaktionen()

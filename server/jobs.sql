@@ -1,0 +1,35 @@
+-- Internal durable outbox. No client-facing generic command or provider payload.
+CREATE TABLE IF NOT EXISTS server_jobs (
+ tenant_id uuid NOT NULL,
+ company_id uuid NOT NULL,
+ id uuid NOT NULL,
+ kind text NOT NULL CHECK(kind IN ('local_integrity_check','simulated_external_effect')),
+ command_key text NOT NULL CHECK(length(command_key) BETWEEN 1 AND 160),
+ request_hash char(64) NOT NULL,
+ payload jsonb NOT NULL CHECK(jsonb_typeof(payload)='object'),
+ enqueued_by uuid NOT NULL,
+ state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','running','succeeded','failed','unknown')),
+ attempts integer NOT NULL DEFAULT 0 CHECK(attempts>=0),
+ max_attempts integer NOT NULL CHECK(max_attempts BETWEEN 1 AND 5 AND attempts<=max_attempts),
+ available_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ lease_owner uuid,
+ lease_token uuid,
+ lease_expires_at timestamptz,
+ effect_started boolean NOT NULL DEFAULT false,
+ result_hash char(64),
+ error_code text CHECK(error_code IN ('transient','permanent','lease_expired','attempts_exhausted','external_unknown')),
+ reconciled_by uuid,
+ reconciliation_hash char(64),
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(tenant_id,company_id,id),
+ UNIQUE(tenant_id,company_id,kind,command_key),
+ FOREIGN KEY(tenant_id,company_id) REFERENCES companies(tenant_id,id),
+ CHECK((state='running') = (lease_owner IS NOT NULL AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)),
+ CHECK(state='running' OR (lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL)),
+ CHECK(NOT effect_started OR kind='simulated_external_effect'),
+ CHECK(kind='local_integrity_check' OR max_attempts=1),
+ CHECK(state<>'unknown' OR effect_started)
+);
+CREATE INDEX IF NOT EXISTS server_jobs_ready ON server_jobs(tenant_id,company_id,available_at,created_at,id) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS server_jobs_expiring ON server_jobs(tenant_id,company_id,lease_expires_at,id) WHERE state='running';

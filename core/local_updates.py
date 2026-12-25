@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from core import github_updates as gh
+from core import github_updates as gh, update_retirement
 from core.update_signatur import manifest_verifizieren
 
 MANIFEST = "felxisuite-update.json"
@@ -110,6 +110,7 @@ def _manifest(archiv, *, pruefschluessel=None, basisversion=None):
                 raise ValueError("Unzulässiger Dateiname im Updatepaket")
         if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise ValueError("Ungültige SHA-256-Angabe im Manifest")
+    update_retirement.validate(daten.get("retired", {}), files, allowed=gh.allowed)
     return daten
 
 
@@ -177,12 +178,14 @@ def prepare(path, erwartet=None, *, installationsordner=None, basisversion=None,
         shutil.copy2(Path(__file__).with_name("update_worker.py"), work / "worker.py")
         shutil.copy2(Path(__file__).with_name("update_sicherung.py"), work / "update_sicherung.py")
         shutil.copy2(Path(__file__).with_name("update_signatur.py"), work / "update_signatur.py")
+        shutil.copy2(Path(__file__).with_name("update_retirement.py"), work / "update_retirement.py")
         shutil.copy2(Path(__file__).with_name("profilsperre.py"), work / "profilsperre.py")
         (work / "signed-manifest.json").write_text(json.dumps(daten), encoding="utf-8")
         plan = {
             "root": str(root), "data_dirs": sorted(set(profile)),
             "active_data_dir": profile[0] if profile else None, "journal_version": 1,
             "files": list(daten["files"]), "file_hashes": daten["files"],
+            "retired": daten.get("retired", {}),
             "pid": os.getpid() if programm_pid is None else programm_pid, "python": sys.executable,
             "version": daten["version"], "notes": daten.get("notes", ""),
             "archive": str(path), "archive_hash": archive_hash,

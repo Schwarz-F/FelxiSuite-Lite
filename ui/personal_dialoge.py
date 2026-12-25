@@ -9,8 +9,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QSpinBox,
     QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -313,12 +313,11 @@ class MitarbeiterFormDialog(QDialog):
         # eintragbaren DATEV-Vordruckfelder) – rollbar, damit es auch auf
         # kleinen Bildschirmen vollstaendig erreichbar bleibt (Design-
         # Richtlinie: hohe Formulare nie blind hoeher resize'n).
-        schieber = QScrollArea()
-        schieber.setWidgetResizable(True)
-        schieber.setFrameShape(QFrame.NoFrame)
+        from ui.responsive_forms import form_scroll
         schieber_innen = QWidget()
+        haupt.setContentsMargins(8, 8, 8, 0)
         schieber_innen.setLayout(haupt)
-        schieber.setWidget(schieber_innen)
+        schieber = form_scroll(schieber_innen, rahmen=False)
         # Sachlich gruppierte Personal-Registerkarten anstelle einer
         # einzigen, überlangen Stammdaten-Maske und eines Eigenschaften-Tabs.
         self.editor_tabs = QTabWidget()
@@ -350,7 +349,7 @@ class MitarbeiterFormDialog(QDialog):
 
         # ---- Formular (rechts) ----
         gb = QGroupBox("Persönliche Daten")
-        haupt.addWidget(gb, 1)
+        haupt.addWidget(gb, 1, Qt.AlignTop)
         form = QGridLayout(gb)
         form.setColumnMinimumWidth(1, 180)
         form.setColumnMinimumWidth(3, 180)
@@ -361,16 +360,17 @@ class MitarbeiterFormDialog(QDialog):
         def fachregister(titel, start, ende):
             page = QWidget()
             page_layout = QVBoxLayout(page)
-            page_layout.setContentsMargins(10, 10, 10, 10)
+            page_layout.setContentsMargins(8, 8, 8, 0)
             gruppe = QGroupBox(titel)
             g = QGridLayout(gruppe)
             g.setColumnStretch(1, 3)
             g.setColumnStretch(3, 3)
             g.setHorizontalSpacing(12)
-            g.setVerticalSpacing(9)
+            from ui.responsive_forms import DETAIL_FELDABSTAND
+            g.setVerticalSpacing(DETAIL_FELDABSTAND)
             page_layout.addWidget(gruppe)
             page_layout.addStretch()
-            self.editor_tabs.addTab(page, titel)
+            self.editor_tabs.addTab(form_scroll(page, rahmen=False, detail=True), titel)
             self._personal_formulare.append((start, ende, g))
             return g
 

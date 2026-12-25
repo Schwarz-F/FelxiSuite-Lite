@@ -5,9 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import re
 
-from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QPushButton, QLabel, QHBoxLayout, QComboBox, QCheckBox, QFileDialog, QInputDialog
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtWidgets import QLabel, QLineEdit, QFileDialog, QInputDialog
 
 _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='hotel-links')
 _MONEY_RE = re.compile(r'(\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,2})|\d+(?:,\d{1,2})?)\s*(EUR|€|USD|\$|GBP|CHF)?', re.I)
@@ -127,6 +126,11 @@ def _build_structured_values(values, selected_tariff, link=''):
     price_text = str(tariff.get('preis') or '')
     tariff_text = '\n'.join(filter(None, [tariff.get('name', ''), tariff.get('zimmer', ''), price_text, basis_text, tariff.get('bedingungen', '')]))
     all_text = '\n'.join(filter(None, [details, cond, offer, tariff_text]))
+    # On a multi-tariff page, only the explicitly selected tariff establishes
+    # its price, included services and conditions; general text may describe a
+    # different option. General hotel/date metadata remains available.
+    tarif_leistungen = tariff_text if tariff else all_text
+    preis_quelle = tariff_text if tariff else offer
     reisezeitraum = values.get('reisezeitraum') or {}
 
     anreise = _parse_date(reisezeitraum.get('reise.beginn') or '')
@@ -177,7 +181,7 @@ def _build_structured_values(values, selected_tariff, link=''):
                 preisbasis = basis_text or 'Angebotspreis'
         preis_status = 'Öffentlich ausgewiesener Tarif'
 
-    for line in offer.splitlines():
+    for line in preis_quelle.splitlines():
         if not gesamtpreis and _contains_any(line, 'gesamt', 'gesamtpreis', 'total', 'endpreis'):
             amount = _first_amount(line)
             if amount:
@@ -198,16 +202,21 @@ def _build_structured_values(values, selected_tariff, link=''):
                 preisbasis = preisbasis or 'Referenzpreis'
 
     if not waehrung:
-        found = _first_amount(offer) or _first_amount(details) or _first_amount(cond)
+        found = (_first_amount(tariff_text) if tariff else
+                 _first_amount(offer) or _first_amount(details) or _first_amount(cond))
         if found:
             waehrung = found[1]
 
-    breakfast_yes = _contains_phrase(all_text, ('frühstück', 'breakfast included', 'boardcode=bb'), ('ohne frühstück', 'breakfast not included', 'frühstück nicht'))
-    breakfast_no = _contains_any(all_text, 'ohne frühstück', 'breakfast not included', 'frühstück nicht')
+    breakfast_yes = _contains_phrase(tarif_leistungen, ('frühstück', 'breakfast included', 'boardcode=bb'), ('ohne frühstück', 'breakfast not included', 'frühstück nicht'))
+    breakfast_no = _contains_any(tarif_leistungen, 'ohne frühstück', 'breakfast not included', 'frühstück nicht')
     breakfast = bool(breakfast_yes and not breakfast_no)
+
+    from core.reise_stornofrist import stornofrist
+    frist = stornofrist(tariff.get('bedingungen') if tariff else "\n".join((cond, offer)))
 
     structured = {
         'anbieter': _extract_anbieter(values, link),
+        'stornierbar_bis': frist,
         'name': values.get('name', ''),
         'adresse': '',
         'zimmer': tariff.get('zimmer', ''),
@@ -222,25 +231,26 @@ def _build_structured_values(values, selected_tariff, link=''):
         'referenzpreis': referenzpreis,
         'gesamtpreis': gesamtpreis,
         'waehrung': waehrung,
-        'steuern_gebuehren': 'inklusive' if _contains_any(all_text, 'inkl. steuern', 'inklusive steuern', 'inkl. gebühren', 'inklusive gebühren') else '',
+        'steuern_gebuehren': ('zusätzliche Gebühren/Steuern prüfen' if _contains_any(tarif_leistungen, 'nicht enthalten', 'zzgl.', 'zusätzliche gebühren', 'excludes taxes', 'not included')
+                              else 'inklusive' if _contains_any(tarif_leistungen, 'inkl. steuern', 'inklusive steuern', 'inkl. gebühren', 'inklusive gebühren') else ''),
         'preisbasis': preisbasis,
         'preis_status': preis_status,
         'fruehstueck': breakfast,
-        'halbpension': _contains_any(all_text, 'halbpension', 'half board'),
-        'vollpension': _contains_any(all_text, 'vollpension', 'full board'),
-        'all_inclusive': _contains_any(all_text, 'all inclusive'),
-        'kostenlose_stornierung': _contains_phrase(all_text, ('kostenlose stornierung', 'free cancellation', 'kostenfrei stornierbar'), ('nicht erstattbar',)),
-        'umbuchbar': _contains_any(all_text, 'umbuchbar', 'flexibel umbuchen', 'rebook'),
-        'jetzt_zahlen': _contains_any(all_text, 'jetzt zahlen', 'pay now', 'prepaid', 'vorauszahlung'),
-        'spaeter_zahlen': _contains_any(all_text, 'später zahlen', 'spater zahlen', 'pay later', 'später bezahlen', 'spater bezahlen'),
-        'nicht_erstattbar': _contains_any(all_text, 'nicht erstattbar', 'non-refundable', 'non refundable'),
+        'halbpension': _contains_any(tarif_leistungen, 'halbpension', 'half board'),
+        'vollpension': _contains_any(tarif_leistungen, 'vollpension', 'full board'),
+        'all_inclusive': _contains_any(tarif_leistungen, 'all inclusive'),
+        'kostenlose_stornierung': _contains_phrase(tarif_leistungen, ('kostenlose stornierung', 'free cancellation', 'kostenfrei stornierbar', 'kostenlos stornierbar'), ('nicht erstattbar', 'non-refundable', 'non refundable', 'keine kostenlose stornierung', 'nicht kostenlos stornierbar', 'no free cancellation', 'not free cancellation')),
+        'umbuchbar': _contains_any(tarif_leistungen, 'umbuchbar', 'flexibel umbuchen', 'rebook'),
+        'jetzt_zahlen': _contains_any(tarif_leistungen, 'jetzt zahlen', 'pay now', 'prepaid', 'vorauszahlung'),
+        'spaeter_zahlen': _contains_any(tarif_leistungen, 'später zahlen', 'spater zahlen', 'pay later', 'später bezahlen', 'spater bezahlen'),
+        'nicht_erstattbar': _contains_any(tarif_leistungen, 'nicht erstattbar', 'non-refundable', 'non refundable'),
         'verfuegbarkeit': 'Unverbindlich / beim Anbieter prüfen',
         'kurzbeschreibung': (details or '').strip()[:1200],
         'vergleich_notiz': '',
         'import_diagnose': '\n'.join(line for line in cond.splitlines() if line.strip())[:1800],
     }
 
-    if 'tui.' in host and not structured['referenzpreis']:
+    if 'tui.' in host and not tariff and not structured['referenzpreis']:
         amount = _first_amount(offer)
         if amount and _is_reference_offer_line(offer):
             structured['referenzpreis'] = f'{amount[2]} {amount[1]}'.strip()
@@ -317,239 +327,199 @@ def _build_structured_values(values, selected_tariff, link=''):
 
 
 def _apply_structured(editor, index, structured):
-    overwrite = {
-        'anbieter', 'name', 'adresse', 'zimmer', 'tarif', 'anreise', 'abreise', 'naechte', 'personen',
-        'zimmeranzahl', 'preis_pro_nacht', 'preis_pro_person', 'referenzpreis', 'gesamtpreis', 'waehrung', 'steuern_gebuehren', 'preisbasis',
-        'preis_status', 'fruehstueck', 'halbpension', 'vollpension', 'all_inclusive',
-        'kostenlose_stornierung', 'umbuchbar', 'jetzt_zahlen', 'spaeter_zahlen', 'nicht_erstattbar',
-        'verfuegbarkeit', 'kurzbeschreibung', 'vergleich_notiz', 'import_diagnose'
-    }
+    """Ergänzt Daten, ohne manuelle oder bereits geprüfte Angaben zu ersetzen."""
     for key, value in structured.items():
         target = f'hotel{index}.{key}'
-        previous = editor._zielwert(target)
-        if key in overwrite or not str(previous).strip():
+        if value not in (None, '') and not str(editor._zielwert(target)).strip():
             editor._ziel_setzen(target, value)
 
 
-def reise_import_aktion(editor, layout):
-    button = QPushButton('Angebotslinks auswerten')
-    status = QLabel('Angebotslinks oder PDFs werden als strukturierte Hotelangebote ausgewertet. Preise, Reisezeit und Leistungen werden nach Möglichkeit in eigene Felder übernommen.')
-    status.setWordWrap(True)
-    providers = QHBoxLayout()
-    provider_picker = QComboBox()
-    provider_picker.setMinimumWidth(240)
-    provider_picker.setMaxVisibleItems(12)
-    provider_picker.addItem('Anbieter im Browser auswählen', '')
-    for name, address in (
-        ('Booking.com', 'https://www.booking.com/'),
-        ('Expedia', 'https://www.expedia.de/'),
-        ('Super.com', 'https://www.super.com/travel/'),
-        ('Hotels.com', 'https://de.hotels.com/'),
-        ('CHECK24 Hotels', 'https://hotel.check24.de/'),
-        ('HRS', 'https://www.hrs.de/'),
-        ('Agoda', 'https://www.agoda.com/'),
-        ('Trip.com', 'https://de.trip.com/'),
-        ('trivago', 'https://www.trivago.de/'),
-        ('HolidayCheck', 'https://www.holidaycheck.de/'),
-        ('Airbnb', 'https://www.airbnb.de/'),
-        ('FeWo-direkt', 'https://www.fewo-direkt.de/'),
-        ('TUI', 'https://www.tui.com/'),
-        ('KAYAK', 'https://www.kayak.de/'),
-        ('Hostelworld', 'https://www.hostelworld.com/'),
-        ('lastminute.com', 'https://www.lastminute.de/'),
-        ('DERTOUR', 'https://www.dertour.de/'),
-        ('Accor', 'https://all.accor.com/'),
-        ('Google Travel', 'https://www.google.com/travel/'),
-    ):
-        provider_picker.addItem(name, address)
-    browse_button = QPushButton('Öffnen')
-    browse_button.setToolTip('Webseite öffnen; den konkreten Angebotslink danach in die Hoteloption kopieren.')
+def reise_import_aktion(editor, _layout):
+    """Verarbeitet nur bewusst bearbeitete Links und explizit gewählte PDFs."""
+    from shiboken6 import isValid
+    from ui.shell import svg_icon
 
-    def open_provider():
-        address = provider_picker.currentData()
-        if address:
-            QDesktopServices.openUrl(QUrl(address))
+    panel = editor._hotel_panel
+    timer = QTimer(panel)
+    timer.setInterval(120)
+    felder, jobs = {}, {}
+    offen = True
 
-    browse_button.clicked.connect(open_provider)
-    providers.addWidget(provider_picker)
-    providers.addWidget(browse_button)
-    providers.addStretch(1)
-    layout.addLayout(providers)
-    browser_check = QCheckBox('Bei fehlenden Tarifdaten automatisch im Hintergrundbrowser prüfen')
-    browser_check.setChecked(True)
-    browser_check.setToolTip(
-        'Nur bei unzureichenden Direktdaten JavaScript-Inhalte mit Playwright/Chromium laden. '
-        'Kein automatisches Login, keine CAPTCHA-Umgehung und keine Preisgarantie. '
-        'Chromium wird beim ersten Bedarf automatisch für diesen Benutzer eingerichtet.')
-    layout.addWidget(browser_check)
-    pdf_button = QPushButton('PDF-Angebot importieren …')
-    pdf_button.setToolTip('Vom Browser als PDF gespeicherte Hotelangebote offline auswerten. '
-                          'Bei mehreren Hotels oder Tarifen erfolgt eine Auswahl.')
-    actions = QHBoxLayout()
-    actions.addWidget(button)
-    actions.addWidget(pdf_button)
-    actions.addStretch(1)
-    layout.addLayout(actions)
-    layout.addWidget(status)
-    timer = QTimer(editor)
-    timer.setInterval(150)
-    state = {}
+    def stop():
+        nonlocal offen
+        offen = False
+        timer.stop()
+        for future, *_ in jobs.values():
+            future.cancel()
+        jobs.clear()
 
-    def start():
-        state['quelle'] = 'link'
-        from services.reiseplanung import hotel_optionen
-        links = {i: editor._zielwert(f'hotel{i}.link').strip() for i in editor._hotel_panel.ids
-                 if editor._zielwert(f'hotel{i}.link').strip()}
-        if not links:
-            status.setText('Bitte mindestens einen Hotel-Link eingeben.')
+    def aktuell(i, feld, revision, link):
+        eingabe = feld['eingabe']
+        return (offen and isValid(panel) and getattr(editor, '_hotel_panel', None) is panel
+                and i in panel.ids and isValid(eingabe) and eingabe.isEnabled()
+                and feld['revision'] == revision and eingabe.text().strip() == link)
+
+    def meldung(feld, text):
+        status = feld['status']
+        if not isValid(status):
             return
-        state['links'] = links
-        state['art'] = editor._aktive_formular_cfg().get('word_layout')
-        fotos = {i: editor._zielwert(f'hotel{i}.foto_url').strip() for i in links}
-        state['foto_urls'] = fotos
-        state['browser_pruefung'] = browser_check.isChecked()
-        state['fotos_antes'] = {i: editor._zielwert(f'hotel{i}.foto') for i in links}
-        reisedaten = {key: editor._zielwert(key).strip() for key in ('reise.beginn', 'reise.ende')}
-        if reisedaten['reise.beginn'] and reisedaten['reise.ende']:
-            state['future'] = _POOL.submit(hotel_optionen, links, fotos, reisedaten, browser_pruefung=state['browser_pruefung'])
+        status.setText(text)
+        feld['form'].setRowVisible(status, bool(text))
+
+    def starten(i, feld, pdf=None):
+        eingabe = feld['eingabe']
+        revision, link = feld['revision'], eingabe.text().strip()
+        if not aktuell(i, feld, revision, link) or (not pdf and not link):
+            return
+        reisedaten = {key: str(editor._zielwert(key)).strip() for key in ('reise.beginn', 'reise.ende')}
+        foto_url = str(editor._zielwert(f'hotel{i}.foto_url')).strip()
+        fotosnapshot = editor._zielwert(f'hotel{i}.foto')
+        alt = jobs.pop(i, None)
+        if alt:
+            alt[0].cancel()
+        if pdf:
+            from services.reiseangebot_pdf import pdf_angebote_laden
+            future = _POOL.submit(pdf_angebote_laden, pdf)
         else:
-            state['future'] = _POOL.submit(hotel_optionen, links, fotos, browser_pruefung=state['browser_pruefung'])
-        button.setEnabled(False)
-        pdf_button.setEnabled(False)
-        status.setText('Linkdaten und Webseite werden geprüft; Preise und Leistungen werden strukturiert zugeordnet …')
-        timer.start()
-
-    def start_pdf():
-        path, _ = QFileDialog.getOpenFileName(editor, 'Gespeichertes Reiseangebot öffnen', '',
-                                              'PDF-Dokumente (*.pdf)')
-        if not path:
-            return
-        ids = list(editor._hotel_panel.ids)
-        if not ids:
-            status.setText('Keine Hoteloption im Dokument verfügbar.')
-            return
-        choices = [f'Option {i}: {editor._zielwert(f"hotel{i}.name").strip() or "leer"}' for i in ids]
-        if len(choices) > 1:
-            selected, okay = QInputDialog.getItem(editor, 'Ziel für PDF-Angebot',
-                                                  'In welche Hoteloption importieren?', choices, 0, False)
-            if not okay:
-                return
-            slot = ids[choices.index(selected)]
-        else:
-            slot = ids[0]
-        from services.reiseangebot_pdf import pdf_angebote_laden
-        state['quelle'] = 'pdf'
-        state['pdf_slot'] = slot
-        state['pdf_path'] = path
-        state['art'] = editor._aktive_formular_cfg().get('word_layout')
-        state['links'] = {slot: editor._zielwert(f'hotel{slot}.link').strip()}
-        state['foto_urls'] = {slot: ''}
-        state['fotos_antes'] = {slot: editor._zielwert(f'hotel{slot}.foto')}
-        state['future'] = _POOL.submit(pdf_angebote_laden, path)
-        button.setEnabled(False)
-        pdf_button.setEnabled(False)
-        status.setText('PDF wird ausgelesen; bei Bild-PDFs kann Texterkennung nötig sein …')
+            from services.reiseplanung import hotel_optionen
+            args = ({i: link}, {i: foto_url})
+            if all(reisedaten.values()):
+                args += (reisedaten,)
+            future = _POOL.submit(hotel_optionen, *args, browser_pruefung='installiert')
+        jobs[i] = future, feld, revision, link, bool(pdf), foto_url, fotosnapshot, reisedaten
+        meldung(feld, 'PDF wird gelesen …' if pdf else 'Hotel-Link wird geprüft …')
         timer.start()
 
     def check():
-        future = state.get('future')
-        if not future or not future.done():
-            return
+        # A tariff picker runs a nested Qt loop. Consume each finished job first.
         timer.stop()
-        button.setEnabled(True)
-        pdf_button.setEnabled(True)
-        if editor._aktive_formular_cfg().get('word_layout') != state['art']:
-            return
-        errors = []
-        try:
-            results = future.result()
-        except Exception as exc:
-            status.setText(f'Hotelangaben konnten nicht geladen werden: {exc}')
-            return
-        is_pdf = state.get('quelle') == 'pdf'
-        if is_pdf:
-            hotels = results.get('hotels', [])
-            if not hotels:
-                status.setText('Keine Hotelangebote im PDF gefunden.')
-                return
-            if len(hotels) > 1:
-                labels = [f'{h["name"]} (Seite {h.get("pdf_seite", "?")})' for h in hotels]
-                selected, okay = QInputDialog.getItem(editor, 'Hotel aus PDF auswählen',
-                                                      'Der PDF-Ausdruck enthält mehrere Hotels. Bitte das gewünschte auswählen:',
-                                                      labels, 0, False)
-                if not okay:
-                    status.setText('PDF-Import ohne Hotelwahl abgebrochen.')
-                    return
-                chosen = hotels[labels.index(selected)]
-            else:
-                chosen = hotels[0]
-            results = {state['pdf_slot']: chosen}
-            if not chosen.get('tarife'):
-                status.setText('PDF-Hotel gefunden, aber kein eindeutig zuordenbarer Tarifpreis. Bitte Preis und Bedingungen manuell eintragen.')
-        zeitraeume = []
-        for i, values in results.items():
-            if 'fehler' not in values and values.get('reisezeitraum'):
-                zeitraeume.append(values['reisezeitraum'])
-            if editor._zielwert(f'hotel{i}.link').strip() != state['links'][i]:
+        for i, job in list(jobs.items()):
+            future, feld, revision, link, is_pdf, foto_url, fotosnapshot, reisedaten = job
+            if not future.done() or jobs.get(i) is not job:
                 continue
-            if 'fehler' in values:
-                errors.append(values['fehler'])
-            tarife = values.pop('tarife', [])
-            selected_tariff = None
+            jobs.pop(i)
+            if not aktuell(i, feld, revision, link):
+                continue
+            if not is_pdf and reisedaten != {k: str(editor._zielwert(k)).strip() for k in reisedaten}:
+                meldung(feld, 'Reisezeit geändert; der frühere Abruf wurde verworfen.')
+                continue
+            try:
+                ergebnis = future.result()
+            except Exception:
+                meldung(feld, 'Hotelangebot konnte nicht gelesen werden.')
+                continue
+            if is_pdf:
+                hotels = ergebnis.get('hotels') or []
+                if not hotels:
+                    meldung(feld, 'Keine Hotelangebote im PDF gefunden.')
+                    continue
+                chosen = hotels[0]
+                if len(hotels) > 1:
+                    labels = [f'{n + 1}. {h["name"]} (Seite {h.get("pdf_seite", "?")})' for n, h in enumerate(hotels)]
+                    selected, ok = QInputDialog.getItem(editor, 'Hotel aus PDF auswählen',
+                                                       'Hotelangebot:', labels, 0, False)
+                    if not ok:
+                        meldung(feld, 'PDF-Import abgebrochen.')
+                        continue
+                    chosen = hotels[labels.index(selected)]
+                values = dict(chosen)
+            else:
+                values = dict(ergebnis.get(i) or {})
+            if not aktuell(i, feld, revision, link):
+                continue
+            if not values or values.get('fehler'):
+                meldung(feld, str(values.get('fehler') or 'Keine Hotelangaben gefunden.')[:250])
+                continue
+            tarife = values.pop('tarife', []) or []
+            tarif = tarife[0] if len(tarife) == 1 else None
             if len(tarife) > 1 or (is_pdf and tarife):
                 from ui.reise_tarifdialog import tarif_auswaehlen
-                selected = tarif_auswaehlen(editor, values.get('name') or f'Hoteloption {i}', tarife)
-                if selected:
-                    selected_tariff = selected
-                else:
-                    errors.append(f'Option {i}: Kein Tarif ausgewählt; es wurden nur allgemeine Hoteldaten übernommen.')
-            if 'foto_fehler' in values:
-                errors.append(f'Option {i}: {values["foto_fehler"]}')
-            if 'abruf_hinweis' in values:
-                errors.append(f'Option {i}: {values["abruf_hinweis"]}')
-            current_photo = editor._zielwert(f'hotel{i}.foto')
-            explicit_url = state['foto_urls'].get(i)
-            replace_photo = bool(explicit_url and editor._zielwert(f'hotel{i}.foto_url').strip() == explicit_url
-                                 and current_photo == state['fotos_antes'].get(i))
-            photo_applied = False
-            if values.get('foto') and (not current_photo or replace_photo):
-                photo_applied = editor._ziel_setzen(f'hotel{i}.foto', values['foto'])
-                if photo_applied:
-                    editor._ziel_setzen(f'hotel{i}.foto_quelle', values.get('foto_quelle', ''))
-
-            structured = _build_structured_values(values, selected_tariff, state['links'].get(i, ''))
-            _apply_structured(editor, i, structured)
-
-            for key, val in values.items():
-                if key in ("fehler", "foto_fehler", "foto", "foto_quelle", "reisezeitraum", "bild_url", "abruf_hinweis", "pdf_seite", "quelle"):
+                tarif = tarif_auswaehlen(editor, values.get('name') or f'Hoteloption {i}', tarife)
+                if not tarif:
+                    meldung(feld, 'Kein Tarif ausgewählt; nichts übernommen.')
                     continue
-                target = f'hotel{i}.{key}'
-                previous = editor._zielwert(target).strip()
-                if key in ('angebot', 'bedingungen', 'details'):
-                    editor._ziel_setzen(target, val)
-                elif not previous:
-                    editor._ziel_setzen(target, val)
-        if zeitraeume:
-            first = zeitraeume[0]
-            if all(period == first for period in zeitraeume):
-                for key in ('reise.beginn', 'reise.ende'):
-                    if first.get(key) and not editor._zielwert(key).strip():
-                        editor._ziel_setzen(key, first[key])
-            else:
-                errors.append('Angebote mit unterschiedlichen Reisedaten: Reisezeitraum bitte manuell festlegen.')
-        from services.reiseplanung import reiseentwurf
-        for key, value in reiseentwurf(editor._formular_werte()).items():
-            if not editor._zielwert(key).strip():
-                editor._ziel_setzen(key, value)
-        editor._formular_geaendert()
-        if is_pdf and not any(v.get('tarife') for v in results.values()):
-            errors.append('Im PDF war kein eindeutig auswählbarer Gesamtpreis enthalten; Preis bitte prüfen und manuell eintragen.')
-        status.setText('\n'.join(errors) if errors else
-                       ('PDF-Angebot ausgelesen und strukturiert übernommen. ' if is_pdf else 'Reiseangebot strukturiert übernommen. ') +
-                       'Bitte Preise, Reisedaten und Bedingungen kurz prüfen.')
+            if not aktuell(i, feld, revision, link):
+                continue
+            period = values.get('reisezeitraum') or {}
+            foto = editor._zielwert(f'hotel{i}.foto')
+            if (values.get('foto') and not foto and foto == fotosnapshot and
+                    (is_pdf or foto_url == str(editor._zielwert(f'hotel{i}.foto_url')).strip())):
+                if editor._ziel_setzen(f'hotel{i}.foto', values['foto']):
+                    editor._ziel_setzen(f'hotel{i}.foto_quelle', values.get('foto_quelle', ''))
+            strukturiert = _build_structured_values(values, tarif, link)
+            _apply_structured(editor, i, strukturiert)
+            for key, value in values.items():
+                if key not in ('fehler', 'foto_fehler', 'foto', 'foto_quelle', 'reisezeitraum',
+                               'bild_url', 'abruf_hinweis', 'pdf_seite', 'quelle'):
+                    _apply_structured(editor, i, {key: value})
+            for key in ('reise.beginn', 'reise.ende'):
+                if period.get(key) and not str(editor._zielwert(key)).strip():
+                    editor._ziel_setzen(key, period[key])
+            from services.reiseplanung import reiseentwurf
+            for key, value in reiseentwurf(editor._formular_werte()).items():
+                if not str(editor._zielwert(key)).strip():
+                    editor._ziel_setzen(key, value)
+            editor._formular_geaendert()
+            hinweis = values.get('abruf_hinweis') or values.get('foto_fehler')
+            standard = ('Hotelangaben ergänzt; vorhandene Werte blieben erhalten.' if strukturiert else
+                         'Keine strukturierten Angaben gefunden.')
+            meldung(feld, str(hinweis or standard)[:250])
+        if offen and jobs:
+            timer.start()
 
-    button.clicked.connect(start)
-    pdf_button.clicked.connect(start_pdf)
+    def registrieren(i):
+        eingabe = editor._formular_widgets.get(f'hotel{i}.link')
+        if not isinstance(eingabe, QLineEdit) or i in felder:
+            return
+        status = QLabel()
+        status.setTextFormat(Qt.TextFormat.PlainText)
+        status.setWordWrap(True)
+        status.hide()
+        form = eingabe.parentWidget().layout()
+        zeile, _ = form.getWidgetPosition(eingabe)
+        if zeile < 0:
+            status.deleteLater()
+            return
+        form.insertRow(zeile + 1, status)
+        form.setRowVisible(status, False)
+        feld = felder[i] = {'eingabe': eingabe, 'status': status, 'form': form,
+                            'revision': 0, 'pending': False}
+        pdf_aktion = eingabe.addAction(svg_icon(
+            '<path d="M6 3h8l4 4v14H6zM14 3v5h5M9 13h6M9 16h6"/>',
+            eingabe.palette().text().color().name(), size=18), QLineEdit.TrailingPosition)
+        pdf_aktion.setText('Hotelangebot aus PDF importieren …')
+        pdf_aktion.setToolTip(pdf_aktion.text())
+
+        def bearbeitet(_):
+            feld['revision'] += 1
+            feld['pending'] = True
+            meldung(feld, '')
+
+        def fertig():
+            if feld['pending']:
+                feld['pending'] = False
+                revision = feld['revision']
+                # PDF selection from the same control wins over focus leaving.
+                QTimer.singleShot(120, eingabe, lambda: starten(i, feld)
+                                  if feld['revision'] == revision else None)
+
+        def pdf_waehlen():
+            feld['revision'] += 1
+            feld['pending'] = False
+            pfad, _ = QFileDialog.getOpenFileName(editor, 'Hotelangebot aus PDF öffnen', '',
+                                                  'PDF-Dokumente (*.pdf)')
+            if pfad and isValid(eingabe):
+                starten(i, feld, pdf=pfad)
+            elif isValid(eingabe):
+                meldung(feld, '')
+
+        eingabe.textEdited.connect(bearbeitet)
+        eingabe.editingFinished.connect(fertig)
+        pdf_aktion.triggered.connect(pdf_waehlen)
+        eingabe.destroyed.connect(lambda *_: felder.pop(i, None))
+
+    panel._reise_link_feld = registrieren
+    for i in panel.ids:
+        registrieren(i)
     timer.timeout.connect(check)
-    editor.finished.connect(timer.stop)
-    button.destroyed.connect(timer.stop)
+    editor.finished.connect(stop)

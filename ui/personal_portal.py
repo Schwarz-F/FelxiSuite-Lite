@@ -66,10 +66,10 @@ class _Segment(QWidget):
             b.setChecked(i == 0)
             b.setCursor(Qt.PointingHandCursor)
             b.setStyleSheet(
-                "QPushButton { background:#1e1e1e; border:1px solid "
-                "#363636; padding:7px 14px; color:#8c8c8c; }"
-                "QPushButton:checked { background:#233a2e; color:#fff; "
-                "border-color:#3fb17a; }"
+                "QPushButton { background:palette(base); border:1px solid "
+                "palette(mid); padding:7px 14px; color:palette(placeholder-text); }"
+                "QPushButton:checked { background:palette(highlight); color:palette(highlighted-text); "
+                "border-color:palette(link); }"
                 "QPushButton:hover { border-color:#555; }")
             b.clicked.connect(lambda _, ix=i: self._waehle(ix))
             lay.addWidget(b)
@@ -104,38 +104,39 @@ class MitarbeiterPortalMixin:
         karte = QFrame()
         karte.setObjectName("portalCard")
         karte.setStyleSheet(
-            "QFrame#portalCard { background:#262626;"
-            "border:1px solid #363636; border-radius:8px; }")
+            "QFrame#portalCard {"
+            "border:1px solid palette(mid); border-radius:8px; }")
         v = QVBoxLayout(karte)
         v.setContentsMargins(16, 14, 16, 14)
         v.setSpacing(10)
         h = QLabel(titel)
-        h.setStyleSheet("color:#3fb17a; font-size:14px; font-weight:600;")
+        h.setStyleSheet("color:palette(link); font-size:14px; font-weight:600;")
         v.addWidget(h)
         return karte, v
 
     @staticmethod
     def _portal_button_stylen(knopf, primar=False):
         """Konsistente Portal-Schnellaktionen, unabhängig vom Qt-Systemstil."""
-        farbe = "#217346" if primar else "#303a34"
-        rand = "#328e5a" if primar else "#46554b"
-        hover = "#298452" if primar else "#3a4b40"
+        farbe = "palette(highlight)" if primar else "palette(alternate-base)"
+        rand = "palette(link)" if primar else "palette(mid)"
+        hover = "palette(link)" if primar else "palette(button)"
+        textfarbe = "palette(highlighted-text)" if primar else "palette(text)"
         knopf.setCursor(Qt.PointingHandCursor)
         knopf.setStyleSheet(
             f"QPushButton {{background:{farbe}; border:1px solid {rand};"
-            "border-radius:6px; color:#f0f6f2; padding:6px 12px;"
+            f"border-radius:6px; color:{textfarbe}; padding:6px 12px;"
             "font-size:12px; font-weight:600; min-height:16px;}"
             f"QPushButton:hover {{background:{hover};}}"
-            "QPushButton:disabled {background:#282d2a; border-color:#383d39;"
-            "color:#87958a;}")
+            "QPushButton:disabled {background:palette(alternate-base); border-color:palette(mid);"
+            "color:palette(placeholder-text);}")
 
     @staticmethod
     def _portal_saldo_box(wert_lbl, beschriftung):
         box = QFrame()
         box.setObjectName("portalSaldo")
         box.setStyleSheet(
-            "QFrame#portalSaldo { background:#1e1e1e;"
-            "border:1px solid #363636; border-radius:6px; }"
+            "QFrame#portalSaldo { background:palette(base);"
+            "border:1px solid palette(mid); border-radius:6px; }"
             "QFrame#portalSaldo QLabel { border:none; background:transparent; }")
         bv = QVBoxLayout(box)
         bv.setContentsMargins(10, 8, 10, 8)
@@ -144,7 +145,7 @@ class MitarbeiterPortalMixin:
             "font-size:24px; font-weight:600; background:transparent;"
             "border:none;")
         lbl = QLabel(beschriftung)
-        lbl.setStyleSheet("font-size:11px; color:#8c8c8c;"
+        lbl.setStyleSheet("font-size:11px; color:palette(placeholder-text);"
                           "background:transparent; border:none;")
         bv.addWidget(wert_lbl)
         bv.addWidget(lbl)
@@ -166,9 +167,7 @@ class MitarbeiterPortalMixin:
         hero = QFrame(w)
         hero.setObjectName("portalDashboardHero")
         hero.setStyleSheet(
-            "QFrame#portalDashboardHero {background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-            "stop:0 #20382c, stop:0.66 #26302b, stop:1 #252727);"
-            "border:1px solid #365344; border-radius:10px;}"
+            "QFrame#portalDashboardHero {border:1px solid palette(mid); border-radius:10px;}"
             "QFrame#portalDashboardHero QLabel {background:transparent; border:none;}")
         hero_box = QHBoxLayout(hero)
         hero_box.setContentsMargins(22, 17, 22, 17)
@@ -176,16 +175,16 @@ class MitarbeiterPortalMixin:
         hero_text.setSpacing(5)
         self.portal_dash_willkommen = QLabel("Dein Arbeitstag auf einen Blick")
         self.portal_dash_willkommen.setStyleSheet(
-            "font-size:20px; font-weight:650; color:#f0f6f2;")
+            "font-size:20px; font-weight:650; color:palette(text);")
         self.portal_dash_untertitel = QLabel("Dienstplan, Dokumente und Anträge an einem Ort")
-        self.portal_dash_untertitel.setStyleSheet("color:#aabcb2; font-size:12px;")
+        self.portal_dash_untertitel.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         hero_text.addWidget(self.portal_dash_willkommen)
         hero_text.addWidget(self.portal_dash_untertitel)
         hero_box.addLayout(hero_text, 1)
         self.portal_dash_firma = QLabel("MITARBEITERPORTAL")
         self.portal_dash_firma.setAlignment(Qt.AlignCenter)
         self.portal_dash_firma.setStyleSheet(
-            "background:#294b39; color:#d6f3e1; border:1px solid #416a51;"
+            "background:palette(highlight); color:palette(text); border:1px solid palette(mid);"
             "border-radius:6px; padding:8px 12px; font-size:11px; font-weight:600;")
         hero_box.addWidget(self.portal_dash_firma)
         v.addWidget(hero)
@@ -199,10 +198,10 @@ class MitarbeiterPortalMixin:
         state_row.setSpacing(8)
         self.lbl_portal_dot = QLabel("●")
         self.lbl_portal_dot.setFixedWidth(14)
-        self.lbl_portal_dot.setStyleSheet("color:#8c8c8c; font-size:13px;")
+        self.lbl_portal_dot.setStyleSheet("color:palette(placeholder-text); font-size:13px;")
         self.lbl_portal_status = QLabel("Nicht eingestempelt")
         self.lbl_portal_status.setStyleSheet(
-            "font-size:13px; font-weight:600; color:#dcdcdc;")
+            "font-size:13px; font-weight:600; color:palette(text);")
         state_row.addWidget(self.lbl_portal_dot)
         state_row.addWidget(self.lbl_portal_status)
         state_row.addStretch(1)
@@ -216,7 +215,7 @@ class MitarbeiterPortalMixin:
         info.addWidget(self.lbl_portal_hinweis)
         self.lbl_portal_uhr = QLabel("--:--:--")
         self.lbl_portal_uhr.setStyleSheet(
-            "font-size:26px; font-weight:300; color:#dcdcdc;"
+            "font-size:26px; font-weight:300; color:palette(text);"
             "font-family:'IBM Plex Mono',Consolas,monospace;")
         zeit_row.addLayout(info, 1)
         zeit_row.addWidget(self.lbl_portal_uhr)
@@ -241,7 +240,7 @@ class MitarbeiterPortalMixin:
         vg.addLayout(zeit_row)
         self.lbl_portal_dokumente_hint = QLabel(
             "Die Zeitbuchungen für heute werden automatisch in deinem Stundenzettel berücksichtigt.")
-        self.lbl_portal_dokumente_hint.setStyleSheet("color:#91a69a; font-size:12px;")
+        self.lbl_portal_dokumente_hint.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         vg.addWidget(self.lbl_portal_dokumente_hint)
         gb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
@@ -250,7 +249,7 @@ class MitarbeiterPortalMixin:
         dokumente, dbox = self._portal_card("Meine Dokumente")
         dokumente.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         self.portal_dash_stunden_info = QLabel("Monatlicher Arbeitszeitnachweis")
-        self.portal_dash_stunden_info.setStyleSheet("color:#a3b6aa; font-size:12px;")
+        self.portal_dash_stunden_info.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         dbox.addWidget(self.portal_dash_stunden_info)
         self.portal_dash_stunden_btn = QPushButton("Stundenzettel öffnen   ↗")
         self._portal_button_stylen(self.portal_dash_stunden_btn, primar=True)
@@ -259,7 +258,7 @@ class MitarbeiterPortalMixin:
         self.portal_dash_stunden_btn.setToolTip("Stundenzettel des aktuellen Monats als PDF speichern")
         dbox.addWidget(self.portal_dash_stunden_btn)
         self.portal_dash_lohn_info = QLabel("Noch keine freigegebene Abrechnung")
-        self.portal_dash_lohn_info.setStyleSheet("color:#a3b6aa; font-size:12px;")
+        self.portal_dash_lohn_info.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         dbox.addWidget(self.portal_dash_lohn_info)
         self.portal_dash_lohn_btn = QPushButton("Aktuelle Lohnabrechnung   ↗")
         self.portal_dash_lohn_btn.setProperty("class", "secondary")
@@ -295,7 +294,7 @@ class MitarbeiterPortalMixin:
         v2.addLayout(saldo_row)
 
         lbl_art = QLabel("Art")
-        lbl_art.setStyleSheet("color:#8c8c8c; font-size:12px;")
+        lbl_art.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         v2.addWidget(lbl_art)
         self.pu_typ = _Segment(("urlaub", "krank", "sonstige"))
         v2.addWidget(self.pu_typ)
@@ -314,7 +313,7 @@ class MitarbeiterPortalMixin:
         self.pu_halb = QCheckBox("Halbe Tage möglich")
         v2.addWidget(self.pu_halb)
         self.lbl_portal_werktage = QLabel("Wähle Start- und Enddatum.")
-        self.lbl_portal_werktage.setStyleSheet("color:#8c8c8c; font-size:12px;")
+        self.lbl_portal_werktage.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         v2.addWidget(self.lbl_portal_werktage)
         self.pu_von.changed.connect(self._portal_werktage_update)
         self.pu_bis.changed.connect(self._portal_werktage_update)
@@ -325,7 +324,7 @@ class MitarbeiterPortalMixin:
         v2.addWidget(b_antrag)
         lbl_antraege = QLabel("Meine Anträge")
         lbl_antraege.setStyleSheet(
-            "color:#3fb17a; font-size:13px; font-weight:600; margin-top:8px;")
+            "color:palette(link); font-size:13px; font-weight:600; margin-top:8px;")
         v2.addWidget(lbl_antraege)
         self.portal_antrag_tree = QTreeWidget()
         self.portal_antrag_tree.setColumnCount(5)
@@ -409,19 +408,19 @@ class MitarbeiterPortalMixin:
             # objektbezogene QSS-Selektoren wurden von Qt wiederholt
             # als ungültig gemeldet (portalTag0 … portalTag6).
             tag_frame.setStyleSheet(
-                "background-color: #1e1e1e; border: 1px solid #363636; "
+                "background-color: palette(base); border: 1px solid palette(mid); "
                 "border-radius: 6px;")
             tv = QVBoxLayout(tag_frame)
             tv.setContentsMargins(8, 6, 8, 6)
             tv.setSpacing(4)
             head = QLabel(_W_TAGE[i][:2])
-            head.setStyleSheet("color:#8c8c8c; font-size:12px;"
+            head.setStyleSheet("color:palette(placeholder-text); font-size:12px;"
                                "background:transparent;")
             datum_lbl = QLabel("")
-            datum_lbl.setStyleSheet("color:#8c8c8c; font-size:12px;"
+            datum_lbl.setStyleSheet("color:palette(placeholder-text); font-size:12px;"
                                     "background:transparent;")
             schicht_lbl = QLabel("")
-            schicht_lbl.setStyleSheet("color:#3fb17a; font-size:12px;"
+            schicht_lbl.setStyleSheet("color:palette(link); font-size:12px;"
                                       "background:transparent; font-weight:600;"
                                       "font-family:'IBM Plex Mono',Consolas,"
                                       "monospace;")
@@ -443,7 +442,7 @@ class MitarbeiterPortalMixin:
         # Wunsch-Formular (pro Tag geöffnet, von/bis/notiz)
         self.lbl_portal_wunsch_ziel = QLabel("")
         self.lbl_portal_wunsch_ziel.setStyleSheet(
-            "color:#8c8c8c; font-size:12px;")
+            "color:palette(placeholder-text); font-size:12px;")
         wform = QHBoxLayout()
         col_wv = QVBoxLayout()
         col_wv.addWidget(QLabel("Von"))
@@ -488,11 +487,11 @@ class MitarbeiterPortalMixin:
             "Tipp: Klicke bei einem Tag auf „+ Wunsch“, um eine "
             "Wunschzeit einzureichen.")
         self.lbl_portal_plan_hint.setStyleSheet(
-            "color:#8c8c8c; font-size:12px;")
+            "color:palette(placeholder-text); font-size:12px;")
         v4.addWidget(self.lbl_portal_plan_hint)
         lbl_w = QLabel("Meine Wünsche")
         lbl_w.setStyleSheet(
-            "color:#3fb17a; font-size:13px; font-weight:600; margin-top:8px;")
+            "color:palette(link); font-size:13px; font-weight:600; margin-top:8px;")
         v4.addWidget(lbl_w)
         self.portal_wunsch_tree = QTreeWidget()
         self.portal_wunsch_tree.setColumnCount(6)
@@ -515,7 +514,7 @@ class MitarbeiterPortalMixin:
         plan_kopf.setSpacing(7)
         self.portal_dash_kw_label = QLabel("Diese Woche")
         self.portal_dash_kw_label.setStyleSheet(
-            "color:#e3efe7; font-weight:600; font-size:13px;")
+            "color:palette(text); font-weight:600; font-size:13px;")
         plan_kopf.addWidget(self.portal_dash_kw_label)
         plan_kopf.addStretch(1)
         for label, handler, tooltip in (
@@ -547,14 +546,14 @@ class MitarbeiterPortalMixin:
             col.setContentsMargins(11, 9, 11, 9)
             col.setSpacing(6)
             head = QLabel(name[:2].upper())
-            head.setStyleSheet("font-size:10px; font-weight:700; color:#90a49a;")
+            head.setStyleSheet("font-size:10px; font-weight:700; color:palette(placeholder-text);")
             datum = QLabel("--.--.")
-            datum.setStyleSheet("font-size:13px; font-weight:600; color:#e6eee8;")
+            datum.setStyleSheet("font-size:13px; font-weight:600; color:palette(text);")
             zeiten = QLabel("Frei")
             zeiten.setWordWrap(True)
-            zeiten.setStyleSheet("color:#afbab3; font-size:12px; font-weight:600;")
+            zeiten.setStyleSheet("color:palette(placeholder-text); font-size:12px; font-weight:600;")
             status = QLabel("Kein Dienst")
-            status.setStyleSheet("color:#85948d; font-size:10px;")
+            status.setStyleSheet("color:palette(placeholder-text); font-size:10px;")
             for item in (head, datum, zeiten, status):
                 col.addWidget(item)
             col.addStretch(1)
@@ -571,7 +570,7 @@ class MitarbeiterPortalMixin:
         pk.addWidget(self.portal_dash_scroll)
         plan_foot = QHBoxLayout()
         self.portal_dash_plan_hinweis = QLabel("Dienstplan wird geladen …")
-        self.portal_dash_plan_hinweis.setStyleSheet("font-size:11px; color:#a4b5ab;")
+        self.portal_dash_plan_hinweis.setStyleSheet("font-size:11px; color:palette(placeholder-text);")
         plan_foot.addWidget(self.portal_dash_plan_hinweis)
         plan_foot.addStretch(1)
         b_plan = QPushButton("Dienstplan und Wünsche  →")
@@ -587,10 +586,8 @@ class MitarbeiterPortalMixin:
         anfragen, qv = self._portal_card("Abwesenheit beantragen")
         qrow = QHBoxLayout()
         qrow.setSpacing(14)
-        hinweis = QLabel("Was möchtest du beantragen?")
-        hinweis.setStyleSheet("color:#c3d1c8; font-size:12px;")
-        qrow.addWidget(hinweis)
         self.portal_dash_abwesenheit = _Segment(("urlaub", "krank", "sonstige"))
+        self.portal_dash_abwesenheit.setAccessibleName("Art der Abwesenheit")
         self.portal_dash_abwesenheit.setMinimumWidth(320)
         qrow.addWidget(self.portal_dash_abwesenheit, 2)
         qrow.addStretch(1)
@@ -613,7 +610,7 @@ class MitarbeiterPortalMixin:
             QSizePolicy.Expanding, QSizePolicy.Maximum)
         self.portal_antraege_kurz = QLabel("Keine Anträge vorhanden")
         self.portal_antraege_kurz.setWordWrap(True)
-        self.portal_antraege_kurz.setStyleSheet("color:#e0eae4; font-size:12px;")
+        self.portal_antraege_kurz.setStyleSheet("color:palette(text); font-size:12px;")
         av.addWidget(self.portal_antraege_kurz)
         zu_antraegen = QPushButton("Anträge ansehen  →")
         zu_antraegen.setProperty("class", "secondary")
@@ -626,7 +623,7 @@ class MitarbeiterPortalMixin:
             QSizePolicy.Expanding, QSizePolicy.Maximum)
         self.portal_wuensche_kurz = QLabel("Keine Wünsche vorhanden")
         self.portal_wuensche_kurz.setWordWrap(True)
-        self.portal_wuensche_kurz.setStyleSheet("color:#e0eae4; font-size:12px;")
+        self.portal_wuensche_kurz.setStyleSheet("color:palette(text); font-size:12px;")
         wv.addWidget(self.portal_wuensche_kurz)
         zu_wuenschen = QPushButton("Wünsche ansehen  →")
         zu_wuenschen.setProperty("class", "secondary")
@@ -664,6 +661,7 @@ class MitarbeiterPortalMixin:
         gb5.setVisible(self._darf("akt_lohn"))
         b_wunsch.setVisible(self._darf("akt_personal_plan"))
         self._portal_dashboard_page = wrap_in_scroll(w)
+        self._portal_dashboard_page.setProperty("glasScrollInhalt", True)
 
     def _build_portal_hub(self):
         w = QWidget()
@@ -693,7 +691,7 @@ class MitarbeiterPortalMixin:
         doc_row.addWidget(self.portal_dok_oeffnen)
         vd.addLayout(doc_row)
         self.portal_dok_hinweis = QLabel("")
-        self.portal_dok_hinweis.setStyleSheet("color:#8c8c8c; font-size:12px;")
+        self.portal_dok_hinweis.setStyleSheet("color:palette(placeholder-text); font-size:12px;")
         vd.addWidget(self.portal_dok_hinweis)
         self.portal_dok_tree = QTreeWidget()
         self.portal_dok_tree.setColumnCount(3)
@@ -725,7 +723,9 @@ class MitarbeiterPortalMixin:
             for karte in karten:
                 box.addWidget(karte)
             box.addStretch(1)
-            return wrap_in_scroll(panel)
+            scroll = wrap_in_scroll(panel)
+            scroll.setProperty("glasScrollInhalt", True)
+            return scroll
 
         self.portal_stack.addWidget(seite(
             self._portal_dokumente_card, self._portal_lohn_dokumente_card))
@@ -735,8 +735,7 @@ class MitarbeiterPortalMixin:
 
         nav = QFrame(host)
         nav.setObjectName("personalPortalTabHost")
-        nav.setStyleSheet('QFrame#personalPortalTabHost {'
-                          'background:#1e1e1f; border-top:1px solid #3c3c3c;}')
+        nav.setStyleSheet('QFrame#personalPortalTabHost {border-top:1px solid palette(mid);}')
         nav_lay = QHBoxLayout(nav)
         nav.setFixedHeight(25)
         nav_lay.setContentsMargins(7, 0, 7, 0)
@@ -752,13 +751,12 @@ class MitarbeiterPortalMixin:
         self.portal_wechsler.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.portal_wechsler.setStyleSheet(
             "QTabBar#personalPortalTabs {background:transparent;}"
-            "QTabBar#personalPortalTabs::tab {background:#242426;color:#bbc5c0;"
-            "border:1px solid #343837;padding:1px 11px;min-width:0px;"
+            "QTabBar#personalPortalTabs::tab {color:palette(text);"
+            "border:1px solid palette(mid);padding:1px 11px;min-width:0px;"
             "font-size:11px;margin-right:2px;border-top-left-radius:4px;border-top-right-radius:4px;}"
-            "QTabBar#personalPortalTabs::tab:selected {background:#245a3e;"
-            "color:white;border-color:#328457;}"
-            "QTabBar#personalPortalTabs::tab:hover:!selected {background:#303a35;"
-            "color:#f1f4f2;}")
+            "QTabBar#personalPortalTabs::tab:selected {background:palette(highlight);"
+            "color:palette(highlighted-text);border-color:palette(link);}"
+            "QTabBar#personalPortalTabs::tab:hover:!selected {color:palette(text);}")
         for titel in ('Übersicht', 'Meine Dokumente', 'Meine Anträge',
                       'Meine Wünsche'):
             self.portal_wechsler.addTab(titel)
@@ -891,10 +889,10 @@ class MitarbeiterPortalMixin:
             eintraege = belegungen.get(i, [])
             anzahl += len(eintraege)
             ist_heute = tag == heute
+            zelle["frame"].setProperty("portalHeute", ist_heute)
             zelle["frame"].setStyleSheet(
                 "QFrame#portalDienstplanTag {"
-                f"background:{'#263e31' if ist_heute else '#202526'};"
-                f"border:1px solid {'#479c6d' if ist_heute else '#36413b'};"
+                f"border:1px solid {'palette(link)' if ist_heute else 'palette(mid)'};"
                 "border-radius:8px;}"
                 "QFrame#portalDienstplanTag QLabel {background:transparent;border:none;}")
             zelle["datum"].setText(tag.strftime("%d.%m."))
@@ -903,7 +901,7 @@ class MitarbeiterPortalMixin:
                           for s in eintraege) if eintraege else "Frei")
             zelle["zeiten"].setStyleSheet(
                 "font-size:12px; font-weight:600;"
-                + ("color:#81d1a0;" if eintraege else "color:#b4c0b8;"))
+                + ("color:palette(link);" if eintraege else "color:palette(text);"))
             zelle["status"].setText("HEUTE · Dienst" if ist_heute and eintraege
                                    else "HEUTE · Frei" if ist_heute
                                    else "Eingeteilt" if eintraege else "Kein Dienst")
@@ -1053,7 +1051,7 @@ class MitarbeiterPortalMixin:
             bis = von
         rest = getattr(self, "_portal_saldo_rest", 0)
         self.lbl_saldo_rest.setText(f"{rest:g}")
-        self.lbl_saldo_rest.setStyleSheet("font-size:24px; font-weight:600; color:#e5eee8; background:transparent;")
+        self.lbl_saldo_rest.setStyleSheet("font-size:24px; font-weight:600; color:palette(text); background:transparent;")
         try:
             start, ende = date.fromisoformat(von), date.fromisoformat(bis)
         except ValueError:
@@ -1086,11 +1084,10 @@ class MitarbeiterPortalMixin:
             return QMessageBox.information(
                 self, "Stempeluhr",
                 "Ihrem Benutzerkonto ist kein Mitarbeiter zugeordnet.")
-        heute = date.today().isoformat()
         pause_offen = any(
             z for z in _daten.load_zeiten()
             if str(z.get("persnr")) == str(m.get("persnr"))
-            and z.get("datum") == heute and not z.get("bis")
+            and not z.get("bis")
             and (z.get("typ") or "") == "sonstige" and z.get("pause_block"))
         self._pause_umschalten(m, not pause_offen)
 
@@ -1294,7 +1291,8 @@ class MitarbeiterPortalMixin:
         if m and darf_zeit:
             zeiten = [z for z in _daten.load_zeiten()
                       if str(z.get("persnr")) == str(m.get("persnr"))
-                      and z.get("datum") == heute_iso]
+                      and (z.get("datum") == heute_iso or z.get("bis_datum") == heute_iso
+                           or not z.get("bis"))]
             arbeit_offen = next((z for z in zeiten if not z.get("bis")
                                  and (z.get("typ") or "") == "arbeit"), None)
             pause_offen = next((z for z in zeiten if not z.get("bis")
@@ -1302,16 +1300,16 @@ class MitarbeiterPortalMixin:
                                 and z.get("pause_block")), None)
             netto = round(sum(_zeit.netto_stunden(z) for z in zeiten
                               if z.get("bis")
-                              and (z.get("typ") or "") != "sonstige"), 2)
+                              and (z.get("typ") or "arbeit") == "arbeit"), 2)
         try:
             self.lbl_portal_hinweis.setVisible(not m)
             if not m:
                 self.lbl_portal_dot.setStyleSheet(
-                    "color:#8c8c8c; font-size:13px;")
+                    "color:palette(placeholder-text); font-size:13px;")
                 self.lbl_portal_status.setText("Nicht eingestempelt")
             elif not darf_zeit:
                 self.lbl_portal_dot.setStyleSheet(
-                    "color:#8c8c8c; font-size:13px;")
+                    "color:palette(placeholder-text); font-size:13px;")
                 self.lbl_portal_status.setText(
                     f"{m.get('name', m['persnr'])} · Zeitbuchungen "
                     "(ohne Berechtigung ausgeblendet)")
@@ -1329,7 +1327,7 @@ class MitarbeiterPortalMixin:
                     f"· heute {netto:g} Std.")
             else:
                 self.lbl_portal_dot.setStyleSheet(
-                    "color:#8c8c8c; font-size:13px;")
+                    "color:palette(placeholder-text); font-size:13px;")
                 self.lbl_portal_status.setText(
                     f"Nicht eingestempelt · heute {netto:g} Std.")
             # Button-Logik wie im Mockup: Kommen nur aus, Pause/Weiter
@@ -1454,18 +1452,18 @@ class MitarbeiterPortalMixin:
             # Nur den Frame stylen; verschachtelte Selektoren im lokalen
             # Stylesheet werden von Qt teils als ungueltig zurueckgewiesen.
             # Die Kinder haben bereits eigene transparente Stylesheets.
-            rahmenfarbe = '#1f7a4d' if d == heute else '#363636'
+            rahmenfarbe = 'palette(link)' if d == heute else 'palette(mid)'
             zelle['frame'].setStyleSheet(
-                f'background-color: #1e1e1e; border: 1px solid {rahmenfarbe}; '
+                f'background-color: palette(base); border: 1px solid {rahmenfarbe}; '
                 'border-radius: 6px;')
             schichten = schichten_map.get(i, [])
             txt = "\n".join(f"{s.get('von', '')}–{s.get('bis', '')}"
                             for s in schichten) if schichten else "Kein Dienst"
             zelle["schicht"].setText(txt)
             zelle["schicht"].setStyleSheet(
-                "color:#8c8c8c; font-size:12px; background:transparent;"
+                "color:palette(placeholder-text); font-size:12px; background:transparent;"
                 if not schichten else
-                "color:#3fb17a; font-size:12px; background:transparent;"
+                "color:palette(link); font-size:12px; background:transparent;"
                 "font-weight:600; font-family:'IBM Plex Mono',Consolas,"
                 "monospace;")
         # ---- Eigene Wünsche der angezeigten/aller Wochen ----

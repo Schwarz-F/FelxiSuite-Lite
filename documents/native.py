@@ -149,7 +149,7 @@ def _empfaenger_meta(b, empf, meta, meta_extra=None, rec=None):
         m.append(f"{meta.get('bestellnr_label', 'Bestellung')}: "
                  f"{meta['bestellnr']}")
     if meta.get("bearbeiter"):
-        m.append("Bearbeiter: " + meta["bearbeiter"])
+        m.append("Issuer: " + meta["bearbeiter"])
     if meta.get("leistungsinfo"):
         m.append(meta["leistungsinfo"])
     if meta.get("faellig"):

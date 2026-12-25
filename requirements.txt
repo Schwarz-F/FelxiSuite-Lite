@@ -24,13 +24,19 @@ pyobjc-core>=10,<12; sys_platform == "darwin"
 pyobjc-framework-Cocoa>=10,<12; sys_platform == "darwin"
 # Optional (Windows): pywin32; Diagnose: psutil
 
-# ReportLab Document Designer (wird erst bei Bedarf als separater Prozess gestartet)
-fastapi>=0.110,<1
-uvicorn>=0.27,<1
+# Nativer ReportLab Document Designer: Spezifikationsmodell, keine HTTP-Laufzeit.
 pydantic>=2.6,<3
+# WebEngine bleibt nur für andere explizite Altfunktionen der Hauptanwendung (Jotform).
 PySide6-WebEngine>=6.7,<7
 
 # macOS Vision-OCR über das integrierte Betriebssystem-Framework; kein Homebrew.
 pyobjc-framework-Vision>=10,<12; sys_platform == "darwin"
 # Browser-Pythonbibliothek wird mit Sortware installiert; Chromium selbst lädt sich bei Erstbedarf.
 playwright>=1.50,<2
+
+# Registrierte Desktop-OAuth-Anwendungen; eigene Client-IDs erforderlich.
+msal>=1.32,<2
+google-auth-oauthlib>=1.2,<2
+
+# CardDAV/vCard und CalDAV/iCalendar
+vobject>=0.9.9,<1

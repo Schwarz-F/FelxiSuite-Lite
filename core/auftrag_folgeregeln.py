@@ -48,9 +48,11 @@ def storno_auswahl_aufteilen(records, stornierbar):
     offen = [r for r in records if r.get('typ') not in ('Storno', 'Abbruch')
              and r.get('status') not in ('storniert', 'abgebrochen')]
     bestellungen = [r for r in offen if r.get('typ') == 'Bestellung']
-    nummern = {r.get('rechnungsnummer') for r in bestellungen}
-    kinder = [r for r in offen if r.get('typ') != 'Bestellung'
-             and r.get('bestellnr') not in nummern]
+    from core.beleg_hierarchie import gleiche_firma, firmenindex
+    index = firmenindex()
+    kinder = [r for r in offen if r.get('typ') != 'Bestellung' and not any(
+        b.get('rechnungsnummer') and b.get('rechnungsnummer') == r.get('bestellnr')
+        and gleiche_firma(b, r, index) for b in bestellungen)]
     recs = [r for r in kinder if stornierbar(r.get('typ', ''))]
     gesperrt = [r for r in kinder if not stornierbar(r.get('typ', ''))]
     return bestellungen, recs, gesperrt

@@ -5,6 +5,22 @@ from html import escape
 from decimal import Decimal, InvalidOperation
 
 
+_HOTEL_INHALT = frozenset({
+    'name', 'link', 'anbieter', 'adresse', 'zimmer', 'tarif', 'angebot', 'details', 'bedingungen',
+    'gesamtpreis', 'preis_pro_nacht', 'preis_pro_person', 'referenzpreis', 'preis_wert',
+    'kurzbeschreibung', 'vergleich_notiz', 'foto',
+})
+
+
+def druckbare_hotel_ids(values):
+    """Defaults such as currencies, dates and empty skeleton options are not quotes."""
+    return sorted({int(m[1]) for key, value in (values or {}).items()
+                   if isinstance(key, str) and isinstance(value, (str, int, float))
+                   and not isinstance(value, bool) and str(value).strip()
+                   and (m := re.fullmatch(r"hotel([1-9][0-9]*)\.([A-Za-z_0-9]+)", key))
+                   and m[2] in _HOTEL_INHALT})
+
+
 def _conditions(text, values):
     pattern=re.compile(r"\{\{\s*#([\w.]+)\s*\}\}(.*?)\{\{\s*/\1\s*\}\}",re.S)
     for _ in range(20):
@@ -44,6 +60,7 @@ def _values(context, rec):
                      "item.preis":"" if note else f"{price:.2f} EUR",
                      "item.gesamt":"" if note else f"{gross:.2f} EUR",
                      "item.mwst":"" if note else f"{rate:g}%"})
+    values.setdefault("bestellnr_label", "Referenz")
     values.setdefault("preise_anzeigen","1")
     values.update(summe_brutto=f"{total:.2f} EUR",summe_netto=f"{netto:.2f} EUR",mwst_summe=f"{total-netto:.2f} EUR")
     paid=money(beleg.get("bezahlter_betrag"))
@@ -89,8 +106,12 @@ def binde_word_spec(spec, context):
     values, rows = _values(context, rec)
     # Hotel blocks use the same flat snapshot keys in the portable designer.
     values = dict(values)
-    ids = sorted({int(match[1]) for key,value in values.items()
-                  if value and (match := re.fullmatch(r"hotel([1-9][0-9]*)\..+", key))})
+    ids = druckbare_hotel_ids(values)
+    for nummer, ident in enumerate(ids, 1):
+        key = f'hotel{ident}.name'
+        if not str(values.get(key) or '').strip():
+            values[key] = f'Hoteloption {nummer}'
+
     def repeat_block(nodes, gruppe, singular, id_liste):
         begin, finish = '{{' + gruppe + '}}', '{{/' + gruppe + '}}'
         start = next((i for i,n in enumerate(nodes) if n.get('props',{}).get('text','').strip() == begin),None)
@@ -126,7 +147,27 @@ def binde_word_spec(spec, context):
             for suffix in suffixes:values.setdefault(f'{singular}{ident}.{suffix}','')
             values[f'{singular}{ident}.nummer']=str(number)
             for node in source:
-                clone=rename(node,ident);expanded.append(clone)
+                clone = rename(node, ident)
+                if gruppe == 'hotels' and clone.get('type') == 'paragraph':
+                    import html
+                    raw = clone.get('props', {}).get('text', '')
+                    if '{{#' in raw:
+                        visible = _conditions(raw, values)
+                        if not html.unescape(re.sub(r'<[^>]+>', '', visible)).strip():
+                            continue
+                expanded.append(clone)
+        # The legacy template put this fixed heading before the repeat marker.
+        # Remove it and precisely the intervening empty layout spacers only.
+        if gruppe == 'hotels' and not expanded:
+            from html import unescape
+            def plain(node):
+                return unescape(re.sub(r'<[^>]+>', '', node.get('props', {}).get('text', ''))).strip().casefold()
+            pos = start - 1
+            while pos >= 0 and (nodes[pos].get('type') == 'spacer'
+                                or (nodes[pos].get('type') == 'paragraph' and not plain(nodes[pos]))):
+                pos -= 1
+            if pos >= 0 and plain(nodes[pos]) == 'die hoteloptionen im detail':
+                start = pos
         nodes[start:end+1]=expanded
     repeat_block(spec['story'], 'hotels', 'hotel', ids)
     service_ids = sorted(int(match[1]) for key, value in values.items()
@@ -145,11 +186,22 @@ def binde_word_spec(spec, context):
         t=_conditions(t,v)
         return re.sub(r"\{\{\s*([\w.]+)\s*\}\}",
                       lambda m: escape(str(v[m[1]])).replace("\n","<br/>") if m[1] in v else m[0], t)
-    def visit(nodes,extra=None):
+    bindings = spec.setdefault("_sortwareDocumentBindings", {})
+    def mark(node, slot, raw, row_index=None):
+        keys=[]
+        for token in re.findall(r"\{\{\s*([\w.]+)\s*\}\}", raw if isinstance(raw,str) else ""):
+            if row_index is not None and token.startswith("item."):
+                token += ":" + str(row_index)
+            if token not in keys:
+                keys.append(token)
+        if keys and node.get("id"):
+            bindings.setdefault(node["id"], {})[slot] = keys
+    def visit(nodes,extra=None,row_index=None):
         for node in nodes:
             p=node.get("props",{})
             if node.get('type') == 'document_header':
                 for key in ('company_text', 'recipient_text', 'details_text', 'sender_text'):
+                    mark(node,key,p.get(key,""),row_index)
                     p[key] = text(p.get(key, ''), extra)
             if node.get("type")=="table" and p.get("wordRepeatRows"):
                 children={x["id"]:x for x in node.get("children",[])}
@@ -163,14 +215,16 @@ def binde_word_spec(spec, context):
                         if source_heights is not None:
                             heights.append(source_heights[i])
                         newrow=[]
-                        for cell in row:
+                        for col, cell in enumerate(row):
                             if isinstance(cell,dict):
                                 copied=[copy.deepcopy(children[n]) for n in cell.get("nodes",[]) if n in children]
                                 for c in copied: c["id"] = c["id"] + "_row" + str(repeat_index)
-                                visit(copied,item)
+                                visit(copied,item,repeat_index if item is not None else row_index)
                                 newchildren.extend(copied)
                                 newrow.append({"nodes":[c["id"] for c in copied]})
-                            else: newrow.append(text(cell,item) if isinstance(cell,str) else cell)
+                            else:
+                                mark(node,f"data:{len(data)}:{col}",cell,repeat_index if item is not None else row_index)
+                                newrow.append(text(cell,item) if isinstance(cell,str) else cell)
                         data.append(newrow)
                     indexmap[i]=(start,max(start,len(data)-1))
                 p["data"]=data
@@ -184,13 +238,18 @@ def binde_word_spec(spec, context):
                 p.pop("wordRepeatRows",None)
                 continue
             if node.get("type") == "table" and isinstance(p.get("data"), list):
+                for ri,row in enumerate(p["data"]):
+                    if isinstance(row,list):
+                        for ci,cell in enumerate(row):
+                            mark(node,f"data:{ri}:{ci}",cell,row_index)
                 p["data"] = [[text(cell, extra) if isinstance(cell, str) else cell for cell in row]
                              if isinstance(row, list) else row for row in p["data"]]
             for key in ("text", "title", "subtitle", "caption"):
                 if isinstance(p.get(key), str):
+                    mark(node,key,p[key],row_index)
                     p[key] = text(p[key], extra)
             if p.get("sortwareImageId"): p["file"]=bild_quelle(p["sortwareImageId"],context)
-            visit(node.get("children",[]),extra)
+            visit(node.get("children",[]),extra,row_index)
     visit(spec["story"])
     for nodes in spec.get("decorations",{}).values(): visit(nodes)
     return spec

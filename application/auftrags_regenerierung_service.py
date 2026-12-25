@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from application.beleg_batch_nummern import freie_stapelnummer
 from core.beleg_regeln import ist_eingang as beleg_ist_eingang, storno_bucht_lager_zurueck
+from core.beleg_hierarchie import auftragskinder, gleiche_firma, firmenindex
 
 
 @dataclass
@@ -28,9 +29,8 @@ def relevante_dokumente(belege, bestellung, automatische_typen):
     if not nr:
         return []
     erlaubt = set(automatische_typen)
-    return [r for r in belege if r is not bestellung
-            and r.get('bestellnr') == nr
-            and r.get('typ') in erlaubt
+    return [r for r in auftragskinder(bestellung, belege)
+            if r.get('typ') in erlaubt
             and r.get('status') != 'storniert']
 
 
@@ -58,6 +58,7 @@ def regeneriere_automatische_dokumente(
     ist_entwurf = bool(bestellung.get('entwurf'))
     timestamp = jetzt or datetime.now()
     neue_id = neue_id or (lambda: uuid4().hex)
+    index = firmenindex()
     for alt in dokumente:
         typ = alt.get('typ')
         if ersetzen or ist_entwurf or alt.get('entwurf'):
@@ -66,7 +67,7 @@ def regeneriere_automatische_dokumente(
             # Kein Storno-Service hier: dieser würde mehrfach speichern,
             # PDFs erzeugen und schon vor dem gemeinsamen Commit drucken.
             if any(r.get('storno_fuer') == alt.get('rechnungsnummer')
-                   for r in batch.eintraege()):
+                   and gleiche_firma(alt, r, index) for r in batch.eintraege()):
                 raise ValueError('Für dieses Dokument existiert bereits ein Storno')
             stornodatensatz = storno_erstellen(alt)
             storno_nr = str(stornodatensatz.get('rechnungsnummer') or '')
@@ -119,5 +120,5 @@ def regeneriere_automatische_dokumente(
         result.neu.append(neu)
     if dokumente:
         batch.verlauf(nr, 'Dokumente neu generiert' +
-                     (' (ersetzt)' if ersetzen else ''))
+                     (' (ersetzt)' if ersetzen else ''), bezug=bestellung)
     return result

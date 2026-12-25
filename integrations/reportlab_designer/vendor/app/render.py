@@ -307,7 +307,7 @@ class StoryBuilder:
     """Baut aus Knoten die ReportLab-Flowable-Liste (den „Story“)."""
 
     def __init__(self, spec: DocumentSpec, styles: dict, warnings: list,
-                 total_pages: Optional[int] = None):
+                 total_pages: Optional[int] = None, geometry=None):
         self.spec = spec
         self.styles = styles
         self.warnings = warnings
@@ -317,12 +317,25 @@ class StoryBuilder:
                                         width=width, height=height)
         self.text_ctx = {k: v for k, v in self.ctx.items() if k != "page"}
         self._counter = 0
+        self._geometry = geometry
+        self._geometry_stack = []
 
     # ------------------------------------------------------------- Bausteine
 
     def build(self) -> list:
         story: list = []
+        try:
+            from ..document_header import dokumentinfo_anker
+        except ImportError:
+            from document_header import dokumentinfo_anker
+        _, metadata = dokumentinfo_anker(self.spec)
         for node in self.spec.story:
+            if node is metadata:
+                continue
+            if node.type == "paragraph" and node.props.get("beleginfoPlacement") == "address_right":
+                # Some specialist formats do not have a document_header.
+                # Preserve the data in the flow, aligned to the same side.
+                node = node.model_copy(update={"props": {**node.props, "align": "right"}})
             self.add(story, node)
         return story
 
@@ -331,7 +344,18 @@ class StoryBuilder:
         if method is None:
             self.warn(node, f"Elementtyp '{node.type}' wird nicht unterstützt.")
             return
-        method(story, node)
+        if self._geometry is None:
+            method(story, node)
+            return
+        start = len(story)
+        self._geometry_stack.append((node.id, node.type, node.props))
+        try:
+            method(story, node)
+            chain = tuple(self._geometry_stack)
+            for flow in story[start:]:
+                self._geometry.install(flow, chain)
+        finally:
+            self._geometry_stack.pop()
 
     def warn(self, node: Node, message: str) -> None:
         self.warnings.append(f"[{node.type}] {message}")
@@ -531,6 +555,12 @@ class StoryBuilder:
         after = self.length(node, "spaceAfter", 0)
         if after:
             story.append(Spacer(1, after))
+
+    def _build_signature_block(self, story: list, node: Node) -> None:
+        from .signature_block import signature_parts
+
+        grouped = node.model_copy(update={"children": signature_parts(node)})
+        self._build_keep_together(story, grouped)
 
     def _build_columns_row(self, story: list, node: Node) -> None:
         """Zwei unabhängig befüllbare Spalten im selben ReportLab-Textfluss.
@@ -1046,10 +1076,12 @@ def draw_decoration(canv, node: Node, ctx: dict, spec: DocumentSpec,
 
     if node.type == 'document_header':
         try:
-            from ..document_header import draw_header
+            from ..document_header import draw_header, dokumentinfo_anker
         except ImportError:
-            from document_header import draw_header
-        draw_header(canv, props, *spec.page.points(), ctx.get('page', 1))
+            from document_header import draw_header, dokumentinfo_anker
+        header_id, metadata = dokumentinfo_anker(spec)
+        draw_header(canv, props, *spec.page.points(), ctx.get('page', 1),
+                    beleginfo=metadata.props if metadata and node.id == header_id else None)
     elif node.type == "word_band":
         styles = build_styles(spec, warnings)
         builder = StoryBuilder(spec, styles, warnings, ctx.get("pages"))
@@ -1291,11 +1323,15 @@ def _canvasmaker(spec: DocumentSpec):
 
 
 def _build_once(spec: DocumentSpec, styles: dict, warnings: list,
-                total_pages: Optional[int]) -> tuple:
+                total_pages: Optional[int], *, native_story=None, geometry=None, ensure_page=False) -> tuple:
     """Einmal rendern -> (bytes, Seitenzahl)."""
     width, height = spec.page.points()
     margins = spec.page.margins
-    builder = StoryBuilder(spec, styles, warnings, total_pages)
+    collector = None
+    if geometry is not None:
+        from .geometry import GeometryMap
+        collector = GeometryMap(geometry, height)
+    builder = StoryBuilder(spec, styles, warnings, total_pages, geometry=collector)
     story = builder.build()
 
     columns = max(1, int(parse_number(spec.page.columns, 1) or 1))
@@ -1306,6 +1342,12 @@ def _build_once(spec: DocumentSpec, styles: dict, warnings: list,
     top = margins.length("top")
     content_w = width - left - right
     frame_w = (content_w - gutter * (columns - 1)) / columns
+    if native_story is not None:
+        story.extend(native_story(frame_w))
+    if ensure_page and not story:
+        # A design containing only page decorations still needs one paper
+        # sheet. This preview-only fallback is not persisted as a user node.
+        story.append(Spacer(1, 1))
 
     def frames(top_margin):
         return [Frame(left + i * (frame_w + gutter), bottom, frame_w,
@@ -1356,14 +1398,21 @@ def _build_once(spec: DocumentSpec, styles: dict, warnings: list,
         pageTemplates=templates,
     )
 
+    canvasmaker = _canvasmaker(spec)
+    if collector is not None:
+        base_maker = canvasmaker
+        def canvasmaker(*a, **kw):
+            # multiBuild makes a new Canvas for each TOC convergence pass.
+            collector.reset()
+            return base_maker(*a, **kw)
     if spec.build.toc:
-        doc.multiBuild(story, canvasmaker=_canvasmaker(spec))
+        doc.multiBuild(story, canvasmaker=canvasmaker)
     else:
-        doc.build(story, canvasmaker=_canvasmaker(spec))
+        doc.build(story, canvasmaker=canvasmaker)
     return doc.filename.getvalue(), doc.page
 
 
-def render_pdf(spec: DocumentSpec, warnings: Optional[list] = None) -> bytes:
+def render_pdf(spec: DocumentSpec, warnings: Optional[list] = None, *, native_story=None, geometry=None, ensure_page=False) -> bytes:
     """PDF aus der Spezifikation erzeugen (bis zu zwei Durchläufe)."""
     warnings = warnings if warnings is not None else []
     if any(n.type == 'document_header' for _, group in spec.decorations.groups() for n in group):
@@ -1379,10 +1428,10 @@ def render_pdf(spec: DocumentSpec, warnings: Optional[list] = None) -> bytes:
 
     needs_second_pass = spec.build.toc or _scan_for(spec, "{pages}")
     if needs_second_pass:
-        _, page_count = _build_once(spec, styles, [], None)
-        raw, _ = _build_once(spec, styles, warnings, page_count)
+        _, page_count = _build_once(spec, styles, [], None, native_story=native_story, ensure_page=ensure_page)
+        raw, _ = _build_once(spec, styles, warnings, page_count, native_story=native_story, geometry=geometry, ensure_page=ensure_page)
         return raw
-    raw, _ = _build_once(spec, styles, warnings, None)
+    raw, _ = _build_once(spec, styles, warnings, None, native_story=native_story, geometry=geometry, ensure_page=ensure_page)
     return raw
 
 

@@ -95,10 +95,8 @@ class FeldBearbeitenDialog(QDialog):
         self.bedingungswerte.setPlaceholderText("z. B. Geschäft, VIP")
         form.addRow("Auswahlwert(e):", self.bedingungswerte)
         lay.addLayout(form)
-        hinweis = QLabel("Eigenschaften stehen allen Datensätzen dieser Verwaltung zur Verfügung. "
-                         "Ein Feldschlüssel ist eindeutig und bleibt nach dem Anlegen erhalten.")
-        hinweis.setWordWrap(True)
-        lay.addWidget(hinweis)
+        from ui.bedienhinweise import als_kurzinfo
+        als_kurzinfo(self.typ, "Eigenschaften stehen allen Datensätzen dieser Verwaltung zur Verfügung.")
         self.typ.currentTextChanged.connect(self._aktualisieren)
         self.bedingungsfeld.currentIndexChanged.connect(self._aktualisieren)
         self._aktualisieren()
@@ -175,18 +173,16 @@ class EigenschaftenVerwaltenDialog(QDialog):
         self.ziel = ziel
         self.cfg = laden(ziel)
         self.setWindowTitle("Eigene Eigenschaften – " + ("Kunden" if ziel == "kunden" else "Artikel"))
-        self.resize(900, 550)
+        from ui.sizing import fit_to_screen
+        fit_to_screen(self, 900, 550)
         layout = QVBoxLayout(self)
-        hinweis = QLabel("Registerkarten und Eigenschaften verwalten. Die Einstellungen gelten "
-                         "für alle Kunden bzw. Artikel; gespeicherte Werte bleiben beim Entfernen "
-                         "einer Felddefinition in den Datensätzen erhalten.")
-        hinweis.setWordWrap(True)
-        layout.addWidget(hinweis)
+        from ui.bedienhinweise import als_kurzinfo
         splitter = QSplitter(Qt.Horizontal)
         layout.addWidget(splitter, 1)
 
         left = QWidget()
         ll = QVBoxLayout(left)
+        ll.setContentsMargins(8, 8, 8, 8)
         ll.addWidget(QLabel("Registerkarten"))
         self.tab_liste = QTableWidget(0, 1)
         self.tab_liste.setHorizontalHeaderLabels(["Name"])
@@ -204,8 +200,11 @@ class EigenschaftenVerwaltenDialog(QDialog):
 
         right = QWidget()
         rr = QVBoxLayout(right)
+        rr.setContentsMargins(8, 8, 8, 8)
         rr.addWidget(QLabel("Eigene Eigenschaften"))
         self.field_liste = QTableWidget(0, 4)
+        als_kurzinfo(self.field_liste, "Die Definition gilt für alle Datensätze. Beim Entfernen eines "
+                     "Feldes bleiben bereits gespeicherte Werte erhalten.")
         self.field_liste.setHorizontalHeaderLabels(["Bezeichnung", "Schlüssel", "Typ", "Registerkarte"])
         self.field_liste.verticalHeader().hide()
         self.field_liste.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -224,6 +223,8 @@ class EigenschaftenVerwaltenDialog(QDialog):
             buttonrow.addWidget(b)
         rr.addLayout(buttonrow)
         splitter.addWidget(right)
+        from ui.stammdaten_splitview import splitter_absichern
+        splitter_absichern(splitter, table_minimum=220, detail_minimum=310)
         splitter.setSizes([265, 635])
         self._refresh()
         self.tab_liste.cellDoubleClicked.connect(lambda *_: self._tab_umbenennen())
@@ -342,10 +343,11 @@ class EigenschaftenVerwaltenDialog(QDialog):
 
 class EigenschaftenBereich(QWidget):
     """Als eigener Detail-Tab verwendbar; Widgets für beliebige Eigenschaftstypen."""
-    def __init__(self, ziel, parent=None):
+    def __init__(self, ziel, parent=None, *, configuration_loader=None):
         super().__init__(parent)
         self.ziel = ziel
-        self.konfiguration = laden(ziel)
+        self._configuration_loader = configuration_loader or laden
+        self.konfiguration = self._configuration_loader(ziel)
         self._originalwerte = {}
         self.modus = "einfach"
         self.widgets = {}
@@ -383,7 +385,7 @@ class EigenschaftenBereich(QWidget):
 
     def aktualisieren(self):
         alt = {**self._originalwerte, **self.rohwerte()}
-        self.konfiguration = laden(self.ziel)
+        self.konfiguration = self._configuration_loader(self.ziel)
         self._anzeigen()
         self.laden(alt)
         self._native_beschriftungen()
@@ -430,7 +432,7 @@ class EigenschaftenBereich(QWidget):
         from shiboken6 import isValid
         if not isValid(self):
             return
-        anwenden(self.parentWidget(), self.ziel, self.modus)
+        anwenden(self.parentWidget(), self.ziel, self.modus, configuration=self.konfiguration)
         # Die Reihenfolge im Designer ist auch die Reihenfolge im echten
         # Stammdatenformular. Nur Registerkarten desselben Fachmoduls
         # verschieben; native Eingabefelder bleiben funktional unverändert.

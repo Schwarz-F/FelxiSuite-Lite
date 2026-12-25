@@ -23,6 +23,9 @@ def _brief_umSchlaege_geordnet():
 class DokumentAusgabeMixin:
 
     def _bon_only_ui_aktualisieren(self):
+        if getattr(self, "_vertragsmodus", False):
+            self._vertragsmodus_aktionen()
+            return
         nur_bon = bool((self.cfg or {}).get("bon_only"))
         if getattr(self, "pdf_preview_host", None) is not None:
             self.pdf_preview_host.setVisible(not nur_bon)
@@ -33,7 +36,8 @@ class DokumentAusgabeMixin:
         if getattr(self, "bon_preview", None) is not None:
             self.bon_preview.setVisible(nur_bon)
         if getattr(self, "btn_bon_prev", None) is not None:
-            self.btn_bon_prev.setVisible(not nur_bon)
+            self.btn_bon_prev.setVisible(not nur_bon and bool(
+                (self.cfg or {}).get("bon_druck", True)))
         if nur_bon and getattr(self, "_prev_timer", None) is not None:
             self._prev_timer.stop()
         self._word_button_aktualisieren()
@@ -67,6 +71,9 @@ class DokumentAusgabeMixin:
 
     def _word_button_aktualisieren(self):
         """Sichtbarkeit folgt dem gewählten Dokument- ODER Auftragstyp."""
+        if getattr(self, "_vertragsmodus", False):
+            self._vertragsmodus_aktionen()
+            return
         self._ausgabe_ui_aktualisieren()
         b = getattr(self, "b_word", None)
         if b is None:
@@ -93,67 +100,72 @@ class DokumentAusgabeMixin:
                                     and self.typ not in ('Kassenbon','Kassenbeleg','Z-Bon','Z-Bericht')))
 
 
-    def _ausgabe_combo(self):
-        """Ausgabe-Combo (Digital / Brief je Umschlag inkl. 'ohne
-        Fenster'). Vorbelegung: NACH_ERSTELLUNG des Dokumenttyps
-        (Dokumente-Tab), sonst die globale Einstellung. Jede Änderung
-        aktualisiert die Live-Vorschau sofort (Brief-Layout vs.
-        Standard)."""
-        umschlaege = ["Digital"] \
-            + [f"Brief ({u['label']})"
-               for u in _brief_umSchlaege_geordnet()]
-        combo = QComboBox()
-        combo.addItems(umschlaege)
-        from ui.ausgabetypen_dialog import output_library
-        from integrations.reportlab_designer.vendor.output_formats import output_choice
-        library=output_library()
-        for meta in library.liste():
-            doc=library.hole(meta['id'])
-            # Unchanged system choices retain their existing rendering path.
-            if doc['spec']['output_format'].get('builtin_key') and doc['revision']==1:
-                continue
-            index=combo.findText(meta['name'])
-            if index<0:
-                combo.addItem(meta['name'],output_choice(doc))
-            else:combo.setItemData(index,output_choice(doc))
-        vorwahl = ""
-        try:
-            ne = (self.cfg or {}).get("nach_erstellung") or {}
-            vorwahl = str(ne.get("ausgabe") or "")
-        except Exception:
-            vorwahl = ""
-        if not vorwahl:
-            vorwahl = str(load_settings(include_secrets=False).get("ausgabe_vorbelegung",
-                                              "Digital"))
-        if vorwahl in umschlaege:
-            combo.setCurrentText(vorwahl)
-        elif combo.findText(vorwahl)>=0:combo.setCurrentText(vorwahl)
-        # Der Typ kann einen registrierten Standard-Ausgabetyp vorgeben.
-        # Die Wahl des konkreten, bereits gespeicherten Dokuments hat Vorrang.
-        standard = (self.cfg or {}).get("ausgabetyp_standard")
-        if standard and not (self.rec or {}).get("ausgabe"):
-            if standard == "Digital":
-                combo.setCurrentText("Digital")
+    @staticmethod
+    def _ausgabe_index(combo, wahl):
+        """Historische Namen/Briefarten auf aktive, versionierte Formate abbilden."""
+        if isinstance(wahl, dict):
+            art = wahl.get('art')
+            if art == 'digital':
+                builtin = 'digital'
+            elif art == 'brief':
+                builtin = 'brief-' + str(wahl.get('umschlag') or 'din-lang')
             else:
+                return -1
+        else:
+            wahl = str(wahl or '')
+            if wahl:
                 for i in range(combo.count()):
                     data = combo.itemData(i)
-                    if isinstance(data, dict) and data.get("format_id") == standard:
-                        combo.setCurrentIndex(i)
-                        break
-        saved=(self.rec or {}).get('ausgabe') or {}
-        if saved.get('format_id') and saved.get('format_spec'):
-            index=next((i for i in range(combo.count()) if isinstance(combo.itemData(i),dict)
-                        and combo.itemData(i).get('format_id')==saved['format_id']),-1)
-            if index<0 or combo.itemData(index).get('format_revision')!=saved.get('format_revision'):
-                combo.addItem((saved.get('label') or 'Ausgabetyp')+f" (gespeichert · v{saved.get('format_revision',1)})",saved);index=combo.count()-1
-            combo.setCurrentIndex(index)
-        elif saved.get('art')=='digital':combo.setCurrentText('Digital')
-        elif saved.get('art')=='brief':
+                    if isinstance(data, dict) and data.get('format_id') == wahl:
+                        return i
+                index = combo.findText(wahl)
+                if index >= 0:
+                    return index
+            builtin = 'digital' if wahl.casefold() == 'digital' else ''
             for u in _brief_umSchlaege_geordnet():
-                if u.get('key')==saved.get('umschlag'):combo.setCurrentText(f"Brief ({u['label']})")
-        if saved.get('art') and not saved.get('format_id') and isinstance(combo.currentData(),dict) and combo.currentData().get('format_id'):
-            combo.addItem(combo.currentText()+' (bisherige Ausgabe)',saved)
-            combo.setCurrentIndex(combo.count()-1)
+                if wahl == f"Brief ({u['label']})":
+                    builtin = 'brief-' + u['key']
+                    break
+        if not builtin:
+            return -1
+        return next((i for i in range(combo.count())
+                     if ((combo.itemData(i) or {}).get('format_spec', {})
+                         .get('output_format', {}).get('builtin_key')) == builtin), -1)
+
+    def _ausgabe_combo(self):
+        """Nur verwaltete Ausgabetypen; historische Format-Snapshots bleiben wählbar."""
+        combo = QComboBox()
+        from ui.ausgabetypen_dialog import output_library
+        from integrations.reportlab_designer.vendor.output_formats import output_choice
+
+        library = output_library()
+        for meta in library.liste():
+            doc = library.hole(meta['id'])
+            combo.addItem(meta['name'], output_choice(doc))
+
+        cfg = self._ausgabe_typ_cfg()
+        einstellungen = load_settings(include_secrets=False)
+        prioritaeten = (cfg.get("ausgabetyp_standard"),
+                        (cfg.get("nach_erstellung") or {}).get("ausgabe"),
+                        einstellungen.get("ausgabe_vorbelegung"), "Digital")
+        for wahl in prioritaeten:
+            if (index := self._ausgabe_index(combo, wahl)) >= 0:
+                combo.setCurrentIndex(index)
+                break
+
+        saved = (self.rec or {}).get('ausgabe') or {}
+        if saved.get('format_id') and saved.get('format_spec'):
+            index = next((i for i in range(combo.count()) if combo.itemData(i) == saved), -1)
+            if index < 0:
+                combo.addItem((saved.get('label') or 'Ausgabetyp')
+                              + f" (gespeichert · v{saved.get('format_revision', 1)})", saved)
+                index = combo.count() - 1
+            combo.setCurrentIndex(index)
+        elif saved.get('art'):
+            index = self._ausgabe_index(combo, saved)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+
         combo.setToolTip(
             "Digital: PDF/E-Mail. Brief: druckoptimiertes Layout mit "
             "Adressfeld exakt am Umschlagfenster — 'Brief ohne Fenster' "
@@ -167,20 +179,7 @@ class DokumentAusgabeMixin:
     def _ausgabe_combo_art(self):
         """Ausgabe-Combo für Aufträge: Vorbelegung aus der Auftragsart
         (auftragstypen.json 'nach_erstellung.ausgabe'), sonst global."""
-        combo = self._ausgabe_combo()
-        if (self.rec or {}).get('ausgabe'):return combo
-        try:
-            from core.auftragstypen import auftragsart_cfg
-            art = (self.auftragsart.currentText()
-                   if getattr(self, "auftragsart", None) is not None
-                   else "")
-            ne = (auftragsart_cfg(art) or {}).get("nach_erstellung") or {}
-            vorwahl = str(ne.get("ausgabe") or "")
-            if vorwahl and combo.findText(vorwahl) >= 0:
-                combo.setCurrentText(vorwahl)
-        except Exception:
-            pass
-        return combo
+        return self._ausgabe_combo()
 
 
     def _ausgabe_wahl(self):
@@ -192,6 +191,10 @@ class DokumentAusgabeMixin:
         from core.dokument_ausgabe_regeln import ausgabetyp_erlaubt
         if combo is None or not ausgabetyp_erlaubt(self._ausgabe_typ_cfg()):
             return None
+        return self._ausgabe_wahl_aus_combo(combo)
+
+    @staticmethod
+    def _ausgabe_wahl_aus_combo(combo):
         if isinstance(combo.currentData(),dict):
             from copy import deepcopy
             return deepcopy(combo.currentData())

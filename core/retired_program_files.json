@@ -1,0 +1,51 @@
+{
+  "core/anpassbarkeit_registry.py": [
+    "92f4544ab11352a9956ab1955a36c6c43e7906690050374d3ccea1573f1ca29b"
+  ],
+  "integrations/reportlab_designer/vendor/app/main.py": [
+    "9fd44f4852ad98bd2df10da93aa64873cd66a35cd235c040fee4b736672771e7",
+    "b05226425eddc4d709cac4495f9b07d20c8820c6e4f2a27ff9376d48ef7dc420"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/app.js": [
+    "58655eef4d3654cc4ce16cf8cfae283919d166f61c6891d840336fe04dab35d1",
+    "d690cd1767a5934b8c20c1c0a66641877771d9e2b2018dce6d9d338e96614161",
+    "f0b58a5629c3f9e4e6cf749b25dd85e084e2db4f3762a65f82ce34bc97ed8859"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/favicon.png": [
+    "ed4667c40a7743ab949ec6e3a3a88453a2325fe7d7cf7db8af05c7893fcfe913"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/index.html": [
+    "93a3ca48d2624000bcc059fa9d7a249a486fa172b5e36d8a0282f013e03b4243"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/native_editor.js": [
+    "436522d0b6848b85d03631b19f516de5ada3887ef95bc6e62125ec0b43b57446"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/output_formats.js": [
+    "3aec801548103aa5ec99e8a8f1493f73d2b155e65f64157d06a4167c97b86e8a",
+    "5c0d6d80b69812a96b41643fbfc3e910fec46371f2cf1da1fd5ee383fad40d71"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/sortware_ui.js": [
+    "efd8c9fda5541f92aad6a68da7e8e029a274d0dc739adb23288e7b11c8d82bb7"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/style.css": [
+    "450a6c98493770a58fb7ec1aafe4ea377d177af23af4fceb49bbe693390447e1"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/vendor/pdfjs/pdf.min.js": [
+    "5b5799e6f8c680663207ac5b42ee14eed2a406fa7af48f50c154f0c0b1566946"
+  ],
+  "integrations/reportlab_designer/vendor/app/static/vendor/pdfjs/pdf.worker.min.js": [
+    "feabdf309770ed24bba31a5467836cdc8cf639c705af27d52b585b041bb8527b"
+  ],
+  "integrations/reportlab_designer/vendor/desktop/server.py": [
+    "7c7281e79d5617c75ed68aeb7fcef7e54dd8880833eaba71ed93bef1d9640ad7"
+  ],
+  "integrations/reportlab_designer/vendor/desktop/sizing.py": [
+    "04ec73cb574e3d320e8aca86d2539a3f047408ce55d66d8ccbe70b8165cc081d"
+  ],
+  "integrations/reportlab_designer/vendor/desktop/window.py": [
+    "eaa88230f102b34fc16d6e4d9b073964df56c7f8460b2eca3bf71ce3673b8980"
+  ],
+  "ui/anpassbarkeit_panel.py": [
+    "4846b8c0a9943d8e6d7d040ba43aec1d33fc6abaeb2e853076f25b13876c93aa"
+  ]
+}

@@ -37,7 +37,7 @@ def _quelle_laden(bereich):
     if bereich == 'lieferanten':
         # Nicht load_lieferanten() verwenden: Diese ruft selbst den
         # Freigabedienst auf. Nur ursprüngliche Lieferanten sind Quelle.
-        return storage._load(storage.LIEFERANTEN_PATH, 'lieferanten')
+        return storage.load_eigene_lieferanten()
     from core.stammdaten_bereiche import datensaetze
     return datensaetze(bereich)
 
@@ -106,6 +106,11 @@ def virtuelle_datensaetze(ziel, *, vorhanden=()):
                         strasse=(anschrift[0] if isinstance(anschrift, list) and anschrift else ''),
                         telefon=mapped.get('telefon', rec.get('telefon','')),
                         email=mapped.get('email',rec.get('email','')))
+                if ziel == 'lieferanten' and not result.get('lieferantennr'):
+                    # Stabile Auswahl auch ohne explizites Nummern-Mapping.
+                    import hashlib
+                    result['lieferantennr'] = 'REF-' + hashlib.sha256(
+                        ident.encode('utf-8')).hexdigest()[:16]
                 ergebnis.append(result)
                 belegte_ids.add(ident)
                 break

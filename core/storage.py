@@ -185,7 +185,35 @@ def load_kunden():
 
 
 def save_kunden(k):
-    _save(KUNDEN_PATH, "kunden", k)
+    # Auch bei einer ausdrücklich ausgelösten Massenlöschung werden
+    # Kundennummern nicht für andere Personen wieder freigegeben.
+    from core.record_operations import kunden_nummern_ohne_nutzlast
+    with transaction():
+        bisher = kunden_nummern_ohne_nutzlast()
+        neu = {str(r.get('kundennr') or '') for r in k}
+        kunden_nummern_reservieren(bisher - neu)
+        _save(KUNDEN_PATH, "kunden", k)
+
+
+def kunden_nummern_reservieren(nummern):
+    nummern = {str(n).strip() for n in nummern if n}
+    if not nummern:
+        return
+    pfad = _daten_pfad("kunden_nummern_reserviert.json")
+    with transaction():
+        bisher = set(load_document(pfad, []))
+        if not nummern <= bisher:
+            save_document(pfad, sorted(bisher | nummern))
+
+
+def geschuetzte_kundennummern():
+    from core.kontakte import laden
+    from core.record_operations import beleg_kundenreferenzen_ohne_nutzlast
+    pfad = _daten_pfad("kunden_nummern_reserviert.json")
+    return (set(load_document(pfad, [])) |
+            {str(x.get('firma_kundennr') or '').strip() for x in laden()
+             if x.get('firma_kundennr')} |
+            beleg_kundenreferenzen_ohne_nutzlast())
 
 
 def load_artikelstamm():
@@ -193,8 +221,18 @@ def load_artikelstamm():
 
 
 # ---------------------------------------------------------------- Lieferanten
+def lieferant_ist_referenz(record):
+    """Freigaben sind Live-Referenzen, niemals eigene Lieferanten."""
+    return bool(record.get('quelle_firma') or record.get('quelle_bereich'))
+
+
+def load_eigene_lieferanten():
+    return [r for r in _load(LIEFERANTEN_PATH, 'lieferanten')
+            if not lieferant_ist_referenz(r)]
+
+
 def load_lieferanten():
-    eigene = _load(LIEFERANTEN_PATH, 'lieferanten')
+    eigene = load_eigene_lieferanten()
     return eigene + _firmen_als_lieferanten(eigene)
 
 
@@ -205,8 +243,15 @@ def _firmen_als_lieferanten(eigene):
 
 
 def save_lieferanten(l):
-    # Referenzierte Firmenprofile niemals als Lieferantenkopie speichern.
-    _save(LIEFERANTEN_PATH, "lieferanten", [r for r in l if not r.get('quelle_firma')])
+    # Keine neuen Kopien von Freigaben persistieren. Bereits irrtümlich
+    # gespeicherte Altkopien bleiben unverändert im Rohbestand erhalten
+    # (können frühere Benutzereingaben enthalten), erscheinen aber nicht
+    # länger anstelle der aktuellen Live-Referenz.
+    with transaction():
+        altkopien = [r for r in _load(LIEFERANTEN_PATH, 'lieferanten')
+                     if lieferant_ist_referenz(r)]
+        eigene = [r for r in l if not lieferant_ist_referenz(r)]
+        _save(LIEFERANTEN_PATH, "lieferanten", eigene + altkopien)
 
 
 # ------------------------------------------------------------ EK-Bestellungen
@@ -265,12 +310,12 @@ def save_artikelstamm(a):
     _save(ARTIKEL_PATH, "artikel", a)
 
 
-def load_belege():
+def load_belege(*, firmenmigration=True):
     records = _load(BELEGE_PATH, "belege")
     from core.firmen_snapshot import (beleg_firma_aenderbar, beleg_firma_ersetzen,
                                      beleg_profilname, firmenprofil_index)
 
-    if any(record.get("unternehmen_profil") for record in records):
+    if firmenmigration and any(record.get("unternehmen_profil") for record in records):
         profile = {p["profil_name"]: p for p in load_profiles() if p.get("profil_name")}
         index = firmenprofil_index(profile.values())
 
@@ -311,22 +356,36 @@ def load_belege():
 class BelegAenderungen(list):
     """Belegliste mit bekannten Änderungen an bestehenden Positionen und Anhängen."""
 
-    def __init__(self, records, basis, positionen):
+    def __init__(self, records, basis, positionen, basis_digest=None):
         super().__init__(records)
         self.basis = basis
         self.positionen = positionen
+        self.basis_digest = basis_digest
 
 
 def save_belege(records):
-    if isinstance(records, BelegAenderungen) and _db.write_collection_delta(
-            BELEGE_PATH, "belege", records.basis,
-            [(pos, records[pos]) for pos in records.positionen],
-            records[len(records.basis):]):
+    if isinstance(records, BelegAenderungen):
+        from core.normalized_store import _digest
+        from core.record_operations import DatensatzKonflikt
+        erwartet = records.basis_digest or _digest(records.basis)
+        with transaction():
+            if (_digest(records.basis) == erwartet and _db.write_collection_delta(
+                    BELEGE_PATH, "belege", records.basis,
+                    [(pos, records[pos]) for pos in records.positionen],
+                    records[len(records.basis):])):
+                return
+            # Delta kann bei normalisierten Altwerten / leerer neuer
+            # Sammlung nicht passen. Nur bei unveränderter Arbeitsbasis
+            # ist der allgemeine Schreibpfad zulässig. Keine alte Liste
+            # über inzwischen gespeicherte fremde Datensätze schreiben.
+            if _digest(load_belege(firmenmigration=False)) != erwartet:
+                raise DatensatzKonflikt("Der Belegbestand wurde zwischenzeitlich geändert. Bitte aktualisieren.")
+            _save(BELEGE_PATH, "belege", records)
         return
     _save(BELEGE_PATH, "belege", records)
 
 
-def belege_unternehmen_zuordnen(ids, profilname):
+def belege_unternehmen_zuordnen(ids, profilname, *, erwartet=None):
     """Ändert Zuordnung und Aussteller-Snapshot der Belege atomar."""
     from core.firmen_snapshot import beleg_firma_aenderbar, beleg_firma_ersetzen
 
@@ -338,6 +397,10 @@ def belege_unternehmen_zuordnen(ids, profilname):
         if ziel is None:
             raise ValueError("Das Zielunternehmen existiert nicht mehr.")
         records = _load(BELEGE_PATH, "belege")
+        if erwartet is not None:
+            from core.normalized_store import _digest
+            if _digest(load_belege(firmenmigration=False)) != erwartet:
+                raise ValueError("Der Belegbestand wurde zwischenzeitlich geändert. Bitte erneut auswählen.")
         if not ids <= {r.get("id") for r in records}:
             raise ValueError("Die Auswahl hat sich geändert. Bitte erneut auswählen.")
         ausgewaehlt = belegketten(records, ids)
@@ -420,16 +483,9 @@ def next_bon_nr():
         return n
 # ---------------------------------------------------------------- Kundennr
 def next_kundennr():
-    """Nächste freie Kundennummer (K-0001, K-0002, ...)."""
-    max_nr = 0
-    for k in load_kunden():
-        nr = str(k.get("kundennr", ""))
-        if nr.startswith("K-"):
-            try:
-                max_nr = max(max_nr, int(nr[2:]))
-            except ValueError:
-                pass
-    return f"K-{max_nr + 1:04d}"
+    """Nächste freie Kundennummer, nicht aus alten Belegen/Kontakten."""
+    from repositories.kunden_repository import KundenRepository
+    return KundenRepository().naechste_nummer()
 
 
 def ensure_kundennrn():
@@ -441,6 +497,10 @@ def ensure_kundennrn():
     """
     kunden = load_kunden()
     max_nr = 0
+    for nr in geschuetzte_kundennummern() if any(not k.get("kundennr") for k in kunden) else ():
+        if nr.startswith("K-"):
+            try: max_nr = max(max_nr, int(nr[2:]))
+            except ValueError: pass
     for k in kunden:
         nr = str(k.get("kundennr", ""))
         if nr.startswith("K-"):

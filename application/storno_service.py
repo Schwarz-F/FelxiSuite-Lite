@@ -16,6 +16,39 @@ def _schluessel(beleg, feld):
     return str(beleg.get(feld) or "").strip()
 
 
+def pos_storno_lagerort(original):
+    """Belegbezogener Verkaufsort, ggf. aus eindeutiger historischer Journalspur.
+
+    Bei fehlendem Nachweis kein Rückbuchen lagergeführter Altpositionen an einen
+    geratenen (heutigen) Ort. Nicht lagerwirksame Altbons bleiben stornierbar.
+    """
+    kasse = original.get("kasse") or {}
+    if kasse.get("verkaufsort_id"):
+        return str(kasse["verkaufsort_id"])
+    nummer = original.get("rechnungsnummer") or ""
+    orte = {str(e["lagerort_id"]) for e in storage._load(storage.WWS_PATH, "journal", [])
+            if e.get("typ") == "Verkauf (Kasse)" and e.get("info") == f"Bon {nummer}"
+            and e.get("lagerort_id")}
+    if len(orte) == 1:
+        return next(iter(orte))
+    if len(orte) > 1:
+        raise StornoKonflikt("Mehrere ursprüngliche Verkaufsorte: Lager-Rückgabe bitte klären.")
+    from core.positionen_bearbeitung import ist_textposition
+    stamm = storage.load_artikelstamm()
+    for item in original.get("items", []):
+        if item.get("text") == "Freitext" or (item.get("leerzeile") and ist_textposition(item)):
+            continue
+        if float(item.get("preis") or 0) < 0:
+            continue
+        ident = item.get("artikel_id")
+        name = str(item.get("name") or "").strip().casefold()
+        kandidat = [a for a in stamm if (str(a.get("id")) == str(ident) if ident
+                      else str(a.get("name") or "").strip().casefold() == name)]
+        if (ident and not kandidat) or any(a.get("bestand") is not None for a in kandidat):
+            raise StornoKonflikt("Ursprünglicher Verkaufsort des Kassenbelegs ist nicht nachweisbar. Lager-Rückgabe bitte klären.")
+    return None
+
+
 class StornoService:
     def __init__(self, session=None):
         self._rechte = FachlicheBerechtigung(session)

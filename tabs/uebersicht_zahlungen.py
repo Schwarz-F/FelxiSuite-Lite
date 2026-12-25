@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QInputDialog
 
-from application.beleg_batch_service import BelegBatch
+from application.beleg_batch_service import BelegBatch, BelegKonflikt
 from application import beleg_zahlung_service as zahlung_service
 from core.beleg_regeln import ist_eingang
 
@@ -19,6 +19,15 @@ def _refresh_nach_zahlung(view, batch):
         view.refresh(zahlung_ids=batch.geaenderte_ids())
     else:
         view.refresh()
+
+
+def _commit_zahlung(view, batch):
+    try:
+        batch.commit()
+    except BelegKonflikt as exc:
+        QMessageBox.warning(view, "Belegbestand geändert", str(exc))
+        return False
+    return True
 
 
 class UebersichtZahlungen:
@@ -37,13 +46,15 @@ class UebersichtZahlungen:
             aktiv = False
         if not aktiv:
             return None
-        nr = rec.get("rechnungsnummer", "")
-        vorhanden = [r for r in (batch.eintraege() if batch else self.app.belege_records)
-                     if r.get("quittung_fuer") == nr
-                     and r.get("typ") == "Quittung"]
-        if vorhanden:
-            return vorhanden[0]     # keine doppelte Quittung
-        return self._erzeuge_quittung(rec, betrag, batch=batch)
+        from core.workflow import quittungs_restbetrag
+        records = batch.eintraege() if batch else self.app.belege_records
+        # Bereits ausgestellte Teilquittungen decken nur ihren Betrag ab.
+        # Wiederholte UI-Aufrufe erzeugen dennoch nie mehr Nachweise als
+        # verbuchte Zahlungen; neue Zahlungseingänge erhalten ihren Beleg.
+        rest = quittungs_restbetrag(rec, records)
+        neu = min(max(0.,round(betrag,2)),rest)
+        if neu <= 0:return None
+        return self._erzeuge_quittung(rec, neu, batch=batch)
 
     def _erzeuge_quittung(self, rechnung, betrag, batch=None):
         """Quittung als Unterdokument einer (Teil-)Zahlung."""
@@ -71,11 +82,13 @@ class UebersichtZahlungen:
              "pdf_pfad": None, "zahlung": None,
              "bestellnr": rechnung.get("bestellnr"),
              "quittung_fuer": rechnung.get("rechnungsnummer")}
+        if rechnung.get("unternehmen_profil"):
+            q["unternehmen_profil"] = rechnung["unternehmen_profil"]
         text = (f"Quittung {q['rechnungsnummer']} über "
                 f"{betrag:.2f} EUR erstellt")
         if batch is not None:
             batch.hinzufuegen(q)
-            batch.verlauf(rechnung.get("bestellnr"), text)
+            batch.verlauf(rechnung.get("bestellnr"), text, bezug=rechnung)
         else:
             # Kompatibilität für direkte Aufrufe außerhalb eines Zahlungsstapels.
             self.app.belege_records.append(q)
@@ -92,7 +105,7 @@ class UebersichtZahlungen:
             tage = int(sk.get("tage") or 0)
         except (ValueError, TypeError):
             return 0.0, None
-        if prozent <= 0 or tage <= 0 or rec.get("skonto_genutzt"):
+        if not 0 < prozent <= 100 or tage <= 0 or rec.get("skonto_genutzt"):
             return 0.0, None
         try:
             d = datetime.strptime(rec.get("datum", ""), "%d.%m.%Y").date()
@@ -106,7 +119,9 @@ class UebersichtZahlungen:
                       - rec.get("bezahlter_betrag", 0), 2)
         if offen <= 0:
             return 0.0, None
-        abzug = round(offen * prozent / 100.0, 2)
+        from core.berechnung import nachlass_betrag
+        try:abzug = nachlass_betrag(offen,prozent,"%")
+        except ValueError:return 0.0,None
         return abzug, (f"{prozent:g} % Skonto bei Zahlung bis "
                        f"{frist.strftime('%d.%m.%Y')}")
 
@@ -117,7 +132,8 @@ class UebersichtZahlungen:
         batch = BelegBatch(self.app.belege_records)
         infos = zahlung_service.vollzahlung(
             batch, recs, self._skonto_abzug, self._quittung_wenn_workflow)
-        batch.commit()
+        if not _commit_zahlung(self, batch):
+            return
         _refresh_nach_zahlung(self, batch)
         if infos:
             QMessageBox.information(
@@ -145,7 +161,8 @@ class UebersichtZahlungen:
         batch = BelegBatch(self.app.belege_records)
         genutzt = zahlung_service.teilzahlung(
             batch, rec, amount, abzug, info, self._quittung_wenn_workflow)
-        batch.commit()
+        if not _commit_zahlung(self, batch):
+            return
         _refresh_nach_zahlung(self, batch)
         if genutzt:
             QMessageBox.information(
@@ -159,7 +176,8 @@ class UebersichtZahlungen:
             return
         batch = BelegBatch(self.app.belege_records)
         zahlung_service.offen_setzen(batch, recs)
-        batch.commit()
+        if not _commit_zahlung(self, batch):
+            return
         _refresh_nach_zahlung(self, batch)
 
     def create_mahnung(self):
@@ -193,7 +211,8 @@ class UebersichtZahlungen:
         bearbeitet["mahnstufe"] = stufe
         bearbeitet["gesamtbetrag"] = round(bearbeitet["gesamtbetrag"] + gebuehr, 2)
         bearbeitet["faellig"] = frist
-        batch.commit()
+        if not _commit_zahlung(self, batch):
+            return
         self.refresh()
 
     def mahnung_stornieren(self):
@@ -250,6 +269,7 @@ class UebersichtZahlungen:
         batch.verlauf(
             rec.get("bestellnr"),
             f"{m['stufe']}. Mahnung zu "
-            f"{rec.get('rechnungsnummer', '')} storniert")
-        batch.commit()
+            f"{rec.get('rechnungsnummer', '')} storniert", bezug=rec)
+        if not _commit_zahlung(self, batch):
+            return
         self.refresh()

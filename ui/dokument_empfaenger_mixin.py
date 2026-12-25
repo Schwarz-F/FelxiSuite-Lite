@@ -79,6 +79,8 @@ class DokumentEmpfaengerMixin:
         if self._empfaenger_quelle == "kunden":
             self._empfaenger_auswahl_id = str(k.get("id") or "")
             self._kunden_stamm_basis = self._empfaenger()
+        if getattr(self, "_vertragsanlage", False):
+            self._vertrag_empfaenger_name_basis = self._empfaenger()["name"]
         self._referenz_kunde_laden()
         self._update_preview()
 
@@ -168,11 +170,12 @@ class DokumentEmpfaengerMixin:
                 f"Kein Kunde mit Kundennr '{nr}' gefunden.", 4000)
 
 
-    def _kunde_waehlen(self):
+    def _kunde_waehlen(self, checked=False, *, parent=None):
+        host = parent if parent is not None else self
         quelle = getattr(self, "_empfaenger_quelle", "kunden")
         if quelle == "kunden":
             from ui.auswahl_dialoge import KundenAuswahlDialog
-            dlg = KundenAuswahlDialog(self, app=self.app)
+            dlg = KundenAuswahlDialog(host, app=self.app)
             if dlg.exec() == QDialog.Accepted and dlg.selected:
                 self._kunde_uebernehmen(dlg.selected)
             return
@@ -182,7 +185,7 @@ class DokumentEmpfaengerMixin:
             cfg = QUELLEN[quelle]
             feld = {"quelle": quelle, "suchfelder": list(cfg["suche"]),
                     "anzeigefeld": cfg["anzeige"]}
-            dlg = DatensatzSuche(feld, getattr(self.app, "session", None), self)
+            dlg = DatensatzSuche(feld, getattr(self.app, "session", None), host)
             if dlg.exec() != QDialog.Accepted or not dlg.gewaehlt:
                 return
             rec = dlg.gewaehlt

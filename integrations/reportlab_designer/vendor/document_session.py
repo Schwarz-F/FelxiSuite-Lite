@@ -95,25 +95,62 @@ def host_info(path):
     return json.loads(p.read_text(encoding='utf-8')) if p.is_file() else None
 
 
-def host_configure(path, number, tabs, embedded=False):
+def host_configure(path, number, tabs, embedded=False, *, contract_clauses=False,
+                   contract_fields=None, contract_bindings=None,
+                   document_fields=None, document_bindings=None):
     laden(path)
-    _write(_validate_path(path).with_suffix('.host.json'),{'number':str(number),'tabs':list(tabs),'embedded':bool(embedded)})
+    info = {"number": str(number), "tabs": list(tabs), "embedded": bool(embedded)}
+    if contract_clauses:
+        info["contractClauses"] = True
+        if contract_fields is not None:
+            info["contractFields"] = contract_fields
+        if contract_bindings is not None:
+            info["contractBindings"] = contract_bindings
+    if document_fields is not None:
+        info["documentFields"] = document_fields
+    if document_bindings is not None:
+        info["documentBindings"] = document_bindings
+    _write(_validate_path(path).with_suffix(".host.json"), info)
 
 
-def host_request(path, action):
-    info=host_info(path)
-    if not info or action not in ['create','sync','cancel','output-formats']+['tab:'+tab for tab in info['tabs']]:
-        raise ValueError('Diese Sortware-Aktion ist nicht verfügbar.')
-    _write(_validate_path(path).with_suffix('.action.json'),{'action':action})
+def _host_action_allowed(info, action):
+    if not info or not isinstance(action, str):
+        return False
+    if action.startswith("document-field:"):
+        key = action.split(":", 1)[1]
+        return bool(any(field.get("key") == key for field in info.get("documentFields") or []))
+    if action.startswith("contract-field:"):
+        key = action.split(":", 1)[1]
+        return bool(info.get("contractClauses") and
+                    any(field.get("key") == key for field in info.get("contractFields") or []))
+    return action in ["create", "sync", "cancel", "output-formats"] + [
+        "tab:" + tab for tab in info.get("tabs", [])]
+
+
+def host_request(path, action, *, fields=None, revision=None):
+    info = host_info(path) or {}
+    if fields is not None or revision is not None or not _host_action_allowed(info, action):
+        raise ValueError("Diese Sortware-Aktion ist nicht verfügbar.")
+    target = _validate_path(path).with_suffix(".action.json")
+    with _lock(target.parent):
+        if target.is_file():
+            raise ValueError("Eine andere Aktion ist noch offen. Bitte versuche es gleich erneut.")
+        _write(target, {"action": action})
 
 
 def host_consume(path):
-    p=_validate_path(path).with_suffix('.action.json')
-    if not p.is_file():return None
-    action=json.loads(p.read_text(encoding='utf-8')).get('action')
-    p.unlink()
-    info=host_info(path) or {}
-    if action in ['create','sync','cancel','output-formats']+['tab:'+tab for tab in info.get('tabs',[])]:return action
+    p = _validate_path(path).with_suffix(".action.json")
+    if not p.is_file():
+        return None
+    with _lock(p.parent):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        p.unlink(missing_ok=True)
+    action = data.get("action")
+    if isinstance(action, str) and _host_action_allowed(host_info(path) or {}, action):
+        return action
     return None
 
 

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QComboBox, QGroupBox)
 
 from core.mailer import (MAIL_TEMPLATES, DEFAULT_MAIL_TEMPLATES,
-                         save_mail_templates)
+                         load_mail_overrides, load_mail_templates, save_mail_templates)
 
 
 class MailvorlagenPanel(QWidget):
@@ -57,7 +57,7 @@ class MailvorlagenPanel(QWidget):
 
     # ------------------------------------------------------------- Helpers
     def _laden(self, typ):
-        tpl = MAIL_TEMPLATES.get(typ, {})
+        tpl = load_mail_templates().get(typ, {})
         self.mail_subject.setText(tpl.get("betreff", ""))
         self.mail_body.setPlainText(tpl.get("text", ""))
 
@@ -66,17 +66,27 @@ class MailvorlagenPanel(QWidget):
 
     def _speichern(self):
         typ = self.mail_typ_combo.currentText()
-        MAIL_TEMPLATES[typ] = {"betreff": self.mail_subject.text(),
-                               "text": self.mail_body.toPlainText()}
-        save_mail_templates(MAIL_TEMPLATES)
+        vorlagen = load_mail_overrides()
+        vorlagen.setdefault(typ, {}).update(betreff=self.mail_subject.text(),
+                                             text=self.mail_body.toPlainText())
+        save_mail_templates(vorlagen)
+        MAIL_TEMPLATES.clear()
+        MAIL_TEMPLATES.update(load_mail_templates())
         self.app.statusBar().showMessage(
             f"E-Mail-Vorlage '{typ}' gespeichert.", 4000)
 
     def _zuruecksetzen(self):
         typ = self.mail_typ_combo.currentText()
         if typ in DEFAULT_MAIL_TEMPLATES:
-            MAIL_TEMPLATES[typ] = dict(DEFAULT_MAIL_TEMPLATES[typ])
-            save_mail_templates(MAIL_TEMPLATES)
+            vorlagen = load_mail_overrides()
+            eintrag = vorlagen.get(typ, {})
+            for feld in ("betreff", "text"):
+                eintrag.pop(feld, None)
+            if not eintrag:
+                vorlagen.pop(typ, None)
+            save_mail_templates(vorlagen)
+            MAIL_TEMPLATES.clear()
+            MAIL_TEMPLATES.update(load_mail_templates())
             self._laden(typ)
             self.app.statusBar().showMessage(
                 f"E-Mail-Vorlage '{typ}' zurückgesetzt.", 4000)

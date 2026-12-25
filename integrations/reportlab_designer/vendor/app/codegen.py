@@ -280,7 +280,7 @@ BUILD_TEMPLATE = '''
 #  Dokument aufbauen
 # =========================================================================
 
-def build(target="__OUTPUT__", total_pages=None, first_pass=False):
+def build(target=__OUTPUT__, total_pages=None, first_pass=False):
     """PDF erzeugen und den Pfad zurückgeben.
 
     Bei aktivem Inhaltsverzeichnis oder {pages}-Platzhaltern sind zwei
@@ -373,7 +373,7 @@ def _canvasmaker():
 
 
 if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else "__OUTPUT__"
+    out = sys.argv[1] if len(sys.argv) > 1 else __OUTPUT__
     print("Geschrieben:", build(out))
 '''
 
@@ -449,6 +449,7 @@ def _emitters(spec: DocumentSpec) -> dict:
         "next_page_template": lambda s, n, e: [
             f"{e}story.append(NextPageTemplate({_lit(str(n.props.get('name') or 'main'))}))"],
         "keep_together": _emit_keep_together,
+        "signature_block": _emit_signature_block,
         "table": _emit_table,
         "image": _emit_image,
         "drawing": _emit_drawing,
@@ -628,6 +629,12 @@ def _emit_page_number(spec: DocumentSpec, node: Node, indent: str) -> list:
     ]
 
 
+def _emit_signature_block(spec: DocumentSpec, node: Node, indent: str) -> list:
+    from .signature_block import signature_parts
+
+    return _emit_keep_together(spec, node.model_copy(update={"children": signature_parts(node)}), indent)
+
+
 def _emit_keep_together(spec: DocumentSpec, node: Node, indent: str) -> list:
     """Kind-Elemente in einen eigenen Block schreiben und zusammenhalten."""
     var = f"block_{_id(node.id)}"
@@ -676,17 +683,17 @@ def _emit_table(spec: DocumentSpec, node: Node, indent: str) -> list:
     lines.append(f"{indent}table_{_id(node.id)} = Table(")
     lines.append(f"{indent}    cell_table(data_{_id(node.id)}, styles[{_lit(cell_style)}], "
                  f"head_style=bold_variant(styles[{_lit(cell_style)}]), header_row={_bool(header_on)}),")
-    lines.append(f"{indent}    colWidths={[round(c, 4) for c in cols] if cols else None},")
+    lines.append(f"{indent}    colWidths={[round(c, 4) if c is not None else None for c in cols] if cols else None},")
     if rows_h:
         lines.append(f"{indent}    rowHeights={[round(r, 4) if r is not None else None for r in rows_h]},")
     lines.append(f"{indent}    repeatRows={int(parse_number(node.props.get('repeatRows'), 0) or 0)},")
     lines.append(f"{indent}    hAlign={_lit(str(node.props.get('hAlign') or 'left').upper())},")
     lines.append(f"{indent}    splitInRow={1 if as_bool(node.props.get('splitInRow')) else 0},")
     lines.append(f"{indent})")
-    lines.append(f"{indent}table_{_id(node.id)}.style = TableStyle([")
+    lines.append(f"{indent}table_{_id(node.id)}.setStyle(TableStyle([")
     for cmd in _table_commands(spec, node, header_on):
         lines.append(f"{indent}    {cmd},")
-    lines.append(f"{indent}])")
+    lines.append(f"{indent}]))")
     lines.append(f"{indent}table_{_id(node.id)}.spaceBefore = {_unit(node.props.get('spaceBefore'), '2mm')}")
     lines.append(f"{indent}table_{_id(node.id)}.spaceAfter = {_unit(node.props.get('spaceAfter'), '4mm')}")
     lines.append(f"{indent}story.append(table_{_id(node.id)})")
@@ -1221,7 +1228,7 @@ def generate_code(spec: DocumentSpec, output_name: str | None = None) -> str:
     )
 
     build_code = (BUILD_TEMPLATE
-                  .replace("__OUTPUT__", output)
+                  .replace("__OUTPUT__", _lit(output))
                   .replace("__FRAMES__", "make_frames()")
                   .replace("__ENCRYPT__", encrypt_src)
                   .replace("__TITLE__", _lit(title))

@@ -5,11 +5,12 @@ import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 if __package__:
-    from . import update_sicherung as sicherung
+    from . import update_sicherung as sicherung, update_retirement as retirement
     from .profilsperre import profilsperre
     from .update_signatur import manifest_verifizieren
 else:
     import update_sicherung as sicherung
+    import update_retirement as retirement
     from profilsperre import profilsperre
     from update_signatur import manifest_verifizieren
 
@@ -119,8 +120,10 @@ def main(work, report=lambda *a: None):
     manifest = json.loads((work / "signed-manifest.json").read_text(encoding="utf-8"))
     manifest_verifizieren(manifest)
     if (manifest["version"] != plan["version"] or manifest["files"] != plan["file_hashes"]
-            or list(manifest["files"]) != plan["files"] or manifest.get("notes", "") != plan.get("notes", "")):
+            or list(manifest["files"]) != plan["files"] or manifest.get("notes", "") != plan.get("notes", "")
+            or manifest.get("retired", {}) != plan.get("retired", {})):
         raise ValueError("Installationsplan stimmt nicht mit dem signierten Manifest überein.")
+    retirement.validate(manifest.get("retired", {}), manifest["files"])
     root = Path(plan["root"]).resolve()
     with installationssperre(root):
         pending = _unterbrechung(root)
@@ -161,14 +164,30 @@ def _umstellen(work, plan, root, pending, report):
                     raise ValueError(f"Update-Nutzdaten wurden verändert: {name}")
     if shutil.disk_usage(root).free < sum((work / "payload" / name).stat().st_size for name in files):
         raise RuntimeError("Zu wenig Speicherplatz für die Installation")
+    plan = dict(plan)
+    plan["retire_selected"] = retirement.select(root, plan.get("retired", {}),
+                                                plan.get("data_dirs", ()), report)
     bestand = sicherung.erstellen(work, root, plan, report)
     sicherung.atomar_schreiben(pending, json.dumps({"work": str(work)}).encode("utf-8"))
 
     p = None
     try:
         for i, name in enumerate(files, 1):
-            sicherung.atomar_kopieren(work / "payload" / name, sicherung.sichere_datei(root, name))
+            ziel = sicherung.sichere_datei(root, name)
+            sicherung.atomar_kopieren(work / "payload" / name, ziel)
+            if os.name != "nt" and name in retirement.EXECUTABLES:
+                ziel.chmod(ziel.stat().st_mode | 0o100)
             report("Programmdateien installieren", i, total, name)
+        for name, digest in plan["retire_selected"].items():
+            ziel = retirement.candidate(root, name, plan.get("data_dirs", ()))
+            # The backup and the still-installed file must both match the
+            # authenticated known historical fingerprint directly before unlink.
+            if (ziel is None or retirement.digest(ziel) != digest
+                    or retirement.digest(work / "backup" / name) != digest):
+                report("Abweichende Altdatei beibehalten", 0, 0, name)
+                continue
+            ziel.unlink()
+            report("Veraltete Programmdatei entfernt", 0, 0, name)
         marker = work / "started"
         env = dict(os.environ, FELXI_UPDATE_HEALTH=str(marker))
         if plan.get("active_data_dir"):

@@ -25,10 +25,10 @@ _ALIASE = {
 }
 
 
-def anwenden(root, ziel, modus='alle'):
+def anwenden(root, ziel, modus='alle', *, configuration=None):
     if root is None:
         return 0
-    fields = system_felder(ziel, laden(ziel).get('system_felder'))
+    fields = system_felder(ziel, (laden(ziel) if configuration is None else configuration).get('system_felder'))
     known = {}
     for f in fields:
         # Nur tatsächlich bereits implementierte Qt-Eingabefelder erfassen.

@@ -191,6 +191,7 @@ SEITEN_WERKZEUGE = {
     "bondruck": "bondruck_tab",
     "personal": "personal_tab",
     "dokumente": "dokumente_tab",
+    "kommunikation": "kommunikation_tab",
     "einstellungen": "settings_tab",
 }
 
@@ -204,6 +205,15 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         super().__init__()
         self.setWindowTitle("FelxiSuite Lite")
         self.setWindowIcon(app_icon())
+        _anzeige = load_settings(include_secrets=False)
+        from ui.fensterglas import erstelle_fensterglas, glas_einstellungen
+        _glas_modus, _glas_stufe = glas_einstellungen(_anzeige)
+        # Der Glas-Controller braucht die vom Theme gesetzte Anwendungs-
+        # palette, nicht die bereits durch transparentes Fenster-QSS
+        # veränderte Widgetpalette (Window kann dabei transparent werden).
+        # Die dynamische Quelle folgt auch späteren Themewechseln.
+        self.fensterglas = erstelle_fensterglas(self, _glas_modus, _glas_stufe,
+                                               palette_provider=QGuiApplication.palette)
         fit_to_screen(self, 1400, 940, min_w=1000, min_h=640)
         # Mindestgröße: verhindert, dass Topbar/Tab-Leiste kollabieren,
         # wenn das Fenster (Frameless) an der Oberkante verkleinert
@@ -260,11 +270,15 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         # setCentralWidget-/setWindowFlags-Rundreisen beim vollen
         # Widget-Baum kosteten dabei ~4,5 s. Die Ziel-Shell wird jetzt
         # direkt gebaut; der Live-Wechsel (_switch_shell) bleibt unverändert.
-        _modus = load_settings(include_secrets=False).get("ansicht_modus")
+        _modus = _anzeige.get("ansicht_modus")
         _modus = _modus if _modus in ("ribbon", "frameless", "browser") else "sidebar"
+        if self.fensterglas and not IS_MAC:
+            # DWM integriert die nativen Schaltflächen ins Ribbon. Die
+            # eigentliche Navigationspräferenz bleibt unverändert gespeichert.
+            _modus = "ribbon"
         self._ansicht_modus = _modus
-        self.tabs = (RibbonShell() if _modus in ("ribbon", "frameless")
-                     else BrowserShell() if _modus == "browser" else SidebarShell())
+        from ui.workspace_shell import create_workspace_shell
+        self.tabs = create_workspace_shell(_modus)
         self.setCentralWidget(self.tabs)
         # Fenster-Flags/Frameless JETZT - der Widget-Baum ist noch leer.
         # setWindowFlags bei vollem Baum kostet ~0,9 s (Qt polit den
@@ -345,6 +359,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             idx_wws = self.tabs.addTab(self.wws_tab, "Warenwirtschaft")
             self.tabs.defineSubPages(
                 idx_wws, self._subpages(self.wws_tab.sub))
+        from ui.kommunikation_tab import KommunikationTab
+        self.kommunikation_tab = _modul_laden("Kommunikation", lambda: KommunikationTab(self))
+        self.tabs.addTab(self.kommunikation_tab, "Kommunikation")
         self.reports_tab = _modul_laden("Reports", lambda: ReportsTab(self, initial_refresh=False) if ReportsTab else None)
         if self.reports_tab:
             self.tabs.addTab(self.reports_tab, "Reports")
@@ -375,7 +392,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
 
         start_phase("Module wurden geladen – Zugriffsrechte werden geprüft")
         # ---- Rechte + Module auf Tabs anwenden (shell-unabhängig) ----
-        TAB_RECHT = {"Dashboard": "tab_uebersicht", "Aufträge": "tab_uebersicht", "Dokumente": "tab_uebersicht", "Kunden": "tab_kunden",
+        TAB_RECHT = {"Dashboard": "tab_uebersicht", "Aufträge": "tab_uebersicht", "Finanzen": "tab_uebersicht", "Dokumente": "tab_uebersicht", "Kunden": "tab_kunden",
                      "Kasse": "tab_kasse",
                      "Kassenverwaltung": "tab_kassenverwaltung",
                      # Zusammengeführtes Modul (Artikelverwaltung +
@@ -388,7 +405,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                      "Reports": "tab_reports", "Bondruck": "tab_bondruck",
                      "Personal": "tab_personal",
                      "Dokumente & Vorlagen": "tab_einstellungen",
-                     "Einstellungen": "tab_einstellungen"}
+                     "Einstellungen": "tab_einstellungen",
+                     "Kommunikation": "tab_kommunikation"}
         self.TAB_RECHT = TAB_RECHT
         # ---- Eigene Seiten des UI-Layouts (Designer) anlegen ----------
         # VOR den Rechten: die neuen Tabs brauchen ihren Schlüssel in
@@ -546,6 +564,16 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         self._reiseabruf_timer.setInterval(120_000)
         self._reiseabruf_timer.timeout.connect(self._reiseantworten_abrufen)
         self._reiseabruf_timer.start()
+
+        # Nichtbindende Reiseplanungspost unabhängig vom Vertragsannahme-Workflow.
+        self._reisehinweise_timer = QTimer(self)
+        self._reisehinweise_timer.setInterval(30_000)
+        self._reisehinweise_timer.timeout.connect(self._reisehinweise_pruefen)
+        self._reisehinweise_timer.start()
+        self._reisehinweise_job = False
+        self._reisehinweise_legacy_zuletzt = None
+        self._reisehinweise_signatur = None
+        self._reisehinweise_aktualisieren(force=True)
 
         # Word-Daemon vorwärmen: EINE dauerhafte Word-Instanz für alle
         # PDF-Konvertierungen (statt 2–5 s Kaltstart je Vorschau/Export).
@@ -774,6 +802,18 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
     # ------------------------------------------------------------ Hilfen
     def _vollbild_umschalten(self):
         """F11 wechselt zuverlässig zwischen Vollbild und vorherigem Zustand."""
+        glas = getattr(self, "fensterglas", None)
+        if glas is not None and glas.arbeitsflaeche_verfuegbar():
+            if glas.modus == "macos":
+                glas.arbeitsflaeche_umschalten()
+                return
+            if not glas.arbeitsflaeche_umschalten():
+                self.statusBar().showMessage("Arbeitsfläche konnte nicht übernommen werden.", 3500)
+            elif glas.arbeitsflaeche_aktiv():
+                self.statusBar().showMessage("Bildschirmfüllend mit Glas aktiv · F11 zum Zurückwechseln", 4500)
+            else:
+                self.statusBar().clearMessage()
+            return
         if self.isFullScreen():
             if self._vollbild_vorher_maximiert:
                 self.showMaximized()
@@ -783,11 +823,28 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             self._vollbild_vorher_maximiert = self.isMaximized()
             self.showFullScreen()
 
+    def _ticket_glocke_datenschutz(self):
+        glocke = getattr(getattr(self, 'tabs', None), 'ticket_bell', None)
+        if glocke is not None:
+            glocke.privacy_changed()
+        kommunikation = getattr(self, "kommunikation_tab", None)
+        if kommunikation is not None and hasattr(kommunikation, "privacy_changed"):
+            kommunikation.privacy_changed()
+        firma=getattr(getattr(self,"settings_tab",None),"firma",None)
+        panel=getattr(firma,"mail_panel",None)
+        if panel is not None:
+            if getattr(self,"_gesperrt",False) or getattr(self,"_logged_out",False):panel.invalidate()
+            else:panel.set_company(getattr(firma,"_geladenes_profil",None))
+        self._reisehinweise_aktualisieren(force=True)
+
     def _anwendung_sperren(self):
         from ui.sperrbildschirm import pin_vorbereiten, Sperrbildschirm
         if not pin_vorbereiten(self.session, self):
             return
         self._gesperrt = True
+        from ui.designer_host_security import suspend_designers, resume_designers, active_designers, close_designers
+        designer_state = suspend_designers(self)
+        self._ticket_glocke_datenschutz()
         # Globale Shortcuts dürfen die PIN-Sperre nicht umgehen oder den
         # Fensterzustand unter dem modalen Bildschirm verändern.
         from PySide6.QtGui import QShortcut
@@ -806,17 +863,37 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             screen.aktiviere_tastatureingabe()
             screen.pin.setFocus()
             try:
-                loop.exec()  # Hauptfenster bleibt durch Overlay unbedienbar
+                while True:
+                    loop.exec()  # Hauptfenster bleibt durch Overlay unbedienbar
+                    if not screen.abmelden:
+                        break
+                    confirmed = (not active_designers(self) or QMessageBox.question(self, "Abmelden",
+                            "Es sind noch Dokumenteditoren geöffnet. Beim Abmelden werden deren "
+                            "ungespeicherte Änderungen verworfen. Trotzdem abmelden?",
+                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes)
+                    if confirmed:
+                        # Keep the PIN overlay visible until the main close
+                        # actually succeeds; another open form may veto it.
+                        close_designers(self, locked_discard=True)
+                        self._logged_out = True
+                        if self.close():
+                            break
+                        self._logged_out = False
+                    # Logout cancelled: stay locked, do not reveal documents.
+                    screen.abmelden = False
+                    screen._erlaubt = False
+                    screen.aktiviere_tastatureingabe()
+                    screen.pin.setFocus()
             finally:
                 screen.beende_tastatureingabe()
             screen.hide()
             screen.deleteLater()
             self._sperr_overlay = None
-            if screen.abmelden:
-                self._logged_out = True
-                self.close()
         finally:
             self._gesperrt = False
+            if not getattr(self, "_logged_out", False):
+                resume_designers(designer_state)
+            self._ticket_glocke_datenschutz()
             for shortcut, vorher_an in shortcuts:
                 try:
                     shortcut.setEnabled(vorher_an)
@@ -827,8 +904,14 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         """Abmelden über das Benutzer-Menü: Fenster schließen, main.py
         zeigt danach erneut den Login-Dialog."""
         if self.ask("Abmelden", "Möchten Sie sich wirklich abmelden?"):
+            from ui.designer_host_security import close_designers
+            if not close_designers(self):
+                return
             self._logged_out = True
-            self.close()
+            self._ticket_glocke_datenschutz()
+            if not self.close():
+                self._logged_out = False
+                self._ticket_glocke_datenschutz()
 
     def info(self, title, text):
         QMessageBox.information(self, title, text)
@@ -841,6 +924,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         return art if capital else art.lower()
 
     def error(self, title, text):
+        from core.fehlerbericht import record_action
+        record_action("Fehlerdialog angezeigt")
         QMessageBox.critical(self, title, text)
 
     def ask(self, title, text):
@@ -901,6 +986,24 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         """Firmenauswahl in der Topbar -> Profil in 'Firma & Logo' laden."""
         if not name:
             return
+        from ui.designer_host_security import company_change_allowed
+        if not company_change_allowed(self, name):
+            return
+        kommunikation = getattr(self, "kommunikation_tab", None)
+        if kommunikation is not None and hasattr(kommunikation, "mail"):
+            composer = kommunikation.mail._composer
+            if composer is not None and composer.isVisible():
+                if QMessageBox.question(self, "Firma wechseln",
+                    "Der offene Mailentwurf wird beim Firmenwechsel geschlossen. Fortfahren?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    old = kommunikation.mail.ctx
+                    if old is not None:
+                        pick=self.tabs.company_pick
+                        pick.blockSignals(True);pick.setCurrentText(old.firma);pick.blockSignals(False)
+                    return
+            kommunikation.privacy_changed()
+        from core.fehlerbericht import record_action
+        record_action("Firmenprofil gewechselt")
         firma = (getattr(self.settings_tab, "firma", None)
                  if self.settings_tab else None)
         if firma is not None and hasattr(firma, "_load_profile"):
@@ -916,6 +1019,10 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         for view in (self.uebersicht_tab, getattr(self, "beleg_dokumente_tab", None)):
             if view is not None:
                 view.profil_gewechselt()
+        view = getattr(self, "kommunikation_tab", None)
+        if view is not None and (view.profil is not None or self.tabs.currentWidget() is view):
+            view.refresh()
+        self._reisehinweise_aktualisieren(force=True)
 
     def _sync_bon_drucker(self):
         try:
@@ -1030,24 +1137,27 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
 
     def set_kassen_status(self, offen, seit="", bargeld=0.0,
                           card_only=False):
-        """Kassen-Status in der Statusleiste spiegeln (Badge ganz
-        rechts in der Zeile mit 'Ansicht: …'; Kasse aktiv = grün,
-        geschlossen = rot, ohne Umrandung)."""
-        if offen:
-            txt = ("● KASSE GEÖFFNET" if card_only
-                   else f"● KASSE GEÖFFNET · {float(bargeld or 0):.2f} EUR")
-            if seit:
-                txt += f" · seit {seit}"
-        else:
-            txt = "● KASSE GESCHLOSSEN"
+        """Einen gemeinsamen Kassenstatus in der dauerhaften Fußleiste zeigen."""
+        from core.format_de import fmt_eur
         badge = getattr(self, "kassen_badge", None)
         if badge is None:
             return
+        if offen:
+            modus = "Nur Karte" if card_only else "Bargeld: " + fmt_eur(bargeld or 0)
+            text = "Kasse geöffnet · " + (modus if card_only else fmt_eur(bargeld or 0))
+            kurzinfo = "Kasse geöffnet · " + modus
+            if seit:
+                kurzinfo += f" · seit {seit}"
+        else:
+            text = kurzinfo = "Kasse geschlossen"
+        badge.setText(text)
+        badge.setAccessibleName(kurzinfo)
+        badge.setToolTip(kurzinfo)
         farbe = "#4caf7d" if offen else "#e05c5c"
-        badge.setText(txt)
-        badge.setStyleSheet(
-            "QLabel#kassenBadge { font-size: 11px; font-weight: 600;"
-            f" color: {farbe}; background: transparent; border: none; }}")
+        stil = ("QLabel#kassenBadge { font-size: 11px; font-weight: 600;"
+                f" color: {farbe}; background: transparent; border: none; }}")
+        if badge.styleSheet() != stil:
+            badge.setStyleSheet(stil)
         badge.setVisible(True)
 
     def _unbearbeitetes_vor_tabwechsel(self, previous):
@@ -1106,6 +1216,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         pages = getattr(self.tabs, "_pages", [])
         i = self.tabs.currentIndex()
         title = pages[i].get("title", "Tab") if 0 <= i < len(pages) else "Tab"
+        from core.fehlerbericht import record_area
+        record_area(title)
         with self._perf_log.section(f"Tabwechsel {title}", threshold_ms=120):
             self._on_tab_changed_arbeit(_idx)
         self._perf_log.flush("Langsamer Tabwechsel")
@@ -1124,7 +1236,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         titel = pages[i].get("title") if 0 <= i < len(pages) else None
         if titel == "Dashboard" and getattr(self, "dashboard_tab", None):
             self.dashboard_tab.refresh()
-        elif titel in ("Aufträge", "Dokumente") and getattr(self, "uebersicht_tab", None):
+        elif titel == "Kommunikation":
+            self.tabs.currentWidget().refresh()
+        elif titel in ("Aufträge", "Finanzen", "Dokumente") and getattr(self, "uebersicht_tab", None):
             self.belege_tree = self._aktive_belegansicht().tree
             # Nur geänderte Belege neu rendern. Das erstmalige Öffnen
             # baut den Baum auf allen Plattformen einmalig auf.
@@ -1165,8 +1279,11 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         elif titel == "Reports" and getattr(self, "reports_tab", None):
             self.reports_tab.refresh()
         elif titel == "Personal" and getattr(self, "personal_tab", None):
-            # Nicht beim blossen Tabwechsel alle Personal-/Lohndaten laden.
-            self.personal_tab.refresh_sichtbar()
+            # Die Shell lädt ihre gewählte Unterseite bereits beim Öffnen.
+            # Nur der Übergang ohne Subpage-Stack benötigt diesen Fallback.
+            if not (isinstance(self.tabs, (RibbonShell, SidebarShell))
+                    and 0 <= i < len(pages) and pages[i].get("sub")):
+                self.personal_tab.refresh_sichtbar()
 
         # Band immer nachziehen: die Auswahl-/Status-Prädikate hängen an
         # den Seiten, und ein beim Start abgebrochener Kopplungsversuch
@@ -1206,14 +1323,26 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                             for s in QGuiApplication.screens())
             if on_screen:
                 self.move(x, y)
-        if st.get("maximiert"):
-            self.setWindowState(Qt.WindowMaximized)
+        if st.get("maximiert") or st.get("glas_arbeitsflaeche"):
+            if self.fensterglas is not None:
+                # Nie vor dem ersten HWND in das native Windows-Maximum starten:
+                # Das wuerde die DWM-Transparenz nach dem Login abdunkeln.
+                self.fensterglas.start_arbeitsflaeche_vormerken()
+            else:
+                self.setWindowState(Qt.WindowMaximized)
 
     def _fenster_geometrie_speichern(self):
         """Aktuelle Fenstergeometrie in ui_state.json schreiben
         (maximiert: Flag + die Normalgeometrie zum Wiederherstellen)."""
         d = load_ui_state()
-        if self.windowState() & Qt.WindowMaximized:
+        glas = getattr(self, "fensterglas", None)
+        vorher = glas.arbeitsflaeche_vorher() if glas is not None else None
+        if vorher is not None:
+            norm, maximiert = vorher
+            d["fenster"] = {"maximiert": maximiert, "glas_arbeitsflaeche": True,
+                            "w": norm.width(), "h": norm.height(),
+                            "x": norm.x(), "y": norm.y()}
+        elif self.windowState() & Qt.WindowMaximized:
             norm = self.normalGeometry()
             d["fenster"] = {"maximiert": True, "w": norm.width(),
                             "h": norm.height(), "x": norm.x(),
@@ -1224,6 +1353,71 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                             "h": g.height(), "x": self.x(), "y": self.y()}
         save_ui_state(d)
 
+    def _reisehinweise_aktualisieren(self, force=False):
+        from services import reise_benachrichtigungen as hinweise
+        try:
+            meldungen = hinweise.notifications(self)
+        except (RuntimeError, ValueError, OSError):
+            meldungen = []
+        signatur = tuple((e["id"],e.get("beleg_id"),e.get("status"),e.get("firma"))
+                         for e in meldungen)
+        if not force and signatur==getattr(self,"_reisehinweise_signatur",None):
+            return
+        self._reisehinweise_signatur=signatur
+        glocke=getattr(getattr(self,"tabs",None),"ticket_bell",None)
+        update=getattr(glocke,"reise_aktualisieren",None)
+        if callable(update):update()
+        for view in (getattr(self,"uebersicht_tab",None),getattr(self,"beleg_dokumente_tab",None)):
+            update=getattr(view,"reise_hinweise_aktualisieren",None)
+            if callable(update):update()
+        klient=getattr(getattr(self,"kommunikation_tab",None),"mail",None)
+        update=getattr(klient,"reise_hinweise_aktualisieren",None)
+        if callable(update):update()
+
+    def _reisehinweise_pruefen(self):
+        """Während der freigegebenen Sitzung im Hintergrund alle aktiven Firmenkonten lesen."""
+        if getattr(self,"_reisehinweise_job",False):return
+        from services import reise_benachrichtigungen as hinweise, aerion_mail
+        from ui.aerion_composer import run_job
+        import time
+        s,accounts,shared=hinweise.collect_sources(self)
+        if not s:return
+        generation=getattr(self,"_mail_scope_generation",0)
+        session=getattr(self,"session",None)
+        active=lambda: (not getattr(self,"_gesperrt",False)
+                        and not getattr(self,"_logged_out",False)
+                        and self.session is session
+                        and generation==getattr(self,"_mail_scope_generation",0))
+        if not accounts:
+            last=getattr(self,"_reisehinweise_legacy_zuletzt",None)
+            now=time.monotonic()
+            if last and last[0]==s and now-last[1]<120:
+                self._reisehinweise_aktualisieren();return
+            self._reisehinweise_legacy_zuletzt=(s,now)
+            # Kein unerwarteter Legacy-Abruf, wenn ein natives Konto vorhanden ist.
+            work=lambda:hinweise.scan_legacy(s,active)
+        else:
+            work=lambda:hinweise.scan_native(s,accounts,shared,active)
+        self._reisehinweise_job=True
+        def fertig(result,error):
+            self._reisehinweise_job=False
+            if active() and aerion_mail.scope(self)==s:
+                self._reisehinweise_aktualisieren(force=bool(result))
+        run_job(self,work,fertig)
+
+    def reise_benachrichtigung_oeffnen(self, entry):
+        from services import reise_benachrichtigungen as hinweise
+        aktueller=next((e for e in hinweise.notifications(self) if e["id"]==entry.get("id")),None)
+        if aktueller is None:return False
+        view=getattr(self,"kommunikation_tab",None)
+        if view is None:return False
+        self._tab_aktiv_setzen("Kommunikation")
+        if self.tabs.currentWidget() is not view:return False
+        anzeige=getattr(view.mail,"reise_benachrichtigung_anzeigen",None)
+        if not callable(anzeige) or not anzeige(aktueller):return False
+        hinweise.mark_seen(self,aktueller["id"])
+        return True
+
     def _reiseantworten_abrufen(self):
         if (getattr(self, '_logged_out', False) or getattr(self, '_gesperrt', False)
                 or not self._recht_ok('akt_auftraege_workflow')
@@ -1231,14 +1425,43 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             return
         from core.storage import data_dir
         from services.reisevertrag_postfach import automatische_antworten_abrufen
+        quellen = {}
+        from services import aerion_mail
+        s = aerion_mail.scope(self)
+        ident = aerion_mail.receive_preference(s)
+        if s and ident:
+            profil = next((p for p in load_profiles() if p.get("profil_name") == s.firma), None)
+            quellen[s.firma] = False  # no unapproved legacy fallback
+            if profil and aerion_mail.darf(self, "akt_mail_lesen"):
+                try:
+                    generation = getattr(self, "_mail_scope_generation", 0)
+                    abruf = aerion_mail._fachvertragsabruf_for(s, ident, profil,
+                        active=lambda: not getattr(self,"_gesperrt",False) and not self._logged_out
+                        and generation==getattr(self,"_mail_scope_generation",0))
+                    # No Qt calls from worker; revocation by the main GUI.
+                    def guarded(stand):
+                        if getattr(self,"_gesperrt",False) or self._logged_out or generation!=getattr(self,"_mail_scope_generation",0):
+                            raise RuntimeError("Mailzugriff gesperrt.")
+                        result = abruf(stand)
+                        if getattr(self,"_gesperrt",False) or self._logged_out or generation!=getattr(self,"_mail_scope_generation",0):
+                            raise RuntimeError("Mailzugriff gesperrt.")
+                        return result
+                    quellen[s.firma] = guarded
+                except aerion_mail.MailError:
+                    pass
         self._reiseabruf_thread = threading.Thread(target=automatische_antworten_abrufen,
-                                                   args=(data_dir(),), daemon=True)
+                                                   args=(data_dir(), quellen), daemon=True)
         self._reiseabruf_thread.start()
 
     def closeEvent(self, event):
         """Fenstergeometrie sichern, bevor das Fenster weg ist."""
         if getattr(self, "_gesperrt", False) and not getattr(self, "_logged_out", False):
             event.ignore()  # Alt+F4 darf die Sperre nicht umgehen.
+            return
+        from ui.designer_host_security import close_designers
+        if not close_designers(self, locked_discard=bool(getattr(self, "_gesperrt", False)
+                                                        and getattr(self, "_logged_out", False))):
+            event.ignore()
             return
         if getattr(self.tabs, "is_browser", False) and not self.tabs.close_documents():
             event.ignore()
@@ -1254,7 +1477,27 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         reise_timer = getattr(self, '_reiseabruf_timer', None)
         if reise_timer is not None:
             reise_timer.stop()
+        hinweis_timer=getattr(self,'_reisehinweise_timer',None)
+        if hinweis_timer is not None:hinweis_timer.stop()
+        self._mail_scope_generation=getattr(self,'_mail_scope_generation',0)+1
         super().closeEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        glas = getattr(self, "fensterglas", None)
+        if glas is not None:
+            kopf = glas.transparenter_kopf()
+            if not kopf.isEmpty():
+                # Alpha vollständig löschen statt transparent über die alten
+                # Pixel zu malen. Danach zeichnet Qt seine Bedienelemente.
+                from PySide6.QtGui import QPainter
+                p = QPainter(self)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                glas.arbeitsflaeche_malen(p)
+                p.fillRect(kopf, glas.kopf_toenung())
+                glas.max_hover_zeichnen(p, kopf)
+                glas.arbeitsflaechen_rand_malen(p)
+                p.end()
 
     def nativeEvent(self, event_type, message):
         """Windows: WM_NCCALCSIZE/WM_NCHITTEST an den Frameless-Helper
@@ -1289,19 +1532,15 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         child = shell.topbar.childAt(pos)
         if child is None:
             return True                     # freie Fläche -> Drag/HTCAPTION
-        # Fenster-Buttons (Minimieren/Maximieren/Schließen) sind echte
-        # Klickziele; alles andere kann selbst entscheiden (Qt-Maus-
-        # Events laufen ohnehin zuerst).
-        btns = set(getattr(shell, "_window_buttons", ()) or ())
-        if child in btns:
-            return "client"
-        # Andere Kinder (Label/Spacer): Drag zulassen; interaktive
-        # Widgets (Buttons/Combos/Editierungen) ebenfalls respektieren.
-        from PySide6.QtWidgets import (QPushButton, QToolButton,
-                                       QComboBox, QLineEdit, QAbstractButton)
-        if isinstance(child, (QPushButton, QToolButton, QComboBox,
-                              QLineEdit, QAbstractButton)):
-            return "client"
+        # childAt liefert z. B. das Namens-Label IM anklickbaren
+        # Benutzerrahmen. Die gesamte Elternkette entscheidet, nicht das Blatt.
+        from PySide6.QtWidgets import QAbstractButton, QComboBox, QLineEdit
+        while child is not None and child is not shell.topbar:
+            if (isinstance(child, (QAbstractButton, QComboBox, QLineEdit))
+                    or child is getattr(shell, "user_btn", None)
+                    or child is getattr(shell, "ticket_bell", None)):
+                return "client"
+            child = child.parentWidget()
         return True
 
     # ------------------------------------------------------- Ribbon-Aktionen
@@ -1329,18 +1568,16 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         # Band-Inhalte aus der gespeicherten Ribbon-Konfiguration
         # (Einstellungen -> Ribbon); ohne Konfiguration gilt der
         # Standard. Redundanz-Schalter ebenfalls übernehmen.
-        band_konfiguration = load_ribbon_config(load_settings(include_secrets=False))
-        # Dieses Band ersetzt sämtliche früheren Daten-Editor-Buttons.
-        # Eine alte leere/angepasste Konfiguration darf diese Aktionen
-        # nicht unzugänglich machen.
-        band_konfiguration.pop("Daten", None)
-        # Alte gespeicherte Personal-Bänder enthielten teils nur Navigation
-        # oder leere Aktionen. Die neuen Pflichtaktionen vollständig laden.
-        for bereich in ("Personal", "Mein Portal", "Übersicht", "Mitarbeiter",
-                        "Zeiterfassung", "Urlaub & Krankheit", "Dienstplan",
-                        "Abteilungen", "Lohnabrechnung", "Meldungen",
-                        "Personal-Einstellungen"):
-            band_konfiguration.pop(bereich, None)
+        ribbon_einstellungen = load_settings(include_secrets=False)
+        band_konfiguration = load_ribbon_config(ribbon_einstellungen)
+        if ribbon_einstellungen.get("ribbon_config_explizit") is not True:
+            # Historische, teils automatisch geleerte Bänder dürfen die
+            # neuen Daten- und Personalbefehle nicht unzugänglich machen.
+            # Eine bewusste Änderung im neuen Editor hat dagegen Vorrang.
+            for bereich in ("Daten", "Personal", "Mein Portal", "Übersicht", "Mitarbeiter",
+                            "Zeiterfassung", "Urlaub & Krankheit", "Dienstplan", "Abteilungen",
+                            "Lohnabrechnung", "Meldungen", "Personal-Einstellungen"):
+                band_konfiguration.pop(bereich, None)
         neuer.configure(
             band_konfiguration,
             redundanz=load_settings(include_secrets=False).get("ribbon_redundanz", True),
@@ -1428,6 +1665,11 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         alt = self.tabs
         if getattr(alt, "is_browser", False) and not alt.close_documents():
             return
+        glas = getattr(self, "fensterglas", None)
+        if glas is not None:
+            glas.rahmen_stoppen()
+        from core.fehlerbericht import record_action
+        record_action("Oberflächenmodus gewechselt")
         aktiv_widget = alt.currentWidget()
         alt.currentChanged.disconnect(self._on_tab_changed)
         neuer = (RibbonShell() if modus in ("ribbon", "frameless")
@@ -1493,6 +1735,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         # Enthält auch das Sicherheitsnetz für die Sidebar (rahmenlos
         # darf sie nie sein) und den Close-Hint nach jeder Flag-Rundreise.
         self._frameless_anwenden(neuer, modus)
+        glas = getattr(self, "fensterglas", None)
+        if glas is not None:
+            glas.ansicht_gewechselt()
         neuer.before_tab_change = lambda old, new: self._unbearbeitetes_vor_tabwechsel(old)
         neuer.before_subpage_change = self._unbearbeitetes_im_bereich
         neuer.currentChanged.connect(self._on_tab_changed)
@@ -1538,9 +1783,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         Im Ribbon-Modus sind die wichtigsten Aktionen ins Menüband
         übernommen; die entsprechenden Buttons in den Modul-Seiten
         werden ausgeblendet (Ribbon-Modus) bzw. wieder angezeigt
-        (Sidebar-Modus). Filter/Suche/Kombos bleiben immer sichtbar.
-        Die Kassenverwaltung hat kein Band mehr - ihre Verwaltungs-
-        Buttons bleiben dauerhaft sichtbar.
+        (Sidebar-Modus). Filter/Suche/Kombos bleiben sichtbar, sofern sie
+        nicht wie in der Kassenverwaltung im kompakten Band liegen.
 
         Auswahl-abhängige Buttons (Auftrag/Rechnung-Menü der Übersicht)
         übernimmt _update_buttons() der Übersicht selbst - es fragt den
@@ -1610,20 +1854,10 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                     pass
             _set([getattr(wws, "b_eti", None),
                   getattr(wws, "b_min", None)])
-            # Unterseite 'Lieferanten' (eigenes Band): die drei Seiten-
-            # Buttons sind dort enthalten -> beim ausgeklappten Band aus,
-            # sonst erschienen sie doppelt.
-            lp = getattr(wws, "panel_lieferanten", None)
-            if lp:
-                _set([getattr(lp, "b_neu", None),
-                      getattr(lp, "b_bearbeiten", None),
-                      getattr(lp, "b_loeschen", None)])
             # Unterseite 'Lagerjournal': 'Filter zurücksetzen' steht im
             # Journal-Band (Instanz-Attribut self.b_reset).
             _set([getattr(wws, "b_reset", None)])
-        # Kassenverwaltung: Kein Band mehr - die Verwaltungs-Buttons
-        # (Abschluss/Einlage/Entnahme/Z-Bericht) bleiben dauerhaft
-        # sichtbar (früher: Verstecken im Ribbon-Modus).
+        self._kv_ribbon_seitensteuerung()
         bon = getattr(self, "bondruck_tab", None)
         if bon:
             _set([getattr(bon, "b_vs", None), getattr(bon, "b_vd", None)])
@@ -1659,6 +1893,16 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                   getattr(per, "abt_button_bar", None),
                   getattr(per, "zeit_stundenzettel", None)])
 
+    def _kv_ribbon_seitensteuerung(self):
+        kv = getattr(self, "kassenverwaltung_tab", None)
+        tabs = getattr(self, "tabs", None)
+        umschalten = getattr(kv, "set_ribbon_aktiv", None)
+        aktiv = getattr(tabs, "_hat_kassen_command_ribbon", None)
+        if callable(umschalten):
+            # Die Kassenverwaltung nutzt immer das kompakte Band. Eine
+            # bewusst leere Nutzer-Konfiguration reaktiviert keine Duplikate.
+            umschalten(bool(callable(aktiv) and aktiv()))
+
     def _ribbon_aktions_versteckt(self):
         """True, solange das ausgeklappte Menüband die Aktions-Buttons
         der Übersicht ersetzt (Ribbon-/Frameless-Modus, Band offen und
@@ -1680,6 +1924,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         tabs = getattr(self, "tabs", None)
         if isinstance(tabs, (RibbonShell, SidebarShell)):
             tabs.zustand_aktualisieren()
+        self._kv_ribbon_seitensteuerung()
 
     def _ribbon_zustandsquellen(self, shell):
         """Auswahl-/Status-Signale der Seiten an den entprellten
@@ -1715,20 +1960,22 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                 return
             erledigt.add(name)
 
-        def _baum(view):
-            sel = getattr(view, "itemSelectionChanged", None)
-            if callable(sel):
+        def _baum(view, *, bestaetigt=False):
+            sel = getattr(view, "auswahlBestaetigt", None) if bestaetigt else None
+            if sel is None:
+                sel = getattr(view, "itemSelectionChanged", None)
+            if callable(getattr(sel, "connect", None)):
                 sel.connect(zus)
 
         def q_uebersicht():
             ueb = getattr(self, "uebersicht_tab", None)
             if ueb is None:
                 raise RuntimeError("Aufträge-Seite fehlt")
-            _baum(ueb.tree)
+            _baum(ueb.tree, bestaetigt=True)
             ueb.refresh = self._nachziehen_um(ueb.refresh, zus)
             docs = getattr(self, "beleg_dokumente_tab", None)
             if docs is not None:
-                _baum(docs.tree)
+                _baum(docs.tree, bestaetigt=True)
                 docs.refresh = self._nachziehen_um(docs.refresh, zus)
 
         def q_kunden():
@@ -1779,7 +2026,17 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                 return                      # Modul nicht geladen
             ap, gp = kv.abschluss_panel, kv.gruppen_panel
             tp = getattr(kv, "terminals_panel", None)
-            _baum(getattr(gp, "tree", None))
+            pp = getattr(kv, "profile_panel", None)
+            sp = getattr(kv, "shortcuts_panel", None)
+            for panel in (ap, gp, tp):
+                _baum(getattr(panel, "tree", None))
+            for panel in (pp, sp):
+                combo = getattr(panel, "combo", None)
+                if combo is not None:
+                    combo.currentIndexChanged.connect(lambda *_: zus())
+            profil_signal = getattr(pp, "zustand_geaendert", None)
+            if callable(getattr(profil_signal, "connect", None)):
+                profil_signal.connect(zus)
             # Kasse öffnen/schließen, Einlage/Entnahme, Z-Bericht:
             # Aktionen, die save_kasse_state() schreiben.
             for panel, methoden in (
@@ -1787,7 +2044,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                           "refresh")),
                     (gp, ("_anlegen", "_abrechnen", "_aendern",
                           "_loeschen", "refresh")),
-                    (tp, ("_toggle", "refresh"))):
+                    (tp, ("_toggle", "refresh")),
+                    (pp, ("_neu", "_speichern", "_loeschen", "refresh")),
+                    (sp, ("_neu", "_speichern", "_loeschen", "refresh"))):
                 if panel is None:
                     continue
                 for meth in methoden:
@@ -2246,7 +2505,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             return True
         if einstellungen is None:
             einstellungen = load_settings(include_secrets=False)
-        return any(einstellungen.get(m) for m in benoetigt)
+        from settings import modul_aktiv
+        return any(modul_aktiv(m, einstellungen) for m in benoetigt)
 
     def _tab_aktiv_setzen(self, titel):
         """Zum Modul mit dem Titel springen (falls sichtbar)."""
@@ -2481,6 +2741,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         Modul öffnen und die Unterseite 'Artikel' wählen."""
         if not getattr(self, "artikelverwaltung_tab", None):
             return
+        from core.fehlerbericht import record_action
+        record_action("Artikelstamm geöffnet")
         if suche:
             try:
                 self.artikelverwaltung_tab.e_search.setText(suche)
@@ -2497,6 +2759,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         """Zur Untertab-Seite 'titel' in 'Dokumente & Vorlagen'."""
         if not getattr(self, "dokumente_tab", None):
             return
+        from core.fehlerbericht import record_action
+        record_action("Dokumentbereich geöffnet")
         self._tab_aktiv_setzen("Dokumente & Vorlagen")
         if hasattr(self.dokumente_tab, "open_section"):
             self.dokumente_tab.open_section(titel)
@@ -2706,14 +2970,20 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             if callable(f):
                 f()
 
-    def _return_stock(self, items, refresh=True):
+    def _return_stock(self, items, refresh=True, original=None):
         """Storno-Rückbuchung ohne ersetzenden Ganzlisten-Speichervorgang."""
         from application.lagerbewegung_service import LagerbewegungService
-        try:
-            from warenwirtschaft import verkaufsort_id
-            ort = verkaufsort_id() or 'hl'
-        except (ImportError, AttributeError):
-            ort = 'hl'
+        if original and original.get("kasse"):
+            from application.storno_service import pos_storno_lagerort
+            ort = pos_storno_lagerort(original)
+            if ort is None:
+                return []
+        else:
+            try:
+                from warenwirtschaft import verkaufsort_id
+                ort = verkaufsort_id() or 'hl'
+            except (ImportError, AttributeError):
+                ort = 'hl'
         betroffen = LagerbewegungService().storno_rueckbuchen(
             items, ort, info='Storno',
             benutzer=(self.session.name if self.session else 'System'))
@@ -2765,7 +3035,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             StornoService(session=self.session).buchen(
                 self.belege_records, orig, storno,
                 bestand_rueckbuchen=(
-                    (lambda items: self._return_stock(items, refresh=False))
+                    (lambda items: self._return_stock(items, refresh=False, original=orig))
                     if storno_bucht_lager_zurueck(orig)
                     else None))
         except (StornoKonflikt, ValueError, OSError, RuntimeError) as exc:
@@ -2837,6 +3107,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         from application.beleg_batch_service import BelegBatch, BelegKonflikt
         from application.auftrags_abbruch_service import bereite_auftragsabbruch_vor
         from ui.massen_storno_dialog import massenstorno_bestaetigen
+        from core.fehlerbericht import record_action
+        record_action("Belegstorno aufgerufen")
 
         alle = ([bestellung] if isinstance(bestellung, dict)
                 else self._get_selected_belege())
@@ -2908,7 +3180,10 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
 
             def lager_vor_commit():
                 for record in result.lager_rueckgaben:
-                    self._return_stock(record.get('items', []), refresh=False)
+                    if record.get('kasse'):
+                        self._return_stock(record.get('items', []), refresh=False, original=record)
+                    else:
+                        self._return_stock(record.get('items', []), refresh=False)
 
             batch.commit(pruefe_bestand=True,
                          vor_commit=lager_vor_commit if result.lager_rueckgaben
@@ -2977,11 +3252,15 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         geöffnet, gedruckt oder als E-Mail-Anhang verwendet werden.
         """
         from core.beleg_regeln import ist_eingang
+        from core.fehlerbericht import record_action
+        record_action("Mahnung aufgerufen")
+        from core.sammelrechnung import ist_sammelbeleg,historische_sammelbindung
+        if ist_sammelbeleg(rec) or historische_sammelbindung(rec,self.belege_records):return self.info("Sammelbeleg", "Bitte Originalbelege und historische Sammelzahlungen zuerst prüfen; keine zusätzliche Mahnung erzeugen.")
         if ist_eingang(rec):
             return self.info("Eingangsrechnung", "Für Verbindlichkeiten können nur empfangene Mahnungen erfasst werden.")
         if rec.get("typ") not in ("Rechnung", "Anforderung"):
             return self.info("Hinweis", "Mahnungen nur für Rechnungen und Anforderungen.")
-        if rec.get("status") in ("bezahlt", "storniert"):
+        if rec.get("entwurf") or rec.get("historische_fassung") or rec.get("status") in ("bezahlt", "storniert", "abgebrochen", "entwurf") or rec.get("bezahlter_betrag",0) >= rec.get("gesamtbetrag",0):
             return self.info("Hinweis", "Beleg ist bezahlt/storniert.")
         try:
             d = datetime.strptime(rec.get("faellig") or "", "%d.%m.%Y").date()
@@ -3073,6 +3352,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             'faellig': neues_faellig,
             'status': 'ausstehend',
             'pdf_pfad': str(pfad),
+            'mailstand': {feld: mahn_rec[feld] for feld in
+                          ('gesamtbetrag', 'bezahlter_betrag', 'zahlung', 'firma_snapshot', 'empfaenger')
+                          if feld in mahn_rec},
         })
         rec['mahnstufe'] = stufe
         rec['faellig'] = neues_faellig
@@ -3108,7 +3390,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                     # Mahn-Mailvorlage statt Rechnungsvorlage, aber Original-
                     # Rechnungsnummer als Referenz in Betreff/Anschreiben.
                     self._email_for_record(rec, attachment=str(pfad),
-                                           mahn_stufe=stufe)
+                                           mahn_stufe=stufe, ausloeser="nach_erstellung")
                 except Exception as exc:
                     QMessageBox.warning(self, 'E-Mail', str(exc))
             if aktionen.get('pdf'):

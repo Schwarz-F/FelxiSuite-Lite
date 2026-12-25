@@ -9,11 +9,39 @@ from datetime import date, datetime, timedelta
 import logging
 import uuid
 
-from application.beleg_batch_service import BelegKonflikt
+from application.beleg_batch_service import BelegBatch, BelegKonflikt
+from application.beleg_batch_nummern import freie_stapelnummer
+from types import SimpleNamespace
+from core.berechnung import compute_tax_breakdown
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
 from core.berechnung import brutto_summe
 from core.normalized_store import _digest
 from core.storage import load_belege, save_belege, transaction
+
+
+def abo_plan_beim_speichern(vorher, neuer_plan, *, vollstaendig, heute):
+    """Erhalt bestehender Abrechnungsslots bei normalen Auftragsänderungen."""
+    alt = (vorher or {}).get("abo")
+    neuer_plan = dict(neuer_plan)
+    if (vorher or {}).get("typ") == "Bestellung" and _art_wiederkehrend((vorher or {}).get("auftragsart")):
+        if alt == {}:
+            # Abbruch darf durch bloßes Öffnen/Speichern nicht rückgängig werden.
+            return {}
+        if isinstance(alt, dict) and alt:
+            if alt.get("letzte_rechnung"):
+                neuer_plan["letzte_rechnung"] = alt["letzte_rechnung"]
+            elif vollstaendig and (vorher or {}).get("entwurf"):
+                neuer_plan["letzte_rechnung"] = heute.strftime("%d.%m.%Y")
+            else:
+                neuer_plan["letzte_rechnung"] = None
+            if (str(alt.get("intervall") or "monatlich").lower()
+                    == str(neuer_plan.get("intervall") or "monatlich").lower()
+                    and (alt.get("abrechnung_tag") or 0) == (neuer_plan.get("abrechnung_tag") or 0)
+                    and alt.get("naechste_abrechnung")):
+                neuer_plan["naechste_abrechnung"] = alt["naechste_abrechnung"]
+            return neuer_plan
+    neuer_plan["letzte_rechnung"] = heute.strftime("%d.%m.%Y") if vollstaendig else None
+    return neuer_plan
 
 
 class AboVerwaltungMixin:
@@ -48,25 +76,41 @@ class AboVerwaltungMixin:
         abo = best.get("abo") or {}
         try:
             if abo.get("abrechnung_tag"):
-                return int(abo["abrechnung_tag"])
-        except (ValueError, TypeError):
-            pass
+                tag = int(abo["abrechnung_tag"])
+                return tag if 1 <= tag <= 31 else None
+        except (ValueError, TypeError, OverflowError):
+            return None
         try:
             return datetime.strptime(best.get("datum", ""),
                                      "%d.%m.%Y").day
         except (ValueError, TypeError):
             return None
 
+    def _abo_aktiv(self, best):
+        abo = best.get("abo")
+        if (best.get("typ") != "Bestellung"
+                or not _art_wiederkehrend(best.get("auftragsart"))
+                or best.get("entwurf")
+                or best.get("status") in ("storniert", "abgebrochen", "entwurf")
+                or not isinstance(abo, dict) or not abo):
+            return False
+        return str(abo.get("intervall") or "monatlich").lower() in self.ABO_MONATE
+
+    def _abo_darf(self, aktion="auftraege.abo_abbuchen"):
+        session = getattr(self, "session", None)
+        try:
+            return bool(session and not getattr(self, "_gesperrt", False)
+                        and not getattr(self, "_logged_out", False)
+                        and session.darf_aktion(aktion))
+        except (AttributeError, RuntimeError):
+            return False
+
     def _abo_ist_faellig(self, best, heute):
         """True, wenn beim Abonnement die nächste Abrechnung fällig ist.
         Massgeblich ist der geplante Termin (verankerter Tag des Monats);
         ohne gespeicherten Termin wird er aus letzter Abrechnung/Auftrag
         plus Intervall abgeleitet."""
-        if best.get("typ") != "Bestellung" \
-                or not _art_wiederkehrend(best.get("auftragsart")):
-            return False
-        if best.get("entwurf") or best.get("status") in (
-                "storniert", "abgebrochen", "entwurf"):
+        if not self._abo_aktiv(best):
             return False
         abo = best.get("abo") or {}
         if abo.get("ende"):
@@ -74,7 +118,7 @@ class AboVerwaltungMixin:
                 if datetime.strptime(abo["ende"], "%d.%m.%Y").date() < heute:
                     return False            # Laufzeit beendet
             except (ValueError, TypeError):
-                pass
+                return False
         tag = self._abo_anker_tag(best)
         if not tag:
             return False
@@ -102,11 +146,7 @@ class AboVerwaltungMixin:
         (naechste_abrechnung) bzw. der aus letzter Abrechnung/Auftrag
         abgeleitete Slot – bei überfälligen Abos wird iteriert, bis der
         Termin in der Zukunft liegt."""
-        if best.get("typ") != "Bestellung" \
-                or not _art_wiederkehrend(best.get("auftragsart")):
-            return None
-        if best.get("entwurf") or best.get("status") in (
-                "storniert", "abgebrochen", "entwurf"):
+        if not self._abo_aktiv(best):
             return None
         abo = best.get("abo") or {}
         ende = None
@@ -114,7 +154,7 @@ class AboVerwaltungMixin:
             try:
                 ende = datetime.strptime(abo["ende"], "%d.%m.%Y").date()
             except (ValueError, TypeError):
-                ende = None
+                return None
         tag = self._abo_anker_tag(best)
         if not tag:
             return None
@@ -155,11 +195,7 @@ class AboVerwaltungMixin:
                                                heute.day)
         eintraege = []
         for best in list(self.belege_records):
-            if best.get("typ") != "Bestellung" \
-                    or not _art_wiederkehrend(best.get("auftragsart")):
-                continue
-            if best.get("entwurf") or best.get("status") in (
-                    "storniert", "abgebrochen", "entwurf"):
+            if not self._abo_aktiv(best):
                 continue
             abo = best.get("abo") or {}
             tag = self._abo_anker_tag(best)
@@ -184,7 +220,7 @@ class AboVerwaltungMixin:
                     and not (ende and ziel > ende) and guard < 60:
                 eintraege.append({
                     "termin": ziel,
-                    "bestellnr": best.get("bestellnr", ""),
+                    "bestellnr": best.get("bestellnr") or best.get("rechnungsnummer", ""),
                     "kunde": (best.get("empfaenger") or {}).get("name", ""),
                     "intervall": intv,
                     "betrag": betrag,
@@ -226,10 +262,24 @@ class AboVerwaltungMixin:
                                                basis.month + monate, tag)
         naechster = self._abo_termin_fuer_monat(ziel.year,
                                                 ziel.month + monate, tag)
-        items = [dict(it) for it in best.get("items", [])]
+        # Eindeutiger Abrechnungsslot. Ein zurückgesetzter Termin darf
+        # keine zweite Forderung für denselben Zeitraum erzeugen.
+        from core.beleg_hierarchie import gleiche_firma, firmenindex
+        index = firmenindex()
+        slot = ziel.strftime("%d.%m.%Y")
+        if any(r.get("abo_rechnung") and r.get("bestellnr") == best.get("rechnungsnummer")
+               and r.get("abo_abrechnungstermin") == slot and gleiche_firma(r, best, index)
+               for r in self.belege_records):
+            raise BelegKonflikt(f"Der Abrechnungstermin {slot} wurde bereits abgerechnet.")
+        from core.doktypen import doktyp
+        cfg = doktyp("Rechnung")
+        items = deepcopy(best.get("items", []))
+        compute_tax_breakdown(items)
         gesamt = brutto_summe(items)
-        faellig = (heute + timedelta(days=14)).strftime("%d.%m.%Y")
-        nummer = self._make_belegnr("Rechnung")
+        tage = cfg.get("faellig_tage")
+        faellig = (heute + timedelta(days=int(tage))).strftime("%d.%m.%Y") if tage is not None else None
+        nummer = freie_stapelnummer(SimpleNamespace(eintraege=lambda: self.belege_records),
+                                    self._make_belegnr("Rechnung"))
         notiz = (f"Abonnements-Abrechnung: jeweils zum {tag}. des Monats "
                  f"(in kürzeren Monaten zum Monatsende). Nächste "
                  f"Abrechnung: {naechster.strftime('%d.%m.%Y')}.")
@@ -239,7 +289,8 @@ class AboVerwaltungMixin:
         rec = {
             "id": uuid.uuid4().hex,
             "rechnungsnummer": nummer, "typ": "Rechnung",
-            "firma_snapshot": best.get("firma_snapshot", {}),
+            "firma_snapshot": deepcopy(best.get("firma_snapshot") or {}),
+            "beleg_richtung": "ausgang", "buchungsart": "umsatz",
             "empfaenger": dict(best.get("empfaenger", {})),
             "items": items,
             "footer_notes": footer_notes,
@@ -248,10 +299,14 @@ class AboVerwaltungMixin:
             "faellig": faellig,
             "gesamtbetrag": gesamt, "bezahlter_betrag": 0.0,
             "status": "ausstehend", "mahnstufe": 0, "mahnungen": [],
-            "pdf_pfad": None, "zahlung": best.get("zahlung"),
+            "pdf_pfad": None, "zahlung": deepcopy(best.get("zahlung")),
+            "rabatt": deepcopy(best.get("rabatt")),
             "bestellnr": best.get("rechnungsnummer", ""),
             "abo_rechnung": True,
+            "abo_abrechnungstermin": ziel.strftime("%d.%m.%Y"),
         }
+        if best.get("unternehmen_profil"):
+            rec["unternehmen_profil"] = best["unternehmen_profil"]
         session = getattr(self, "session", None)
         if session:
             rec["ersteller"] = rec["bearbeiter"] = session.name or session.login
@@ -261,19 +316,25 @@ class AboVerwaltungMixin:
         best["abo"]["letzte_rechnung"] = heute.strftime("%d.%m.%Y")
         best["abo"]["naechste_abrechnung"] = \
             naechster.strftime("%d.%m.%Y")
-        self.bestellung_log(
-            best.get("rechnungsnummer", ""),
-            f"Aborechnung {nummer} automatisch erstellt "
-            f"(Intervall {abo.get('intervall', 'monatlich')}, "
-            f"{gesamt:.2f} EUR, nächste Abrechnung "
-            f"{naechster.strftime('%d.%m.%Y')})")
-        self._deduct_stock(items)
+        # Direkt die konkrete Bestellung protokollieren: gleiche Nummern
+        # historischer Firmen dürfen nicht den falschen Verlauf ändern.
+        best.setdefault("verlauf", []).append({
+            "zeit": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+            "text": (f"Aborechnung {nummer} automatisch erstellt "
+                     f"(Intervall {abo.get('intervall', 'monatlich')}, "
+                     f"{gesamt:.2f} EUR, nächste Abrechnung "
+                     f"{naechster.strftime('%d.%m.%Y')})"),
+        })
+        if cfg.get("lagerabzug", True):
+            self._deduct_stock(items)
         return rec
 
     def abonnements_abbuchen(self, still=False):
         """Alle fälligen Abonnements abrechnen (Start-Check + manuell).
 
         still=True erzeugt keinen Hinweis-Dialog (für Tests)."""
+        if not self._abo_darf():
+            return []
         heute = datetime.now().date()
         faellige = [best for best in self.belege_records if self._abo_ist_faellig(best, heute)]
         if not faellige:
@@ -337,55 +398,59 @@ class AboVerwaltungMixin:
         if ohne:
             nachricht += (f"\n\n({ohne} Rechnung(en) ohne Empfänger-E-Mail "
                           "werden übersprungen.)")
+        if not self._abo_darf("auftraege.email"):
+            return
+        session = self.session
+        stand = [_digest(r) for r in mit_mail]
         if not self.ask("Aborechnungen senden", nachricht):
             return
-        gesendet, fehler = 0, []
-        for r in mit_mail:
+        aufgerufen, fehler = 0, []
+        for r, digest in zip(mit_mail, stand):
+            if (self.session is not session or not self._abo_darf("auftraege.email")
+                    or _digest(r) != digest):
+                fehler.append("Sitzung oder Belegdaten wurden geändert.")
+                break
             try:
                 self._email_for_record(r)
-                gesendet += 1
+                aufgerufen += 1
             except Exception as exc:
                 fehler.append(f"{r.get('rechnungsnummer', '')}: {exc}")
-            self.bestellung_log(
-                r.get("bestellnr"),
-                f"Aborechnung {r.get('rechnungsnummer', '')} per E-Mail "
-                "versendet")
+            # Ein Entwurfsdialog oder externer Mailclient bestätigt keinen
+            # Versand. Deshalb keinen fiktiven Versand im Auftragsverlauf.
         if fehler:
             self.error("E-Mail-Versand",
                        "Fehler beim Versand:\n" + "\n".join(fehler))
         else:
             self.info("E-Mail-Versand",
-                      f"{gesendet} Aborechnung(en) im E-Mail-Programm "
-                      "vorbereitet.")
+                      f"Mail-Erstellung für {aufgerufen} Aborechnung(en) "
+                      "aufgerufen. Ein tatsächlicher Versand ist damit nicht bestätigt.")
 
     def _abo_abbrechen(self):
         """Abo-Abbruch für gewählte Bestellung(en): 'abo' leeren und
         geplante Wiederholungen stoppen (Bestellung bleibt erhalten)."""
-        bests = [r for r in self._get_selected_belege()
-                 if r.get("typ") == "Bestellung"]
-        if not bests:
-            self.info(
-                "Abo abbrechen",
-                "Bitte wählen Sie zuerst eine Bestellung mit aktivem "
-                "Abonnement aus.")
+        if not self._abo_darf("auftraege.abo_abbrechen"):
             return
+        bests = [r for r in self._get_selected_belege()
+                 if self._abo_aktiv(r)]
+        if not bests:
+            self.info("Abo abbrechen",
+                      "Bitte wählen Sie zuerst eine Bestellung mit aktivem Abonnement aus.")
+            return
+        batch = BelegBatch(self.belege_records)
         geaendert = []
         for best in bests:
-            if not best.get("abo"):
-                continue
-            best["abo"] = {}
-            self.bestellung_log(
-                best.get("rechnungsnummer", ""),
-                "Abonnement abgebrochen – keine weiteren Abrechnungen")
+            staged = batch.bearbeiten(best)
+            staged["abo"] = {}
+            staged.setdefault("verlauf", []).append({
+                "zeit": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+                "text": "Abonnement abgebrochen - keine weiteren Abrechnungen",
+            })
             geaendert.append(best.get("rechnungsnummer", ""))
-        if not geaendert:
-            self.info("Abo abbrechen",
-                      "Die gewählten Bestellungen haben kein aktives "
-                      "Abonnement.")
+        try:
+            batch.commit(pruefe_bestand=True)
+        except Exception as exc:
+            self.error("Abo abbrechen", str(exc))
             return
-        save_belege(self.belege_records)
         self.refresh_belege_view()
         self.info("Abo abgebrochen",
-                  "Abonnement(s) beendet für:\n" + "\n".join(
-                      f"• {n}" for n in geaendert))
-
+                  "Abonnement(s) beendet für:\n" + "\n".join(geaendert))

@@ -1,4 +1,27 @@
 """Editable defaults for customer-facing travel proposals (order and document)."""
+UNVERBINDLICHER_HINWEIS = (
+    "Unverbindliche Reiseplanung. Preise und Verfügbarkeit sind für den gewünschten "
+    "Reisezeitraum vor Buchung zu bestätigen. Es wurde keine Buchung ausgelöst."
+)
+VERBINDLICHER_HINWEIS = (
+    "Für das verbindliche Angebot gelten die ausdrücklich genannten Leistungen, "
+    "der Gesamtpreis und die Angebotsfrist. Eine Annahme wird getrennt dokumentiert."
+)
+
+
+def angebotsbedingungen(werte, *, verbindlich=None):
+    """Wechsle nur Sortware-Standardtext; eigene oder geleerte Texte bleiben."""
+    from core.reisevertrag_formular import VERBINDLICH
+
+    werte = werte or {}
+    text = str(werte.get("reise.hinweise") or "")
+    if text.strip() not in (UNVERBINDLICHER_HINWEIS, VERBINDLICHER_HINWEIS):
+        return text
+    if verbindlich is None:
+        verbindlich = werte.get("vertrag.modus") == VERBINDLICH
+    return VERBINDLICHER_HINWEIS if verbindlich else UNVERBINDLICHER_HINWEIS
+
+
 def reiseplanung_cfg():
     tabs = [dict(titel='Allgemein', bereiche=['kopf', 'empfaenger']),
             dict(titel='Reisedaten', bereiche=[]),
@@ -37,8 +60,8 @@ def reiseplanung_cfg():
     field('reise.anreise', 'An- und Abreise / Transfers', 'Mehrzeilig', 'Reiseablauf & Hinweise')
     field('reise.empfehlung', 'Angebotsvergleich / Empfehlung', 'Mehrzeilig', 'Reiseablauf & Hinweise')
     field('reise.hinweise', 'Allgemeine Hinweise', 'Mehrzeilig', 'Reiseablauf & Hinweise',
-          standard='Unverbindliche Reiseplanung. Preise und Verfügbarkeit sind für den gewünschten Reisezeitraum vor Buchung zu bestätigen. Es wurde keine Buchung ausgelöst.')
-    cfg = dict(reiseoptionen_version=8, reiseplanung_aktiv=True, system=True, intern=False, word_layout='reiseplanung', pdf_engine='reportlab',
+          standard=UNVERBINDLICHER_HINWEIS)
+    cfg = dict(reiseoptionen_version=9, reiseplanung_aktiv=True, system=True, intern=False, word_layout='reiseplanung', pdf_engine='reportlab',
                 pdf_titel='Ihre Reiseplanung', intro_text='Ihre persönlichen Reiseoptionen im Überblick.',
                 zahlung='keine', bon_druck=False, preise_anzeigen=False, status_neu='ausgestellt',
                 email_rueckmeldung_aktiv=True, email_rueckmeldung_antwortadresse='',

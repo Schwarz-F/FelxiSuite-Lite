@@ -17,12 +17,7 @@ app._apply_ribbon_config() (Ribbon-Modus) – im Sidebar-Modus wird beim
 Umschalten berücksichtigt.
 """
 from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, \
-    QBrush, QPalette
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, \
-    QCheckBox, QGroupBox, QPushButton, QComboBox, QMessageBox, QListWidget, \
-    QListWidgetItem, QInputDialog, QLineEdit, QSplitter, QDialog, \
-    QDialogButtonBox, QFormLayout
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QCheckBox, QGroupBox, QPushButton, QComboBox,
                                QMessageBox, QListWidget, QListWidgetItem,
@@ -34,10 +29,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
 from settings import load_settings, save_settings
 from ui.shell import svg_icon
 from ui.ribbon import (ICONS, SEP_KEY, ist_sep, _default_config,
-                        load_ribbon_config, load_ribbon_tabs,
-                        load_ribbon_baender, load_ribbon_reihenfolge,
-                        _flat_groups, _ICON_MAP, _HOME_GRUPPE,
-                        _std_baender_bestimmen)
+                        load_ribbon_config, load_ribbon_reihenfolge,
+                        _ICON_MAP, _HOME_GRUPPE, _KV_KOMPAKT_PREFIX)
 
 
 def _icon_for(name, color="#d4d4d4", px=16):
@@ -112,13 +105,17 @@ class IconPickerDialog(QDialog):
 class AktionDialog(QDialog):
     """Aktion anlegen/bearbeiten: Befehl, Beschriftung, Icon, Größe."""
 
-    def __init__(self, parent, aktionen, eintrag=None):
+    def __init__(self, parent, aktionen, eintrag=None, *, nur_kompakt=False):
         super().__init__(parent)
         self.setWindowTitle(
             "Aktion bearbeiten" if eintrag else "Aktion hinzufügen")
         self.setMinimumWidth(420)
+        aktionen = dict(aktionen)
+        if eintrag and eintrag.get("key"):
+            aktionen.setdefault(eintrag["key"], eintrag.get("label") or eintrag["key"])
         self.aktionen = aktionen          # key -> Beschriftung (Katalog)
         self.eintrag = dict(eintrag) if eintrag else None
+        self.nur_kompakt = nur_kompakt
         form = QFormLayout(self)
 
         self.cb_befehl = QComboBox()
@@ -142,7 +139,7 @@ class AktionDialog(QDialog):
         self.b_icon_vorschau.setFlat(True)
         self.b_icon_vorschau.clicked.connect(self._icon_auswaehlen)
         icon_row.addWidget(self.b_icon_vorschau)
-        b_icon = QPushButton("auswählen …")
+        b_icon = self.b_icon_auswahl = QPushButton("auswählen …")
         b_icon.setProperty("class", "secondary")
         b_icon.clicked.connect(self._icon_auswaehlen)
         icon_row.addWidget(b_icon)
@@ -156,7 +153,17 @@ class AktionDialog(QDialog):
         form.addRow("Beschriftung:", self.e_label)
         form.addRow("Untertitel / Gruppe:", self.e_group)
         form.addRow("Icon:", icon_container)
-        form.addRow("Größe:", self.cb_size)
+        if nur_kompakt:
+            self.cb_size.hide()
+            self.cb_size.setCurrentIndex(self.cb_size.findData("small"))
+        else:
+            form.addRow("Größe:", self.cb_size)
+        self.cb_anzeigen = QCheckBox("Im Menüband anzeigen")
+        self.cb_anzeigen.setChecked(not (eintrag or {}).get("hidden", False))
+        if nur_kompakt:
+            form.addRow(self.cb_anzeigen)
+        else:
+            self.cb_anzeigen.hide()
         self.cb_text = QComboBox()
         self.cb_text.addItem('Automatisch', None)
         self.cb_text.addItem('Icon und Text', True)
@@ -176,6 +183,7 @@ class AktionDialog(QDialog):
             idx = self.cb_befehl.findData(eintrag.get("key"))
             if idx >= 0:
                 self.cb_befehl.setCurrentIndex(idx)
+            self._befehl_gewaehlt()
             self.e_label.setText(eintrag.get("label", ""))
             self.e_group.setText(eintrag.get("group") or _HOME_GRUPPE.get(eintrag.get("key"), "Aktionen"))
             self.e_icon.setText(eintrag.get("icon", ""))
@@ -204,6 +212,11 @@ class AktionDialog(QDialog):
 
     def _befehl_gewaehlt(self):
         key = self.cb_befehl.currentData()
+        automatisch = key == "personal.management"
+        tipp = "Beschriftung und Symbol wechseln automatisch mit dem Personalbereich." if automatisch else ""
+        for feld in (self.e_label, self.e_icon, self.b_icon_vorschau, self.b_icon_auswahl):
+            feld.setEnabled(not automatisch)
+            feld.setToolTip(tipp)
         if key and not self.e_label.text().strip():
             self.e_label.setText(self.aktionen.get(key, key))
         if key and not self.e_group.text().strip():
@@ -222,11 +235,14 @@ class AktionDialog(QDialog):
                     key, key),
                 "icon": self.e_icon.text().strip() or _ICON_MAP.get(
                     key, "report"),
-                "size": self.cb_size.currentData() or "large",
+                "size": "small" if self.nur_kompakt else (self.cb_size.currentData() or "large"),
+                **({"hidden": not self.cb_anzeigen.isChecked()} if self.nur_kompakt else {}),
                 "show_text": self.cb_text.currentData(),
                 "group": self.e_group.text().strip() or _HOME_GRUPPE.get(key, "Aktionen"),
                 "enabled_key": self._orig_attribut("enabled_key"),
-                "sichtbar_key": self._orig_attribut("sichtbar_key")}
+                "sichtbar_key": self._orig_attribut("sichtbar_key"),
+                "checked_key": self._orig_attribut("checked_key"),
+                "menu_key": self._orig_attribut("menu_key")}
 
     def _orig_attribut(self, name):
         """enabled_key/sichtbar_key des Katalog-Eintrags erhalten
@@ -255,7 +271,7 @@ class _TabBaum(QTreeWidget):
         if quelle is None or quelle.parent() is not None:
             event.ignore()
             return
-        ziel = self.itemAt(event.pos())
+        ziel = self.itemAt(event.position().toPoint())
         if ziel is quelle:
             event.ignore()
             return
@@ -287,6 +303,7 @@ class RibbonEditorPanel(QWidget):
     def __init__(self, app, owner):
         super().__init__()
         self.app = app
+        self._listen_tab = None
         self.owner = owner          # SettingsTab (hält self.settings)
         outer = QVBoxLayout(self)
 
@@ -302,22 +319,19 @@ class RibbonEditorPanel(QWidget):
         self.cb_darstellung.addItem('Schmal · Beschriftung beibehalten', 'beschriftet')
         self.cb_darstellung.addItem('Klassisch · großes Menüband', 'klassisch')
         opt.addWidget(self.cb_darstellung, 0, 1, 1, 3)
-        self.cb_automatik.toggled.connect(lambda checked: self.cb_darstellung.setEnabled(not checked))
+
         opt.addWidget(QLabel("Klassische Bandhöhe:"), 1, 0)
         self.cb_hoehe = QComboBox()
         self.cb_hoehe.addItem("Normal", "normal")
         self.cb_hoehe.addItem("Kompakt", "kompakt")
         self.cb_hoehe.setToolTip("Kompakt reduziert die Höhe und Button-Größe des Menübandes.")
         opt.addWidget(self.cb_hoehe, 1, 1)
-        self.cb_redundanz = QCheckBox(
-            "Redundante Aktionen im ausgeklappten Band ausblenden "
-            "(empfohlen)")
-        self.cb_redundanz.setToolTip(
-            "Befehle, die zusätzlich als Button in der Modulseite "
-            "existieren (z. B. 'Neuer Auftrag', 'PDF exportieren', "
-            "'Speichern'), werden im Band versteckt – beim Einklappen "
-            "kommen sie zurück.")
-        opt.addWidget(self.cb_redundanz, 2, 0, 1, 4)
+        def optionen_aktualisieren():
+            automatisch = self.cb_automatik.isChecked()
+            self.cb_darstellung.setEnabled(not automatisch)
+            self.cb_hoehe.setEnabled(automatisch or self.cb_darstellung.currentData() == "klassisch")
+        self.cb_automatik.toggled.connect(optionen_aktualisieren)
+        self.cb_darstellung.currentIndexChanged.connect(optionen_aktualisieren)
         outer.addLayout(opt)
 
         # ---- Modul-Auswahl als Ordner-Baum ----
@@ -329,7 +343,8 @@ class RibbonEditorPanel(QWidget):
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
-        lv.addWidget(QLabel("Module / Tabs:"))
+        lv.setContentsMargins(8, 8, 8, 8)
+        lv.addWidget(QLabel("Bereiche und Unterseiten"))
         self.tree_tabs = _TabBaum()
         self.tree_tabs.setHeaderHidden(True)
         self.tree_tabs.setAlternatingRowColors(False)
@@ -343,7 +358,8 @@ class RibbonEditorPanel(QWidget):
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
-        rv.addWidget(QLabel("Band-Aktionen dieses Tabs:"))
+        rv.setContentsMargins(8, 8, 8, 8)
+        rv.addWidget(QLabel("Befehle im gewählten Bereich"))
         self.lst = QListWidget()
         self.lst.setDragDropMode(QListWidget.InternalMove)
         self.lst.itemDoubleClicked.connect(self._bearbeiten)
@@ -381,6 +397,10 @@ class RibbonEditorPanel(QWidget):
         rh.addStretch()
         rv.addLayout(rh)
         split.addWidget(right)
+        from ui.stammdaten_splitview import splitter_absichern
+        splitter_absichern(split, minimum=150)
+        self.tree_tabs.setProperty("joinedPane", "left")
+        self.lst.setProperty("joinedPane", "left")
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 2)
         outer.addWidget(split, 1)
@@ -397,21 +417,17 @@ class RibbonEditorPanel(QWidget):
         row.addStretch()
         outer.addLayout(row)
 
-        self.cfg = load_ribbon_config(load_settings())
+        self.cfg = load_ribbon_config(load_settings(include_secrets=False))
         self._katalog_laden()
-        self._tree_check_laeuft = False     # itemChanged-Guard
-        self._tree_check_states = {}       # Tabtitel -> Häkchen-Stand
         self._baum_reihenfolge = None      # Drag&Drop-Reihenfolge (Baum)
         self._tree_fuellen()
         self._baum_reihenfolge_geaendert() # Start-Reihenfolge merken
-        self.tree_tabs.itemChanged.connect(self._tree_item_geaendert)
-        s = load_settings()
+        s = load_settings(include_secrets=False)
         self.cb_automatik.setChecked(s.get('ribbon_automatik', True))
         self.cb_darstellung.setCurrentIndex(max(0, self.cb_darstellung.findData(s.get('ribbon_darstellung', 'symbole'))))
-        self.cb_darstellung.setEnabled(not self.cb_automatik.isChecked())
+        optionen_aktualisieren()
         self.cb_hoehe.setCurrentIndex(max(
             0, self.cb_hoehe.findData(s.get("ribbon_hoehe", "normal"))))
-        self.cb_redundanz.setChecked(s.get("ribbon_redundanz", True))
         self._letzte_gruppe = None          # Gruppenkopf-Reduktion
         self._liste_wird_geladen = False    # rowsInserted-Filter
         self._ersten_baum_knoten_waehlen()
@@ -426,28 +442,6 @@ class RibbonEditorPanel(QWidget):
                 self.katalog.setdefault(e["key"], e["label"])
 
     # -------------------------------------------------------- Modul-Baum
-    def _auto_baender(self):
-        """Auto-Vorbelegung {Körper-Titel: bool} aus dem AKTUELLEN
-        Zustand ableiten. Mit aktiver Ribbon-Shell: echte Bandkörper
-        ablesen (_std_baender_bestimmen). Beim App-Start existiert die
-        Ribbon-Shell noch nicht (Start immer im Sidebar-Modus) - dann
-        aus der Standard-Konfiguration ableiten: Titel MIT Einträgen
-        = Band (Warenwirtschaft/Bestand …), alle anderen Tabs und
-        Unterseiten (Dashboard, Kasse, Reports, Einstellungen, …)
-        ohne.
-        """
-        if getattr(self.app.tabs, "body_stack", None) is not None:
-            return _std_baender_bestimmen(self.app.tabs)
-        std = _default_config()
-        aus = {}
-        # _baun_daten liefert (titel, subs, bandlos, anzeige) - die
-        # Anzeige wird hier nicht gebraucht, deshalb mit Rest abfangen.
-        for titel, subs, _bandlos, *_rest in self._baun_daten():
-            aus[titel] = titel in std and bool(std[titel])
-            for sub in subs:
-                aus[sub] = sub in std and bool(std[sub])
-        return aus
-
     def showEvent(self, event):
         """Editor sichtbar gemacht: Baum auffrischen - die Auto-
         Erkennung braucht die aktive Ribbon-Shell, die beim App-Start
@@ -457,10 +451,13 @@ class RibbonEditorPanel(QWidget):
         super().showEvent(event)
         try:
             merker = self._aktueller_tab()
+            self._aktuelle_config()
             self._tree_fuellen()
             self._baum_reihenfolge_geaendert()
-            if merker:
+            if merker in self._tree_items:
                 self._waehle_tab(merker)
+            else:
+                self._ersten_baum_knoten_waehlen()
         except RuntimeError:
             pass          # Shell gerade getauscht - nächster Show holt es
 
@@ -490,80 +487,33 @@ class RibbonEditorPanel(QWidget):
         return aus
 
     def _tree_fuellen(self):
-        """Ordner-Baum füllen: Ein Ordner je Haupt-Tab, Kinder je
-        Unterseite. Jeder HAUPT-Tab-Knoten trägt ein HÄKCHEN = Tab
-        bekommt ein MENÜBAND (Abwahl: Tab bleibt sichtbar, nur ohne
-        Band - Sichtbarkeit steuern Rechte und Moduleinstellungen).
-        Per Drag & Drop lässt sich die Modul-Reihenfolge ändern (wird
-        beim Speichern als 'ribbon_reihenfolge' abgelegt und von der
-        Shell übernommen).
-        """
+        """Hauptbereiche und Unterseiten der aktuellen Shell abbilden."""
         from ui.shell import ICONS as _SICONS
+        from ui.kv_ribbon import kassenverwaltung_abschnitt
         self.tree_tabs.blockSignals(True)
         try:
             self.tree_tabs.clear()
             self._tree_items = {}
-            gespeichert = load_ribbon_baender(load_settings())
-            # AUTO-Erkennung (kein Eintrag gespeichert): Der aktuelle
-            # Zustand wird abgeleitet - Tabs, die real KEIN Band haben
-            # (bandlose Module, KV-Band abgeschafft), starten UNANGEHAKT.
-            standard = self._auto_baender()
-            self._tree_check_states = {}
-            for titel, subs, bandlos, anzeige in self._baun_daten():
+            for titel, subs, _bandlos, anzeige in self._baun_daten():
                 ordner = QTreeWidgetItem([anzeige])
-                ordner.setIcon(
-                    0, svg_icon(_SICONS.get(titel, _SICONS["_default"])))
+                ordner.setIcon(0, svg_icon(_SICONS.get(titel, _SICONS["_default"])))
                 ordner.setData(0, Qt.UserRole, titel)
-                # Häkchen je Haupt-Tab = Band ja/nein; gespeicherter
-                # Stand hat Vorrang, sonst Auto-Erkennung; ALLE Haupt-
-                # Tabs sind anwählbar (auch bandlose - dort ist die
-                # Aktionsliste leer), damit nichts 'tot' wirkt.
-                band = True
-                self._tree_check_states[titel] = band
-                ordner.setFlags(Qt.ItemIsEnabled
-                                | Qt.ItemIsSelectable
-                                | Qt.ItemIsDragEnabled)
-
-                tip = []
-                if bandlos and not subs:
-                    tip.append("Standardmäßig ohne Band - hier lassen "
-                               "sich trotzdem Aktionen hinzufügen; ohne "
-                               "Inhalt bleibt das Band ausgeblendet")
-                if not band:
-                    tip.append("Ohne Häkchen: Der Tab bleibt sichtbar, "
-                               "erhält aber kein Menüband.")
-                if tip:
-                    ordner.setToolTip(0, "\n".join(tip))
+                flags = Qt.ItemIsEnabled | Qt.ItemIsDragEnabled
+                if titel != "Kassenverwaltung":
+                    flags |= Qt.ItemIsSelectable
+                ordner.setFlags(flags)
                 self.tree_tabs.addTopLevelItem(ordner)
                 self._tree_items[titel] = ordner
-                # cfg-Eintrag sicherstellen, damit die Aktionsliste des
-                # bandlosen Moduls leer aber editierbar ist (kein Sperren
-                # mehr - Anforderung: 'Dashboard lässt sich nicht wählen')
-                self.cfg.setdefault(titel, [])
-                bandlos_kind = titel not in self.cfg
                 for sub in subs:
                     kind = QTreeWidgetItem([sub])
-                    kind.setData(0, Qt.UserRole, sub)
-                    # Auch Unterseiten tragen ein Band-Häkchen (je Unter-
-                    # seite eigenes Band ja/nein); gespeicherter Stand
-                    # hat Vorrang, sonst Auto-Erkennung
-                    sub_band = True
-                    self._tree_check_states[sub] = sub_band
-                    kind.setFlags(Qt.ItemIsEnabled
-                                  | Qt.ItemIsSelectable)
-
-                    if not sub_band:
-                        kind.setToolTip(
-                            0, "Ohne Häkchen: Die Unterseite bleibt "
-                               "sichtbar, erhält aber kein Menüband.")
-                    if sub not in self.cfg:
-                        self.cfg.setdefault(sub, [])
+                    schluessel = (kassenverwaltung_abschnitt(sub) or _KV_KOMPAKT_PREFIX + sub
+                                  if titel == "Kassenverwaltung" else sub)
+                    kind.setData(0, Qt.UserRole, schluessel)
+                    kind.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     ordner.addChild(kind)
-                    self._tree_items[sub] = kind
-                if bandlos_kind and not subs and titel in self.cfg:
-                    pass      # sollte nicht vorkommen (cfg folgt Standard)
+                    self._tree_items[schluessel] = kind
             # Gespeicherte Reihenfolge anwenden (falls vorhanden)
-            reihenfolge = load_ribbon_reihenfolge(load_settings())
+            reihenfolge = self._baum_reihenfolge or load_ribbon_reihenfolge(load_settings(include_secrets=False))
             if reihenfolge:
                 pos = {t: i for i, t in enumerate(reihenfolge)}
                 items = []
@@ -587,25 +537,8 @@ class RibbonEditorPanel(QWidget):
             for i in range(self.tree_tabs.topLevelItemCount())]
 
     def _ersten_baum_knoten_waehlen(self):
-        """Ersten WÄHLBAREN Knoten im Baum anwählen (Default-Auswahl):
-        Kriterium ist die Flag-Kombination Selectable+Enabled - bandlose
-        Module ohne Unterseiten sind nicht anwählbar (haben aber ein
-        Häkchen), ausgeblendete Tabs dagegen schon."""
-        def _walk(item):
-            f = item.flags()
-            if (f & Qt.ItemIsSelectable) and (f & Qt.ItemIsEnabled) \
-                    and item.data(0, Qt.UserRole) in self.cfg:
-                return item
-            for i in range(item.childCount()):
-                r = _walk(item.child(i))
-                if r:
-                    return r
-            return None
-        for i in range(self.tree_tabs.topLevelItemCount()):
-            r = _walk(self.tree_tabs.topLevelItem(i))
-            if r:
-                self.tree_tabs.setCurrentItem(r)
-                return
+        if self.tree_tabs.topLevelItemCount():
+            self.tree_tabs.setCurrentItem(self.tree_tabs.topLevelItem(0))
 
     # -------------------------------------------------- Tab-Sichtbarkeit
     def _tabs_laden(self):
@@ -617,35 +550,6 @@ class RibbonEditorPanel(QWidget):
         if merker:
             self._waehle_tab(merker)
 
-    def _tabs_sichtbar(self):
-        """Aktuelle Häkchen-Stände des Baums als vollständige
-        {Körper-Titel: bool}-Zuordnung (Haupt-Tabs UND Unterseiten) -
-        Semantik: True = bekommt ein MENÜBAND. Der Schlüssel bleibt
-        'ribbon_tabs' (Bestandsdaten laufen ohne Migration weiter)."""
-        out = {}
-
-        def _sammel(it):
-            titel = it.data(0, Qt.UserRole)
-            if titel:
-                out[titel] = True
-            for j in range(it.childCount()):
-                _sammel(it.child(j))
-
-        for i in range(self.tree_tabs.topLevelItemCount()):
-            _sammel(self.tree_tabs.topLevelItem(i))
-        return out
-
-    def _tree_item_geaendert(self, item, spalte):
-        """Häkchen im Modul-Baum umgelegt (= Band ja/nein, für Haupt-
-        tabs UND Unterseiten). Angewendet wird erst beim SPEICHERN.
-        """
-        if getattr(self, "_tree_check_laeuft", False) or spalte != 0:
-            return
-        titel = item.data(0, Qt.UserRole)
-        if not titel:
-            return
-        self._tree_check_states[titel] = True
-
     # ------------------------------------------------------------ Listen
     def _waehle_tab(self, titel):
         """Tab/Unterseite im Modul-Baum anwählen (programmatisch)."""
@@ -655,6 +559,7 @@ class RibbonEditorPanel(QWidget):
             self.tree_tabs.setCurrentItem(it)
 
     def _tab_gewechselt(self):
+        self._aktuelle_config()
         self._liste_laden()
 
     def _aktueller_tab(self):
@@ -673,7 +578,7 @@ class RibbonEditorPanel(QWidget):
         if ist_sep(e):
             return "——— Trennstrich ———"
         return (f"{'[G] ' if e.get('size') == 'large' else '[K] '}"
-                f"{e.get('label', e['key'])}   ·   {e['key']}")
+                f"{'[Ausgeblendet] ' if e.get('hidden') else ''}{e.get('label', e['key'])}   ·   {e['key']}")
 
     def _gruppe_von(self, e):
         """Gruppentitel eines Eintrags (Fallback wie im Band: Standard-
@@ -709,6 +614,7 @@ class RibbonEditorPanel(QWidget):
         try:
             self.lst.clear()
             tab = self._aktueller_tab()
+            self._listen_tab = tab
             eintraege = self.cfg.get(tab, [])
             self._letzte_gruppe = None
             for e in eintraege:
@@ -725,6 +631,9 @@ class RibbonEditorPanel(QWidget):
                 self._letzte_gruppe = g
                 item = QListWidgetItem(self._item_text(e))
                 item.setIcon(_icon_for(e.get("icon", "report")))
+                if not callable(getattr(self.app, "_ribbon_aktionen", {}).get(e["key"])):
+                    item.setToolTip("Zurzeit nicht verfügbar (Modul, Berechtigung oder Kontext). "
+                                    "Der gespeicherte Befehl bleibt erhalten.")
                 item.setData(Qt.UserRole, dict(e))
                 self.lst.addItem(item)
         finally:
@@ -788,8 +697,15 @@ class RibbonEditorPanel(QWidget):
             self._interne_aenderung = False
         self.lst.setCurrentItem(item)
 
+    def _aktionsdialog(self, eintrag=None):
+        tab = self._aktueller_tab() or ''
+        kompakt = tab.startswith(_KV_KOMPAKT_PREFIX)
+        katalog = ({e["key"]: e["label"] for e in _default_config().get(tab, [])}
+                   if kompakt else self.katalog)
+        return AktionDialog(self, katalog, eintrag, nur_kompakt=kompakt)
+
     def _hinzufuegen(self):
-        dlg = AktionDialog(self, self.katalog)
+        dlg = self._aktionsdialog()
         if dlg.exec() != QDialog.Accepted:
             return
         e = dlg.result_eintrag()
@@ -875,10 +791,15 @@ class RibbonEditorPanel(QWidget):
             return
         if ist_sep(e_alt):
             return
-        dlg = AktionDialog(self, self.katalog, e_alt)
+        dlg = self._aktionsdialog(e_alt)
         if dlg.exec() != QDialog.Accepted:
             return
         e = dlg.result_eintrag()
+        if e["key"] != e_alt["key"] and any(
+                (anderes.data(Qt.UserRole) or {}).get("key") == e["key"]
+                for anderes in self._items() if anderes is not item):
+            QMessageBox.information(self, "Ribbon", "Dieser Befehl ist im Bereich bereits vorhanden.")
+            return
         item.setIcon(_icon_for(e["icon"]))
         item.setText(self._item_text(e))
         item.setData(Qt.UserRole, e)
@@ -916,24 +837,25 @@ class RibbonEditorPanel(QWidget):
         """Config der Liste in self.cfg zurückschreiben (aktueller Tab).
         Kopfzeilen (kein UserRole-Dict) fliegen heraus - sie sind reine
         Anzeige-Struktur, keine Konfigurations-Einträge."""
-        tab = self._aktueller_tab()
+        tab = self._listen_tab
         if tab:
             self.cfg[tab] = [it.data(Qt.UserRole) for it in self._items()
                              if it.data(Qt.UserRole) is not None]
 
     def _speichern(self):
         self._aktuelle_config()
-        s = load_settings()
+        s = load_settings(include_secrets=False)
         s["ribbon_config"] = self.cfg
-        s["ribbon_redundanz"] = self.cb_redundanz.isChecked()
         s["ribbon_hoehe"] = self.cb_hoehe.currentData() or "normal"
         s['ribbon_automatik'] = self.cb_automatik.isChecked()
         s['ribbon_darstellung'] = self.cb_darstellung.currentData() or 'symbole'
-        s["ribbon_tabs"] = self._tabs_sichtbar()      # = Band ja/nein
+        s["ribbon_config_explizit"] = True
+        s["ribbon_shortcuts_layout_editiert"] = True
         # Reihenfolge nur persistieren, wenn der Nutzer sie im Baum
         # verändert hat (sonst alte Werte mit aktuellen Tabs auffrischen)
         self._baum_reihenfolge_geaendert()
         s["ribbon_reihenfolge"] = self._baum_reihenfolge
+        s["ribbon_kommunikation_position_v2"] = True
         save_settings(s)
         self.owner.settings.update(s)
         self.app._apply_ribbon_config()
@@ -950,11 +872,13 @@ class RibbonEditorPanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             return
-        s = load_settings()
+        s = load_settings(include_secrets=False)
         s["ribbon_config"] = None
+        s.pop("ribbon_config_explizit", None)
+        self._listen_tab = None
+        self._baum_reihenfolge = None
         s["ribbon_tabs"] = {}          # Bänder: alle Standard wieder
         s["ribbon_reihenfolge"] = []    # Tab-Reihenfolge: Standard wieder
-        self._tree_check_states = {}   # Häkchen-Merker ebenfalls zurück
         save_settings(s)
         self.owner.settings.update(s)
         self.cfg = load_ribbon_config(s)

@@ -63,6 +63,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
         left_host = QWidget()
         left = QVBoxLayout(left_host)
         self.left_scroll = QScrollArea()
+        self.left_scroll.setProperty("glasScrollInhalt", True)
         self.left_scroll.setFrameShape(QScrollArea.NoFrame)
         self.left_scroll.setWidgetResizable(True)
         self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -72,16 +73,23 @@ class BondruckTab(EditablePositionsTable, QWidget):
         # ---------------- Modus + Vorlagen ----------------
         top = QGridLayout()
         top.setHorizontalSpacing(8)
-        top.setVerticalSpacing(6)
-        top.addWidget(QLabel("Modus:"), 0, 0)
+        modus_label = QLabel("Modus:")
+        top.addWidget(modus_label, 0, 0)
         self.modus_combo = QComboBox()
         self.modus_combo.addItems(self.MODI)
+        self.modus_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.modus_combo.setMinimumContentsLength(8)
+        self.modus_combo.setToolTip(self.modus_combo.currentText())
+        self.modus_combo.currentTextChanged.connect(self.modus_combo.setToolTip)
+        modus_label.setBuddy(self.modus_combo)
         self.modus_combo.currentIndexChanged.connect(self._modus_wechsel)
         top.addWidget(self.modus_combo, 0, 1)
         self.lbl_vorlage = QLabel("Vorlage:")
         top.addWidget(self.lbl_vorlage, 0, 2)
         self.vorlagen_combo = QComboBox()
-        self.vorlagen_combo.setMinimumWidth(0)
+        self.vorlagen_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.vorlagen_combo.setMinimumContentsLength(7)
+        self.lbl_vorlage.setBuddy(self.vorlagen_combo)
         self.vorlagen_combo.currentTextChanged.connect(self._vorlage_laden)
         top.addWidget(self.vorlagen_combo, 0, 3)
         self.b_vs = QPushButton("Speichern")
@@ -90,8 +98,9 @@ class BondruckTab(EditablePositionsTable, QWidget):
         self.b_vd = QPushButton("Löschen")
         self.b_vd.setProperty("class", "danger")
         self.b_vd.clicked.connect(self._vorlage_loeschen)
-        top.addWidget(self.b_vs, 1, 2)
-        top.addWidget(self.b_vd, 1, 3)
+        # Eine gemeinsame Rasterzeile bleibt auch beim responsiven Formularumbruch erhalten.
+        top.addWidget(self.b_vs, 0, 4)
+        top.addWidget(self.b_vd, 0, 5)
         top.setColumnStretch(1, 1)
         top.setColumnStretch(3, 2)
         left.addLayout(top)
@@ -108,6 +117,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
         vb = QVBoxLayout(page_bon)
         vb.setContentsMargins(0, 0, 0, 0)
         gb_p = QGroupBox("Positionen")
+        gb_p.setObjectName("bonPositionenGruppe")
         hp = QHBoxLayout(gb_p)
         hp.setSpacing(8)
 
@@ -128,6 +138,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
 
         vp = QVBoxLayout()
         self.table = QTableWidget(0, 6)
+        self.table.setObjectName("bonPositionenTabelle")
         self.table.setHorizontalHeaderLabels(
             ["Artikel", "Bemerkung", "Menge", "Preis", "MwSt", "Summe"])
         self.table.horizontalHeader().setSectionResizeMode(
@@ -276,12 +287,12 @@ class BondruckTab(EditablePositionsTable, QWidget):
             "Optionaler Banner-Text (groß, mittig) ...")
         fp2.addRow("Banner:", self.e_banner)
         self.t_kopfzeilen = QPlainTextEdit()
-        self.t_kopfzeilen.setFixedHeight(40)
+        self.t_kopfzeilen.setFixedHeight(3 * self.t_kopfzeilen.fontMetrics().lineSpacing() + 14)
         self.t_kopfzeilen.setPlaceholderText(
             "Eigene Zeilen oben (eine pro Zeile) ...")
         fp2.addRow("Kopfzeilen:", self.t_kopfzeilen)
         self.t_fusszeilen = QPlainTextEdit()
-        self.t_fusszeilen.setFixedHeight(40)
+        self.t_fusszeilen.setFixedHeight(3 * self.t_fusszeilen.fontMetrics().lineSpacing() + 14)
         self.t_fusszeilen.setPlaceholderText(
             "Eigene Zeilen unten (eine pro Zeile) ...")
         fp2.addRow("Fußzeilen:", self.t_fusszeilen)
@@ -308,6 +319,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
         fp2.addRow("Überschriften:", arow)
         self.align_block_combo.currentIndexChanged.connect(
             self._align_block_gewechselt)
+        # Die Positionen bleiben vor der gemeinsamen Personalisierung.
         left.addWidget(gb_p)
         self.personalisierung = gb_p
 
@@ -337,20 +349,20 @@ class BondruckTab(EditablePositionsTable, QWidget):
         self.preview_scroll = QScrollArea()
         self.preview_scroll.setWidgetResizable(False)
         self.preview_scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        self.preview_scroll.setStyleSheet("background:#343434; border:0;")
+        self.preview_scroll.setObjectName("bonDruckbildScroll")
+        self.preview_scroll.setProperty("glasScrollInhalt", True)
         self.preview = QLabel()
         self.preview.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        self.preview.setStyleSheet("background:#343434; color:white; padding:0;")
+        self.preview.setObjectName("bonDruckbildBild")
+        self.preview.setStyleSheet("color:palette(text); padding:0;")
         self.preview.setMinimumWidth(0)
         self.preview_scroll.setWidget(self.preview)
         self.preview_scroll.viewport().installEventFilter(self)
         self._preview_original = None
         right.addWidget(self.preview_scroll, 1)
-        hinweis = QLabel("Druckerpixel und Grafiken werden gerendert. "
-                         "Zebra-Geräteschrift und Hardwaredichte können geringfügig abweichen.")
-        hinweis.setWordWrap(True)
-        right.addWidget(hinweis)
         b_ref = QPushButton("Vorschau aktualisieren")
+        from ui.bedienhinweise import als_kurzinfo
+        als_kurzinfo(b_ref, "Zebra-Geräteschrift und Hardwaredichte können von der Vorschau abweichen.")
         b_ref.setProperty("class", "secondary")
         b_ref.clicked.connect(self._update_preview)
         right.addWidget(b_ref)

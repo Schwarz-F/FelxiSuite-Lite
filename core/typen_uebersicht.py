@@ -10,9 +10,11 @@ def typenzeilen(filter_typ="alle", suche=""):
     filter_typ = str(filter_typ or "alle").lower()
     suche = str(suche or "").casefold().strip()
     zeilen = []
-    if filter_typ in ("alle", "dokument"):
+    if filter_typ in ("alle", "dokument", "vertrag"):
         for name, cfg in load_doktypen().items():
-            zeilen.append({"name": name, "kategorie": "dokument", "cfg": cfg})
+            art = "vertrag" if cfg.get("art") == "vertrag" else "dokument"
+            if filter_typ in ("alle", "dokument") or filter_typ == art:
+                zeilen.append({"name": name, "kategorie": "dokument", "art": art, "cfg": cfg})
     if filter_typ in ("alle", "auftrag"):
         gespeicherte = load_auftragstypen()
         try:
@@ -26,7 +28,7 @@ def typenzeilen(filter_typ="alle", suche=""):
         except (OSError, ValueError, TypeError, ImportError):
             pass
         for name, cfg in gespeicherte.items():
-            zeilen.append({"name": name, "kategorie": "auftrag", "cfg": cfg})
+            zeilen.append({"name": name, "kategorie": "auftrag", "art": "auftrag", "cfg": cfg})
     if suche:
         zeilen = [z for z in zeilen if suche in z["name"].casefold()
                   or suche in str(z["cfg"].get("pdf_titel", "")).casefold()]

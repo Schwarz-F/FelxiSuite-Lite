@@ -7,6 +7,31 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox,
 from ui.sizing import wrap_in_scroll
 
 
+_FELDGRUPPEN_NACH_TYP = {
+    "Anforderung": "Anforderungsdaten", "Angebot": "Angebotsdaten",
+    "Abbruch": "Abbruchdaten", "Bestellbestätigung": "Bestätigungsdaten",
+    "Bestellung": "Auftragsdaten", "Brief": "Briefdaten",
+    "Dienstleistungsvertrag": "Vertragsdaten", "Reisevertrag": "Vertragsdaten",
+    "Gutschein": "Gutscheindaten", "Kassenbon": "Bondaten",
+    "Leistungsnachweis": "Leistungsdaten", "Lieferschein": "Lieferdaten",
+    "Mahnung": "Mahndaten", "Quittung": "Quittungsdaten",
+    "Rechnung": "Rechnungsdaten", "Rechnungskorrektur": "Korrekturdaten",
+    "Sammelrechnung": "Rechnungsdaten", "Sammelübersicht": "Übersichtsdaten",
+    "Storno": "Stornodaten",
+    "Reiseplanung": "Reisedaten", "Reisekostenabrechnung": "Reisekostendaten",
+    "Abonnement": "Abonnementdaten",
+}
+
+
+def _formular_feldtitel(typ, tab, *, reise=False):
+    """Fachliche Standardüberschrift; bewusst benannte Gruppen bleiben erhalten."""
+    if tab.get("feldtitel"):
+        return tab["feldtitel"]
+    if reise:
+        return "Reisedaten"
+    return _FELDGRUPPEN_NACH_TYP.get(typ, "Zusätzliche Angaben")
+
+
 class FormularEditorMixin:
 
     def _aktive_formular_cfg(self):
@@ -101,6 +126,11 @@ class FormularEditorMixin:
             # Kinder vor dem Entfernen alter Tab-Seiten umhängen.
             g.setParent(self)
         self._rechnungsangaben_tab = None
+        for key in getattr(self, "_reise_angebotsfelder_kopf", ()):
+            feld = self._formular_widgets.pop(key, None)
+            if feld is not None:
+                self.gb_k.layout().removeRow(feld)
+        self._reise_angebotsfelder_kopf = set()
         for w in self._formular_widgets.values():
             w.deleteLater()
         self._formular_widgets = {}
@@ -126,12 +156,17 @@ class FormularEditorMixin:
         self._hotel_panel = None
         self._leistung_panel = None
         felder = [f for f in felder if f not in hotel_definitions and f not in leistungs_definitions]
+        kopf = self.gb_k.layout()
+        betreffzeile, _ = kopf.getWidgetPosition(self.e_betreff)
+        angebotsfelder = [f for f in felder if f["key"].startswith("vertrag.")] if is_travel and betreffzeile >= 0 else []
+        angebotsfelder.sort(key=lambda feld: feld["key"] != "vertrag.modus")
+        kopfschluessel = {f["key"] for f in angebotsfelder}
         if is_travel:
             # The hotel panel owns *all* hotel1.* fields. Its historic tab
             # headings therefore have no widgets of their own and should not
             # occupy empty pages in the editor. Keep custom tabs with real
             # fields and keep the actual hotel-panel tab.
-            visible_tab_names = {f['tab'] for f in felder}
+            visible_tab_names = {f['tab'] for f in felder if f['key'] not in kopfschluessel}
             tabs = [t for t in tabs if (t['titel'] == leistung_tab
                     or t['titel'] == hotel_tab
                     or t['titel'] == 'Allgemein'
@@ -139,6 +174,7 @@ class FormularEditorMixin:
                     or any(b in ('kopf', 'empfaenger', 'positionen', 'text',
                                  'bemerkung', 'zahlung', 'skonto', 'summe')
                            for b in t['bereiche']))]
+        self._reisedaten_bedingtegruppe = None
         self._formular_felder = list(felder)
         self._formular_element_regeln = list(cfg.get("formular_element_regeln") or [])
         self._bedingte_form_rows = {}
@@ -172,6 +208,18 @@ class FormularEditorMixin:
             if self._empfaenger_quelle == "unternehmen" else
             "Nummer eingeben und EINGABE drücken, um zu suchen")
         self.name_combo.setToolTip("Empfänger über »auswählen …« suchen")
+        for zeile, feld in enumerate(angebotsfelder, start=betreffzeile + 1):
+            key = feld["key"]
+            field = self._formular_feld_widget(feld)
+            self._reise_angebotsfelder_kopf.add(key)
+            self._formular_widgets[key] = field
+            kopf.insertRow(zeile, ("Angebotsart" if key == "vertrag.modus" else feld["label"])
+                           + (" *" if feld["pflicht"] else "") + ":", field)
+            if key == "vertrag.modus":
+                if isinstance(field, QComboBox):
+                    field.currentTextChanged.connect(self._mark_dirty)
+            else:
+                self._bedingte_form_rows[key] = (kopf, field)
         verteilen = {}
         for tab in tabs:
             host = QWidget()
@@ -208,18 +256,18 @@ class FormularEditorMixin:
                 gruppen[key].setVisible(sichtbarkeit[key])
                 if key == "rechnungsangaben" and sichtbarkeit[key]:
                     self._rechnungsangaben_tab = scroll
-            eig = [f for f in felder if f["tab"] == tab["titel"]]
-            if not eig and tab["titel"] != hotel_tab and not any(sichtbarkeit.get(key, False)
+            eig = [f for f in felder if f["tab"] == tab["titel"]
+                   and f["key"] not in kopfschluessel]
+            if not eig and tab["titel"] not in (hotel_tab, leistung_tab, "Reisedaten" if is_travel else None) and not any(sichtbarkeit.get(key, False)
                                    for key in tab["bereiche"]):
-                hinweis = QLabel(
-                    "Für diesen Dokumenttyp sind hier keine Eingabefelder "
-                    "aktiviert. Die Registerkarte kann im Formulardesigner "
-                    "bearbeitet oder entfernt werden.")
-                hinweis.setWordWrap(True)
-                hinweis.setStyleSheet("color: palette(mid); padding: 12px 4px;")
+                hinweis = QLabel("Keine aktiven Eingabefelder")
+                hilfe = "Diese Registerkarte kann im Formulardesigner bearbeitet oder entfernt werden."
+                hinweis.setToolTip(hilfe)
+                hinweis.setAccessibleDescription(hilfe)
+                hinweis.setStyleSheet("color: palette(mid);")
                 column.addWidget(hinweis)
             if eig:
-                box = QGroupBox(tab.get("feldtitel") or "Eigene Felder")
+                box = QGroupBox(_formular_feldtitel(self.typ, tab, reise=is_travel))
                 fl = QFormLayout(box)
                 fl.setHorizontalSpacing(12)
                 fl.setVerticalSpacing(8)
@@ -240,6 +288,8 @@ class FormularEditorMixin:
                             for rule in self._formular_element_regeln):
                         self._bedingte_form_rows[f["key"]] = (fl, field)
                 column.addWidget(box)
+                if is_travel and tab["titel"] == "Reisedaten":
+                    self._reisedaten_bedingtegruppe = (box, fl)
             if tab['titel'] == hotel_tab:
                 from ui.reiseoptionen_panel import HoteloptionenPanel
                 self._hotel_panel = HoteloptionenPanel(
@@ -251,7 +301,7 @@ class FormularEditorMixin:
                 from ui.reisezusatzleistungen_panel import ReisezusatzleistungenPanel
                 self._leistung_panel = ReisezusatzleistungenPanel(
                     self, leistungs_definitions, vorher or (self.rec or {}).get('formular_werte') or {})
-                column.addWidget(self._leistung_panel)
+                column.insertWidget(0, self._leistung_panel)
             if "positionen" not in tab["bereiche"]:
                 column.addStretch(1)
         # Nicht ausgewählte Standardbereiche NICHT erneut in Allgemein
@@ -324,13 +374,18 @@ class FormularEditorMixin:
         zuordnung = {"Fahrt": "fahrt", "Übernachtung": "uebernachtung",
                      "Verpflegung": "verpflegung", "Bewirtung": "bewirtung",
                      "Sonstige": "sonstige"}
+        from services.dokument_anhaenge import ist_mailanlage
         for e in self.anhaenge_editor.eintraege():
+            if ist_mailanlage(e) or e.get("mail_pdf"):
+                continue
             key = "reise.belegnr." + zuordnung.get(e.get("kategorie", ""), "")
             w = self._formular_widgets.get(key)
             if isinstance(w, QLineEdit) and e.get("belegnr"):
                 w.setText(e["belegnr"])
         self._ocr_kosten_aktualisieren()
         self._dirty = True
+        if getattr(self,"_vertragsmodus",False):
+            self._contract_dirty = True
         self._update_preview()
 
 
@@ -338,7 +393,9 @@ class FormularEditorMixin:
         typ = feld["typ"]
         if typ == "Bild":
             from ui.formular_bildfeld import BildFeld
-            widget = BildFeld(self)
+            from core.reiseoptionen import HOTEL_KEY
+            hotel_feld = HOTEL_KEY.fullmatch(str(feld.get('key') or ''))
+            widget = BildFeld(self, hover_aktionen=bool(hotel_feld and hotel_feld[2] == 'foto'))
             widget.changed.connect(self._formular_geaendert)
         elif typ == "Datensatz-Auswahl":
             from ui.datensatz_auswahl import DatensatzFeld
@@ -491,6 +548,10 @@ class FormularEditorMixin:
                 label = layout.labelForField(widget)
                 if label is not None:
                     label.setVisible(sichtbar)
+        bedingt = getattr(self, "_reisedaten_bedingtegruppe", None)
+        if bedingt:
+            box, form = bedingt
+            box.setVisible(any(form.isRowVisible(i) for i in range(form.rowCount())))
         # Native Bereiche und Registerkarten werden anhand derselben Regeln
         # wie eigene Felder gesteuert. Basiseinschränkungen (z.B. Zahlung=keine)
         # werden niemals durch eine Benutzerregel aufgehoben.
@@ -514,11 +575,25 @@ class FormularEditorMixin:
             # setVisible kann Standardrestriktionen nur weiter verschärfen.
             widget.setVisible(sichtbar)
             widget.setEnabled(aktiv)
+        planungs_host = getattr(self, "_reiseplanungs_host", None)
+        native_planungsseiten = getattr(planungs_host or self, "_reiseplanungsseiten", ())
         for i in range(self.form_tabs.count()):
+            ist_planungsseite = self.form_tabs.widget(i) in native_planungsseiten
+            if (planungs_host and (not ist_planungsseite or not planungs_host._reisevertragsmodus)
+                    or not planungs_host and ist_planungsseite):
+                continue
             name = self.form_tabs.tabText(i)
             if name == "Allgemein":
                 continue
-            sichtbar, aktiv = self._element_zustand("tab:" + name, werte=werte)
+            basis_sichtbar = True
+            if name == "Reisedaten" and (self._ausgabe_typ_cfg() or {}).get("word_layout") == "reiseplanung":
+                seite = self.form_tabs.widget(i)
+                hat_aktive_gruppe = any(
+                    widget is not None and seite.isAncestorOf(widget) and not widget.isHidden()
+                    for widget in (self.gb_k, *native.values()))
+                hat_aktive_felder = bool(bedingt and not bedingt[0].isHidden())
+                basis_sichtbar = hat_aktive_gruppe or hat_aktive_felder
+            sichtbar, aktiv = self._element_zustand("tab:" + name, sichtbar=basis_sichtbar, werte=werte)
             self.form_tabs.setTabVisible(i, sichtbar)
             self.form_tabs.setTabEnabled(i, aktiv)
         if getattr(self, "ausgabe", None) is not None and any(
@@ -531,9 +606,26 @@ class FormularEditorMixin:
             self._word_button_aktualisieren()
 
 
+    def _reise_angebotsbedingungen_aktualisieren(self):
+        widgets = getattr(self, "_formular_widgets", {})
+        art, hinweise = widgets.get("vertrag.modus"), widgets.get("reise.hinweise")
+        if art is None or hinweise is None or not isinstance(hinweise, QPlainTextEdit):
+            return
+        from core.reiseplanung import angebotsbedingungen
+        vorher = hinweise.toPlainText()
+        text = angebotsbedingungen({"vertrag.modus": self._zielwert("vertrag.modus"),
+                                     "reise.hinweise": vorher})
+        if text != vorher:
+            with QSignalBlocker(hinweise):
+                hinweise.setPlainText(text)
+
+
     def _formular_geaendert(self, *_):
+        self._reise_angebotsbedingungen_aktualisieren()
         self._formular_sichtbarkeit_aktualisieren()
         self._formular_summe_aktualisieren()
+        if getattr(self, '_hotel_panel', None) is not None:
+            self._hotel_panel.refresh_prices(self._formular_rohwerte())
         self._update_preview()
 
 
@@ -570,6 +662,7 @@ class FormularEditorMixin:
                     continue
                 else:
                     widget.setText(str(wert if wert is not None else ""))
+        self._reise_angebotsbedingungen_aktualisieren()
         # Bei bereits gespeicherten Dokumenten nachvollziehen, welche
         # Werte aus einer Datensatz-Auswahl stammen. So setzt ein späteres
         # Leeren dieser Auswahl die zugehörigen (unveränderten) Werte zurück.
@@ -589,6 +682,7 @@ class FormularEditorMixin:
         self._formular_sichtbarkeit_aktualisieren()
         if getattr(self, '_hotel_panel', None) is not None:
             self._hotel_panel.refresh_titles()
+            self._hotel_panel.refresh_prices(self._formular_rohwerte())
         if getattr(self, '_leistung_panel', None) is not None:
             self._leistung_panel.refresh_titles()
 
@@ -626,62 +720,27 @@ class FormularEditorMixin:
     def _reisevergleich_ableiten(self, result):
         """Compact hotel form -> normalized derived fields for output/rendering."""
         data = dict(result or {})
-        def money(raw, waehrung=''):
-            import re
-            from decimal import Decimal, InvalidOperation
-            txt = str(raw or '').strip()
-            if not txt:
-                return ''
-            m = re.search(r'([0-9]+(?:[.,][0-9]{1,2})?)', txt)
-            if not m:
-                return txt
-            number = m.group(1).replace('.', '').replace(',', '.') if ',' in m.group(1) else m.group(1)
-            try:
-                val = Decimal(number)
-            except InvalidOperation:
-                return txt
-            out = f"{val:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
-            return (out + (f' {waehrung}' if waehrung else '')).strip()
-        # one hotel slot currently exposed in the form
-        prefix = 'hotel1.'
-        price = str(data.get(prefix + 'preis_wert') or '').strip()
-        ptype = str(data.get(prefix + 'preis_typ') or '').strip()
-        waehr = str(data.get(prefix + 'waehrung') or '').strip().upper()
-        nights_raw = str(data.get(prefix + 'naechte') or '').strip()
-        persons_raw = str(data.get(prefix + 'personen') or '').strip()
-        try:
-            nights = int(nights_raw)
-        except Exception:
-            nights = 0
-        try:
-            persons = int(persons_raw)
-        except Exception:
-            persons = 0
-        # reset normalized price fields
-        for key in ('gesamtpreis','preis_pro_nacht','preis_pro_person','referenzpreis','preisbasis'):
-            data[prefix + key] = ''
-        if price:
-            data[prefix + 'preisbasis'] = ptype or 'Gesamtpreis'
-        if ptype == 'Preis pro Nacht':
-            data[prefix + 'preis_pro_nacht'] = money(price, waehr)
-            data[prefix + 'gesamtpreis'] = money((float(price.replace(',', '.')) * nights) if nights and price.replace(',', '.').replace('.','',1).isdigit() else price, waehr) if nights else ''
-        elif ptype == 'Preis pro Person':
-            data[prefix + 'preis_pro_person'] = money(price, waehr)
-        elif ptype == 'Referenzpreis':
-            data[prefix + 'referenzpreis'] = money(price, waehr)
-        else:
-            data[prefix + 'gesamtpreis'] = money(price, waehr)
-            if nights:
-                try:
-                    total_num = float(price.replace('.', '').replace(',', '.'))
-                    data[prefix + 'preis_pro_nacht'] = money(total_num / nights, waehr)
-                except Exception:
-                    pass
-        meal = str(data.get(prefix + 'verpflegung') or '').strip()
-        data[prefix + 'fruehstueck'] = meal == 'Frühstück'
-        data[prefix + 'halbpension'] = meal == 'Halbpension'
-        data[prefix + 'vollpension'] = meal == 'Vollpension'
-        data[prefix + 'all_inclusive'] = meal == 'All Inclusive'
+        from core.reiseoptionen import hotel_ids
+        from core.reisegesamtpreis import _price, _format_amount
+
+        for ident in hotel_ids(data, include_empty=True):
+            prefix = f'hotel{ident}.'
+            price = data.get(prefix + 'preis_wert')
+            ptype = str(data.get(prefix + 'preis_typ') or '').strip()
+            currency = data.get(prefix + 'waehrung') or 'EUR'
+            field = {'Gesamtpreis': 'gesamtpreis', 'Preis pro Nacht': 'preis_pro_nacht',
+                     'Preis pro Person': 'preis_pro_person', 'Referenzpreis': 'referenzpreis'}.get(ptype)
+            parsed = _price(price, currency) if field else None
+            if price and ptype and not data.get(prefix + 'preisbasis'):
+                data[prefix + 'preisbasis'] = ptype
+            if parsed and not data.get(prefix + field):
+                data[prefix + field] = _format_amount(*parsed)
+            meal = str(data.get(prefix + 'verpflegung') or '').strip()
+            if meal:
+                for key, label in (('fruehstueck', 'Frühstück'), ('halbpension', 'Halbpension'),
+                                   ('vollpension', 'Vollpension'), ('all_inclusive', 'All Inclusive')):
+                    if prefix + key not in data:
+                        data[prefix + key] = meal == label
         return data
 
 
@@ -733,7 +792,9 @@ class FormularEditorMixin:
                          or not str(werte.get(f["key"], "")).strip())):
                 for page in self._formular_pages:
                     i = self.form_tabs.indexOf(page)
-                    if i >= 0 and self.form_tabs.tabText(i) == f["tab"]:
+                    ist_kopffeld = f["key"] in getattr(self, "_reise_angebotsfelder_kopf", ())
+                    if i >= 0 and (page.isAncestorOf(self.gb_k) if ist_kopffeld
+                                   else self.form_tabs.tabText(i) == f["tab"]):
                         self.form_tabs.setCurrentIndex(i)
                         break
                 QMessageBox.warning(self, "Pflichtfeld",

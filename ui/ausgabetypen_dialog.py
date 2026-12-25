@@ -16,11 +16,14 @@ def output_library():
     return library
 
 
-def refresh_output_choices(editor):
-    combo=getattr(editor,'ausgabe',None)
+def refresh_output_choices(editor, *, combo=None, standardtext=None):
+    if combo is None:
+        combo=getattr(editor,'ausgabe',None)
     if combo is None:return
     previous_data=combo.currentData();previous=previous_data or editor._ausgabe_wahl();text=combo.currentText()
     fresh=editor._ausgabe_combo()
+    if standardtext is not None:
+        fresh.insertItem(0, standardtext)
     try:
         with QSignalBlocker(combo):
             combo.clear()
@@ -30,10 +33,13 @@ def refresh_output_choices(editor):
                 combo.setCurrentIndex(legacy)
             elif isinstance(previous,dict):
                 index=next((i for i in range(combo.count()) if combo.itemData(i)==previous),-1)
-                if index<0:
-                    caption=(previous.get('label') or text)+f" (gespeichert · v{previous.get('format_revision',1)})" if previous.get('format_id') else text+' (bisherige Ausgabe)'
-                    combo.addItem(caption,previous);index=combo.count()-1
-                combo.setCurrentIndex(index)
+                if index < 0 and previous.get('format_id') and previous.get('format_spec'):
+                    caption = (previous.get('label') or text) + f" (gespeichert · v{previous.get('format_revision', 1)})"
+                    combo.addItem(caption, previous)
+                    index = combo.count() - 1
+                if index < 0:
+                    index = editor._ausgabe_index(combo, previous)
+                combo.setCurrentIndex(index if index >= 0 else fresh.currentIndex())
             else:
                 index=combo.findText(text)
                 if index>=0:combo.setCurrentIndex(index)
@@ -58,8 +64,8 @@ class AusgabetypenDialog(ReportLabBibliothekDialog):
         self.btn_import.hide()
         for button,action in self._menu_actions:
             if button in (self.btn_default,self.btn_import):action.setVisible(False)
-        # Replace the template-specific introduction.
-        self.layout().itemAt(0).widget().setText(
+        from ui.bedienhinweise import als_kurzinfo
+        als_kurzinfo(self.table,
             'Papierformate, Briefköpfe und Empfängerpositionen gestalten. '
             'Die Vorschau zeigt das Format mit einem eingebauten Beispieldokument. '
             'Gespeicherte Dokumente behalten ihre gewählte Formatversion.')

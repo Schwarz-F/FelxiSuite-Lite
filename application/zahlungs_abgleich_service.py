@@ -26,10 +26,10 @@ class ZahlungsAbgleichService:
             wert = Decimal(str(betrag))
         except (InvalidOperation, TypeError) as exc:
             raise ValueError('Ungültiger Terminalbetrag') from exc
-        if not wert.is_finite() or wert <= 0:
+        if not wert.is_finite() or wert <= 0 or wert >= Decimal("1e14"):
             raise ValueError('Terminalbetrag muss positiv und endlich sein')
         gerundet = wert.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        if abs(wert - gerundet) > Decimal('0.000001'):
+        if gerundet <= 0 or abs(wert - gerundet) > Decimal('0.000001'):
             raise ValueError('Terminalbetrag enthält Bruchteile eines Cents')
         return int(gerundet * 100)
 
@@ -87,6 +87,13 @@ class ZahlungsAbgleichService:
                 raise ZahlungsAbgleichKonflikt('Terminalzahlung wurde nicht vorab registriert')
             if match['bon_nr'] != str(beleg['kasse'].get('bon_nr')):
                 raise ZahlungsAbgleichKonflikt('Bonnummer der Terminalzahlung stimmt nicht überein')
+            kasse=beleg.get('kasse') or {}
+            if teilbetrag is None:
+                passt=(str(kasse.get('transaktions_id') or '').strip()==tid and str(kasse.get('terminal') or '').strip()==terminal)
+            else:
+                treff=[e for e in kasse.get('splits',[]) if e.get('methode')=='Karte' and str(e.get('transaktions_id') or '').strip()==tid and str(e.get('terminal') or '').strip()==terminal]
+                passt=len(treff)==1 and self._cent(treff[0].get('betrag'))==self._cent(teilbetrag)
+            if not passt:raise ZahlungsAbgleichKonflikt('Terminalreferenz ist nicht eindeutig im Beleg enthalten')
             # Einzelzahlung: Gesamtbetrag inkl. Trinkgeld; Splitzahlung:
             # der jeweilige Anteil laut quittierter Terminaltransaktion.
             bezahlt = (teilbetrag if teilbetrag is not None else
@@ -177,7 +184,9 @@ class ZahlungsAbgleichService:
             raise ZahlungsAbgleichKonflikt('Lokale Terminalreferenz fehlt')
         total = check.get('total_amount') or {}
         if isinstance(total, dict) and 'value' in total:
-            if str(total.get('currency', 'EUR')) != 'EUR' or int(total['value']) != lokal['betrag_cent']:
+            try: provider_cent = Decimal(str(total['value']))
+            except (InvalidOperation,ValueError,TypeError):raise ZahlungsAbgleichKonflikt('Ungültiger Providerbetrag') from None
+            if str(total.get('currency', '')) != 'EUR' or not provider_cent.is_finite() or provider_cent != lokal['betrag_cent']:
                 raise ZahlungsAbgleichKonflikt('Providerbetrag oder Währung abweichend')
         return self.anbieterpruefung_festhalten(
             transaktions_id=transaktions_id, terminal=terminal,

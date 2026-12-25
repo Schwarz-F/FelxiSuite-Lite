@@ -21,6 +21,8 @@ def merge_document_layout(edited,previous,current):
     updated['story']=merge_list(updated.get('story',[]),previous.get('story',[]),current.get('story',[]))
     for group in ('all','first','later'):
         updated.setdefault('decorations',{})[group]=merge_list(updated.get('decorations',{}).get(group,[]),previous.get('decorations',{}).get(group,[]),current.get('decorations',{}).get(group,[]))
+    if "_sortwareDocumentBindings" in current:
+        updated["_sortwareDocumentBindings"] = deepcopy(current["_sortwareDocumentBindings"])
     updated['styles']={**deepcopy(current.get('styles',{})),**updated.get('styles',{})}
     from integrations.reportlab_designer.vendor.document_header import prepare_headers
     return prepare_headers(updated)

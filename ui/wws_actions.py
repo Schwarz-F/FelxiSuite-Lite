@@ -69,13 +69,13 @@ def registriere_wws_aktionen(app, a, _bind):
                 wws.rep_combo.currentData() is not None)
             a["wws.artikel_gewaehlt"] = lambda: (
                 wws._sel_artikel(quiet=True) is not None)
-            # Unterseite 'Lieferanten': eigenes Band (neu). Die drei
-            # Seiten-Buttons liegen dort deshalb auch im Band -
-            # _hide_native_buttons_for() blendet sie beim ausgeklappten
-            # Band aus, damit sie nicht doppelt erscheinen.
+            # Lieferanten: Neuanlage im Band, Bearbeiten/Entfernen im
+            # selben Detailformular (auch bei kompakter Popupanzeige).
             lp = getattr(wws, "panel_lieferanten", None)
             if lp:
                 _bind("lieferant.neu", lp._neu)
+                _bind("lieferant.kontaktieren", lp.kontaktieren)
+                a["lieferant.kontaktierbar"] = lambda:app.tabs.tabText(app.tabs.currentIndex()).replace("&&","&")=="Warenwirtschaft" and lp.kontaktierbar()
                 _bind("lieferant.bearbeiten", lp._bearbeiten)
                 _bind("lieferant.loeschen", lp._loeschen)
                 _bind("lieferant.refresh", lp.refresh)

@@ -64,7 +64,7 @@ def _chromium_starten(chromium):
         return chromium.launch(headless=True)
 
 
-def js_seite_laden(url: str, *, timeout_ms: int = 15000) -> tuple[str, str]:
+def js_seite_laden(url: str, *, timeout_ms: int = 15000, nachinstallieren=True) -> tuple[str, str]:
     """Load public HTML and return content/final URL (call from a worker thread).
 
     Reject private addresses for all subrequests and redirects; never disable
@@ -94,7 +94,8 @@ def js_seite_laden(url: str, *, timeout_ms: int = 15000) -> tuple[str, str]:
 
     try:
         with sync_playwright() as playwright:
-            browser = _chromium_starten(playwright.chromium)
+            browser = (_chromium_starten(playwright.chromium) if nachinstallieren
+                       else playwright.chromium.launch(headless=True))
             try:
                 context = browser.new_context(
                     ignore_https_errors=False,
@@ -104,7 +105,8 @@ def js_seite_laden(url: str, *, timeout_ms: int = 15000) -> tuple[str, str]:
                 )
                 try:
                     def sicherer_abruf(route):
-                        if oeffentliches_ziel(route.request.url):
+                        if (route.request.method in ('GET', 'HEAD')
+                                and oeffentliches_ziel(route.request.url)):
                             route.continue_()
                         else:
                             route.abort()

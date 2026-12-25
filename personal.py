@@ -375,13 +375,16 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
 
         fb = QHBoxLayout()
         self.ma_search = QLineEdit()
+        self.ma_search.setProperty("glasSuchfeld", True)
         self.ma_search.setPlaceholderText("Mitarbeiter suchen …")
         self.ma_search.textChanged.connect(self.refresh_mitarbeiter)
         self.ma_filter_status = QComboBox()
+        self.ma_filter_status.setProperty("glasSuchfeld", True)
         self.ma_filter_status.addItems(["Alle", "Aktiv", "Inaktiv"])
         self.ma_filter_status.currentIndexChanged.connect(
             self.refresh_mitarbeiter)
         self.ma_filter_abt = QComboBox()
+        self.ma_filter_abt.setProperty("glasSuchfeld", True)
         self.ma_filter_abt.currentTextChanged.connect(
             self.refresh_mitarbeiter)
         fb.addWidget(self.ma_search, 2)
@@ -440,7 +443,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self.ma_splitter.addWidget(self.ma_tree)
         self.ma_detail_host = QWidget()
         self.ma_detail_layout = QVBoxLayout(self.ma_detail_host)
-        self.ma_detail_layout.setContentsMargins(5, 2, 3, 2)
+        self.ma_detail_layout.setContentsMargins(0, 0, 0, 0)
         self.ma_detail_tabs = QTabWidget()
         from ui.flat_detail_tabs import ohne_register_trennlinie
         ohne_register_trennlinie(self.ma_detail_tabs)
@@ -506,7 +509,6 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             self.ma_detail_host.hide()
             self.ma_bottom_save.setEnabled(False)
             self.ma_bottom_delete.setEnabled(False)
-            self.ma_edit_mode.button.setEnabled(False)
             return
         self.ma_detail_host.show()
         self.ma_detail_manager.aktualisieren()
@@ -534,7 +536,6 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             self.ma_edit_mode.in_tab_leiste(self.ma_detail_tabs)
             self.ma_bottom_save.setEnabled(False)
             self.ma_bottom_delete.setEnabled(False)
-            self.ma_edit_mode.button.setEnabled(False)
             return
         dlg=MitarbeiterFormDialog(self, _daten.normalisiere_mitarbeiter(dict(mitarbeiter)))
         self.ma_inline_dialog=dlg
@@ -546,7 +547,6 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self.ma_edit_mode.in_tab_leiste(self.ma_detail_tabs)
         self.ma_bottom_save.setEnabled(True)
         self.ma_bottom_delete.setEnabled(True)
-        self.ma_edit_mode.button.setEnabled(True)
         self.ma_edit_mode.reset()
 
     def _ma_inline_speichern(self):
@@ -639,12 +639,15 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
 
         fb = QHBoxLayout()
         self.zeit_filter_ma = QComboBox()
+        self.zeit_filter_ma.setProperty("glasSuchfeld", True)
         self.zeit_filter_ma.addItem("Alle Mitarbeiter", "")
         self.zeit_filter_typ = QComboBox()
+        self.zeit_filter_typ.setProperty("glasSuchfeld", True)
         self.zeit_filter_typ.addItems(["Alle Typen", "arbeit", "urlaub",
                                        "krank", "ueberstundenabbau",
                                        "sonstige"])
         self.zeit_filter_monat = QLineEdit()
+        self.zeit_filter_monat.setProperty("glasSuchfeld", True)
         self.zeit_filter_monat.setPlaceholderText("JJJJ-MM (leer = alle)")
         for wd in (self.zeit_filter_ma, self.zeit_filter_typ,
                    self.zeit_filter_monat):
@@ -805,7 +808,8 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         """Klarer Wochenkalender mit Ribbon-Aktionen und optionaler Wunschliste."""
         w = QWidget()
         v = QVBoxLayout(w)
-        v.setContentsMargins(14, 12, 14, 12)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v, oben=12, unten=12)
         v.setSpacing(10)
 
         kopf = QHBoxLayout()
@@ -887,6 +891,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self.cb_wunsch_woche.setChecked(True)
         self.cb_wunsch_woche.stateChanged.connect(self.refresh_plan_wuensche)
         self.cb_wunsch_status = QComboBox()
+        self.cb_wunsch_status.setProperty("glasSuchfeld", True)
         self.cb_wunsch_status.addItems(
             ["Alle", _W_BEANTRAGT, _W_GENEHMIGT, _W_ABGELEHNT, _W_STORNIERT])
         self.cb_wunsch_status.currentIndexChanged.connect(self.refresh_plan_wuensche)
@@ -1530,7 +1535,9 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         aktive = self._aktive()
         zeiten = [z for z in _daten.load_zeiten() if str(z.get('persnr')) in sichtbare]
         heute = date.today().isoformat()
-        anwesend = [z for z in zeiten if z.get("datum") == heute]
+        anwesend = [z for z in zeiten if (z.get("typ") or "arbeit") == "arbeit"
+                    and (z.get("datum") == heute or z.get("bis_datum") == heute
+                         or not z.get("bis"))]
         offen = [z for z in anwesend if not z.get("bis")]
         self.lbl_aktiv.setText(str(len(aktive)))
         self.lbl_anwesend.setText(str(len(set(z["persnr"] for z in anwesend))))
@@ -1785,6 +1792,8 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         (Mitarbeiter + Login; Ribbon-Aktion 'Konto zuweisen').
         Die Zuordnung wird beidseitig gespiegelt; '— kein Konto —'
         löst eine bestehende Zuordnung."""
+        if not self._darf("akt_personal_stamm"):
+            return
         dlg = KontoZuweisungDialog(self)
         if dlg.exec() != QDialog.Accepted:
             return
@@ -1793,7 +1802,11 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             return
         if (login or "") == (_auth.login_fuer_mitarbeiter(persnr) or ""):
             return
-        _auth.zuordnung_setzen(login or "", persnr)
+        try:
+            _auth.zuordnung_setzen(login or "", persnr)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Konto zuweisen", str(exc))
+            return
         _daten.audit("mitarbeiter",
                      f"Konto '{login or '—'}' zugeordnet",
                      {"persnr": persnr})
@@ -1811,7 +1824,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         try:
             return bool(session.darf(recht))
         except Exception:
-            return True
+            return False
 
     def _portal_mitarbeiter(self):
         """Mitarbeiter, der zum angemeldeten Login gehört (Portal-Filter)."""
@@ -1820,7 +1833,8 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             login = getattr(self.app.session, "login", "") or ""
         except Exception:
             login = ""
-        return _auth.mitarbeiter_fuer_login(login)
+        quelle = getattr(getattr(self.app, "session", None), "quelle", None)
+        return _auth.mitarbeiter_fuer_login(login, quelle)
 
     def _stempel_mit_pause(self, art):
         """Portal-Stempeluhr über die transaktionale Buchungsschicht."""
@@ -2650,6 +2664,8 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
 
     def _lauf_berechnen(self):
         vorhanden = self._aktuelle_lauf()
+        if vorhanden and vorhanden.get("status") == _lauf.STATUS_FREIGEGEBEN:
+            return QMessageBox.warning(self, "Abrechnung", "Freigegebener Lauf kann nicht neu berechnet werden.")
         if vorhanden and vorhanden.get("status") == _lauf.STATUS_ABGESCHLOSSEN:
             antwort = QMessageBox.question(
                 self, "Abrechnung",
@@ -2693,10 +2709,14 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             return QMessageBox.warning(self, "Abrechnung", str(exc))
         if neu == _lauf.STATUS_ABGESCHLOSSEN:
             jahreswerte = _lauf.jahresabschluss_vorbereiten(
-                self.lohn_jahr.value(), _daten.load_laeufe(),
+                self.lohn_jahr.value(),
+                [r for r in _daten.load_laeufe() if r.get("id") != l.get("id")] + [l],
                 load_mitarbeiter(), _daten.load_antraege())
             l["jahresabschluss"] = jahreswerte
-        _daten.lauf_speichern(l)
+        try:
+            _daten.lauf_speichern(l)
+        except _lauf.StatusFehler as exc:
+            return QMessageBox.warning(self, "Abrechnung", str(exc))
         _daten.audit("lohn", f"Lauf {self._lauf_id()}: Status {neu}")
         self.refresh()
 

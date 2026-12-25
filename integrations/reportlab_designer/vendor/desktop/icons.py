@@ -1,9 +1,7 @@
 """Linien-Icons der Desktop-Shell.
 
 Einheitliches Set wie in der Designrichtlinie: 24×24-ViewBox,
-``stroke-width="2"``, runde Enden, kein Fill. Die Pfaddaten stammen aus der
-Weboberfläche (``app/static/index.html``), damit Shell und Seite dasselbe
-Bildmaterial zeigen. Neu gezeichnete Icons sind als Pfad notiert.
+``stroke-width="2"``, runde Enden, kein Fill. Die Pfaddaten des gemeinsamen nativen Icon-Satzes sind direkt eingebettet.
 
 Farben: inaktiv ``#8a8a8a``, hell ``#ae95b7``, auf Akzent ``#ffffff``.
 Keine Emoji, keine PNG, keine Icon-Fonts.

@@ -72,7 +72,8 @@ def fit_body(shell, body):
     # Restore only buttons hidden by us; domain visibility remains authoritative.
     for btn, spec in buttons:
         if btn.property('ribbonOverflow'):
-            visible = shell._actions.get(spec.get('sichtbar_key'))
+            from ui.ribbon import aktionssichtbarkeit
+            visible = aktionssichtbarkeit(spec, shell._actions)
             allowed = bool(visible()) if callable(visible) else True
             from ui.ribbon import REDUNDANT_WHEN_EXPANDED
             if shell._redundanz_an and not shell._collapsed and spec.get('key') in REDUNDANT_WHEN_EXPANDED:
@@ -145,10 +146,10 @@ def fit_body(shell, body):
             label.setVisible(not compact)
         _invalidate_layout(frame.layout())
         frame.updateGeometry()
-    # Bei inaktiven Seiten meldet die ScrollArea nur ihre Platzhalter-
+    # Bei inaktiven Seiten meldet das Band nur seine Platzhalter-
     # Breite (teilweise 1px). Fuer die Vorausberechnung die Groesse
     # des tatsaechlichen Ribbon-Stacks heranziehen.
-    available = max(1, body['scroll'].viewport().width())
+    available = max(1, body['scroll'].width())
     if not body['scroll'].isVisible():
         available = max(available, getattr(shell, 'body_stack', shell).width() - 12)
     owners = {btn: frame for frame, _title in frames for btn in frame.findChildren(QToolButton)}

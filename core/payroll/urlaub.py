@@ -65,8 +65,8 @@ def anteiliger_anspruch(jahresanspruch, jahr, eintritt=None, austritt=None,
     a = _datum(austritt) if austritt else None
     j_start = date(jahr, 1, 1)
     j_ende = date(jahr, 12, 31)
-    beginn = max(j_start, e) if e and e.year <= jahr else j_start
-    ende = min(j_ende, a) if a and a.year >= jahr else j_ende
+    beginn = max(j_start, e) if e else j_start
+    ende = min(j_ende, a) if a else j_ende
     if ende < beginn:
         return 0.0
     volle_monate = (ende.year - beginn.year) * 12 + (ende.month - beginn.month) + 1
@@ -91,21 +91,31 @@ def urlaubssaldo(jahr, mitarbeiter, antraege, vorheriger_uebertrag=0.0,
     except (TypeError, ValueError):
         pass
     heute = date.today()
+    jahresbeginn, jahresende = date(jahr, 1, 1), date(jahr, 12, 31)
     zahlen = {"beantragt": 0.0, "genehmigt": 0.0, "genommen": 0.0}
+    def tage_im_fenster(a, ende):
+        von, bis = _datum(a.get("von")), _datum(a.get("bis"))
+        if not von or not bis:
+            return 0.0
+        start, stop = max(von, jahresbeginn), min(bis, ende)
+        if start > stop:
+            return 0.0
+        # Halber Starttag gehört nur in das Fenster, das ihn enthält.
+        t = arbeitstage_im_zeitraum(start, stop, arbeitstage, feiertag_liste)
+        if start == von and a.get("halbe_tage") and arbeitstage_im_zeitraum(von, von, arbeitstage, feiertag_liste):
+            t -= 0.5
+        return t
     for a in antraege:
         if str(a.get("persnr")) != str(persnr) or a.get("typ") != TYP_URLAUB:
             continue
         status = a.get("status", STATUS_BEANTRAGT)
         if status == STATUS_BEANTRAGT:
-            zahlen["beantragt"] += antrag_tage(a, arbeitstage, feiertag_liste)
+            zahlen["beantragt"] += tage_im_fenster(a, jahresende)
         elif status == STATUS_GENEHMIGT:
-            t = antrag_tage(a, arbeitstage, feiertag_liste)
-            zahlen["genehmigt"] += t
-            d = _datum(a.get("von"))
-            if d and d <= heute:
-                zahlen["genommen"] += t
-    verfuegbar = round(anspruch - zahlen["beantragt"], 1)
+            zahlen["genehmigt"] += tage_im_fenster(a, jahresende)
+            zahlen["genommen"] += tage_im_fenster(a, min(jahresende, heute))
     rest = round(anspruch - zahlen["genehmigt"], 1)
+    verfuegbar = round(rest - zahlen["beantragt"], 1)
     return {
         "jahr": jahr,
         "anspruch": anspruch,

@@ -1,4 +1,4 @@
-"""Separater Designer-Prozess: keine WebEngine/FastAPI-Imports in Sortware.
+"""Native Designer-Prozesse und eingebettete Lebensdauer (ohne Server).
 
 Bei einer installierten Windows-App kann daneben ein separat gebautes
 ReportLabDesigner.exe liegen. Beim Start aus Python-Quellcode wird der
@@ -15,6 +15,38 @@ from .vendor.sortware_library import Bibliothek, VorlagenFehler
 
 
 VENDOR_DIR = Path(__file__).resolve().parent / "vendor"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+NATIVE_MODULE = "integrations.reportlab_designer.native"
+
+
+def _start_umgebung():
+    env = os.environ.copy()
+    # Voll qualifizierte Importe trennen Sortwares app.py vom Vendor-Paket app.
+    env["PYTHONPATH"] = str(PROJECT_ROOT)
+    try:
+        from settings import load_settings
+        einstellungen = load_settings(include_secrets=False)
+        env["FELXI_DESIGNER_GLASS_MODE"] = str(einstellungen.get("fensterglas_modus") or "aus")
+        env["FELXI_DESIGNER_GLASS_STRENGTH"] = str(einstellungen.get("fensterglas_inhalt") or "ausgewogen")
+    except (ImportError, OSError, ValueError, RuntimeError):
+        pass
+    return env
+
+
+class EingebetteterDesignerHandle:
+    """Lebensdauer-Kennung für den nativen QWidget-Host, kein Subprozess.
+
+    Bestehende Dokumenteditor-Guards verwenden poll/terminate auch bei einem
+    eingebetteten Editor. Die Kennung schützt vor doppeltem Start; sie
+    öffnet keinen Server, keinen Port und keinen Browser.
+    """
+    returncode = None
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 0
 
 
 def start_befehl(ident, bibliothek, *, frozen=None, platform=None):
@@ -48,12 +80,8 @@ def start_befehl(ident, bibliothek, *, frozen=None, platform=None):
             pythonw = Path(python).with_name("pythonw.exe")
             if pythonw.is_file():
                 python = str(pythonw)
-        args = [python, "-m", "desktop", *parameter]
-    env = os.environ.copy()
-    # Keine Sortware-Wurzel in PYTHONPATH: 'app' muss das Designer-Paket
-    # und darf NIEMALS Sortwares gleichnamiges app.py sein.
-    env["PYTHONPATH"] = str(VENDOR_DIR)
-    return args, str(VENDOR_DIR), env
+        args = [python, "-m", NATIVE_MODULE, *parameter]
+    return args, str(PROJECT_ROOT), _start_umgebung()
 
 
 def starten(ident, bibliothek):
@@ -86,18 +114,18 @@ def dokument_start_befehl(snapshot_pfad, *, frozen=None, platform=None):
         if platform == 'win32' and python.lower().endswith('python.exe'):
             pythonw = Path(python).with_name('pythonw.exe')
             if pythonw.is_file(): python = str(pythonw)
-        args = [python, '-m', 'desktop', *parameter]
-    env = os.environ.copy()
-    env['PYTHONPATH'] = str(VENDOR_DIR)
-    return args, str(VENDOR_DIR), env
+        args = [python, '-m', NATIVE_MODULE, *parameter]
+    return args, str(PROJECT_ROOT), _start_umgebung()
 
 
 def dokument_starten(snapshot_pfad):
-    args, cwd, env = dokument_start_befehl(snapshot_pfad)
-    from .vendor.document_session import host_info
+    from .vendor.document_session import host_info, laden
+    laden(snapshot_pfad)
     if (host_info(snapshot_pfad) or {}).get('embedded'):
-        Path(snapshot_pfad).with_suffix('.server.json').unlink(missing_ok=True)
-        args.append('--server-only')
+        # Die native Oberfläche wird im vorhandenen Dokumentdialog erzeugt.
+        # Keine Prozesse oder HTTP-Sitzungen für den integrierten Editor.
+        return EingebetteterDesignerHandle()
+    args, cwd, env = dokument_start_befehl(snapshot_pfad)
     kwargs = {}
     if sys.platform == 'win32':
         kwargs['creationflags'] = (getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
@@ -144,10 +172,8 @@ def original_dokument_start_befehl(snapshot_pfad, *, frozen=None, platform=None)
             pythonw = Path(python).with_name('pythonw.exe')
             if pythonw.is_file():
                 python = str(pythonw)
-        args = [python, '-m', 'desktop', *parameter]
-    env = os.environ.copy()
-    env['PYTHONPATH'] = str(VENDOR_DIR)
-    return args, str(VENDOR_DIR), env
+        args = [python, '-m', NATIVE_MODULE, *parameter]
+    return args, str(PROJECT_ROOT), _start_umgebung()
 
 
 def original_dokument_starten(snapshot_pfad):

@@ -5,7 +5,7 @@ import re
 
 CONTENT_KEYS = ('company_text', 'recipient_text', 'details_text', 'sender_text')
 LEGACY_DETAILS_TEXT = '{{beleg.nummer_label}}: {{beleg.nummer}}<br/>Datum: {{beleg.datum}}'
-DEFAULT_DETAILS_TEXT = LEGACY_DETAILS_TEXT + '<br/>Bearbeiter: {{beleg.bearbeiter}}'
+DEFAULT_DETAILS_TEXT = LEGACY_DETAILS_TEXT + '<br/>Issuer: {{beleg.bearbeiter}}'
 DEFAULTS = {
     'company_text': '<b>{{firma.name}}</b><br/>{{firma.adresse}}<br/>{{firma.kontakt}}',
     'recipient_text': '{{kunde.name}}<br/>{{kunde.adresse}}',
@@ -13,6 +13,56 @@ DEFAULTS = {
     'sender_text': '{{firma.name}} · {{firma.adresse}}',
     'sortwareImageId': 'firma.logo', 'file': '', 'show_logo': True,
 }
+
+
+_POSTORT = re.compile(r',\s*(?=(?:[A-Z]{1,3}[- ]\s*)?\d{4,5}\s+[^\d,])')
+
+
+def anschrift_zeilen(record):
+    """Use structured postal lines first; split old one-line German-style addresses safely."""
+    def split(zeile):
+        return [v.strip() for v in _POSTORT.split(zeile) if v.strip()]
+
+    raw = record.get('adresse_zeilen')
+    if isinstance(raw, (tuple, list)):
+        vorhanden = [abschnitt for line in raw if isinstance(line, str)
+                     for line in line.splitlines() for abschnitt in split(line)]
+        if vorhanden:
+            return vorhanden
+    if isinstance(raw, str) and raw.strip():
+        return [abschnitt for line in raw.splitlines() for abschnitt in split(line)]
+    frei = str(record.get('adresse') or '').strip()
+    if frei:
+        return [abschnitt for line in frei.splitlines() for abschnitt in split(line)]
+    strasse = str(record.get('strasse') or '').strip()
+    ort = ' '.join(str(record.get(key) or '').strip() for key in ('plz', 'ort')).strip()
+    land = str(record.get('land') or '').strip()
+    return [value for value in (strasse, ort, land) if value]
+
+
+def briefkopf_adresszeilen_binden(spec, context):
+    """A standalone address field is postal multiline; inline and static designs stay as written."""
+    scopes = {
+        'company_text': ('firma',),
+        'recipient_text': ('kunde', 'empfaenger'),
+    }
+    for nodes in spec.get('decorations', {}).values():
+        for node in nodes:
+            if node.get('type') != 'document_header':
+                continue
+            props = node.get('props') or {}
+            for field, names in scopes.items():
+                text = props.get(field)
+                if not isinstance(text, str) or '.adresse' not in text:
+                    continue
+                marker = re.compile(r'\{\{\s*(?:'+'|'.join(names)+r')\.adresse\s*\}\}')
+                multiline = '<br/>'.join(escape(zeile).replace('{', '&#123;').replace('}', '&#125;')
+                                          for zeile in anschrift_zeilen(context.get(names[0]) or {}))
+                teile = re.split(r'(<br\s*/?>|\r?\n)', text, flags=re.I)
+                for i in range(0, len(teile), 2):
+                    if marker.fullmatch(re.sub(r'<[^>]+>', '', teile[i]).strip()):
+                        teile[i] = marker.sub(lambda _m: multiline, teile[i])
+                props[field] = ''.join(teile)
 
 
 def upgrade_header(spec, *, allow_bound=False):
@@ -112,6 +162,325 @@ def _upgrade_compact_header(spec, *, allow_bound=False):
     return spec
 
 
+def stock_bearbeiter_field(spec):
+    """Add the editable author line to unedited generated document templates."""
+    result = upgrade_header(spec)
+    marker = re.compile(r"\{\{\s*(?:beleg\.)?bearbeiter\s*\}\}|\b(?:Bearbeiter|Issuer)\s*:", re.I)
+    for section in result.get("decorations", {}).values():
+        for node in section:
+            if node.get("type") != "document_header":
+                continue
+            props = node["props"]
+            details = str(props.get("details_text") or "")
+            if not details or marker.search(details):
+                continue
+            line = "<br/>Issuer: {{beleg.bearbeiter}}"
+            before_reference = re.search(
+                r"\{\{\s*#referenz\s*\}\}|<br\s*/?>\s*(?:Referenz|Fällig am):", details, re.I)
+            i = before_reference.start() if before_reference else len(details)
+            props["details_text"] = details[:i] + line + details[i:]
+    return result
+
+
+def unedited_system_doc(doc):
+    meta = doc.get("meta") or {}
+    return bool(meta.get("word_counterpart") and doc["spec"].get("system_layout")
+                and int(doc.get("revision") or meta.get("revision", 1))
+                <= int(meta.get("generated_revision", 1)))
+
+
+_BELEGINFO_ID = "sortware_beleginformationen"
+_INFO_BREAK = re.compile(r"<br\s*/?>|\n", re.I)
+_INFO_MARKER = re.compile(r"\{\{\s*([a-z_]\w*(?:\.[a-z_]\w*)*)\s*\}\}", re.I)
+_INFO_KEYS = {
+    "nummer": "nummer", "nummer_label": "nummer", "datum": "datum",
+    "kundennr": "kundennr", "bearbeiter": "bearbeiter", "referenz": "referenz",
+    "bestellnr": "referenz", "bestellnr_label": "referenz",
+    "faellig": "faellig", "leistungsinfo": "leistung",
+    "leistungsdatum": "leistung", "leistungszeitraum": "leistung",
+}
+_INFO_LABELS = {
+    "beleg-nr.": "nummer", "rechnungs-nr.": "nummer", "datum": "datum",
+    "kundennummer": "kundennr", "kundennr": "kundennr", "bearbeiter": "bearbeiter", "issuer": "bearbeiter",
+    "referenz": "referenz", "fällig am": "faellig", "fällig": "faellig",
+    "intervall": "abo.intervall", "laufzeit": "abo.laufzeit", "abrechnung": "abo.abrechnung",
+    "leistungsdatum": "leistung",
+    "liefer-/leistungsdatum": "leistung", "leistungszeitraum": "leistung",
+}
+
+
+def _info_var(key):
+    parts = key.lower().split(".")
+    if len(parts) == 1 or (len(parts) == 2 and parts[0] == "beleg"):
+        return _INFO_KEYS.get(parts[-1])
+    if parts in (["kunde", "kundennr"], ["empfaenger", "kundennr"]):
+        return "kundennr"
+    if parts[0] in {"abo", "angebot", "auftrag", "lieferung", "kasse", "gutschein",
+                    "aenderung", "formular", "custom", "reisekosten", "reise"}:
+        return key.lower()
+    return None
+
+
+def _info_lines(value):
+    # Word places the separator INSIDE the optional section. Move it out
+    # before splitting, so the opening and closing tags stay on one row.
+    value = re.sub(r"(\{\{\s*#\s*[\w.]+\s*\}\})(<br\s*/?>|\n)",
+                   r"\2\1", str(value or ""), flags=re.I)
+    return _INFO_BREAK.split(value)
+
+
+def _literal_info(line):
+    plain = unescape(re.sub(r"<[^>]*>", "", line)).strip()
+    label, _, value = plain.partition(":")
+    key = _INFO_LABELS.get(label.strip().casefold())
+    if not key:
+        number = re.match(r"^(?:Beleg|Rechnungs)-Nr\.\s+(.+)$", plain, re.I)
+        if number:
+            return "nummer", number[1].strip()
+    return key, value.strip()
+
+
+def _beleginfo_position(story):
+    """Find the title even in old templates with a leading spacer."""
+    pos = 0
+    for i, node in enumerate(story[:12]):
+        typ = node.get("type")
+        if typ not in ("spacer", "paragraph", "heading"):
+            break
+        text = str((node.get("props") or {}).get("text", ""))
+        title = (typ == "heading" or str(node.get("id", "")).startswith("system_compact_title")
+                 or re.search(r"\{\{\s*(?:beleg\.)?(?:titel|nummer)\s*\}\}", text))
+        if title:
+            pos = i + 1
+        elif pos and typ == "paragraph" and text.strip():
+            break
+    return pos
+
+
+def _kompakte_rechnung(spec):
+    if spec.get("system_layout") in ("rechnung_kompakt", "rechnungskorrektur"):
+        return True
+    if not spec.get("word_import"):
+        return False
+    # Older, genuine compact Word counterparts do not carry system_layout.
+    for node in (spec.get("story") or [])[:5]:
+        text = str((node.get("props") or {}).get("text", ""))
+        if re.search(r"\{\{\s*(?:beleg\.)?titel\s*\}\}", text) and re.search(
+                r"\{\{\s*(?:beleg\.)?nummer_label\s*\}\}", text):
+            return True
+    return False
+
+
+def _anker_beleginfo(spec, block, used, *, gebunden=False):
+    props = block["props"]
+    if props.get("beleginfoPlacement") is not None:
+        return
+    props["beleginfoPlacement"] = "address_right"
+    if props.get("fontSize", 9) == 9:
+        props["fontSize"] = 10
+    if gebunden or "leistung" in used or not _kompakte_rechnung(spec):
+        return
+    lines = _info_lines(props.get("text"))
+    i = next((i for i, line in enumerate(lines) if any(
+        _info_var(var) == "faellig" for var in _INFO_MARKER.findall(line))), len(lines))
+    lines.insert(i, "{{beleg.leistungsinfo}}")
+    props["text"] = "<br/>".join(lines)
+
+
+def dokumentinfo_anker(spec):
+    """Return the chosen first-page header ID and separate story paragraph."""
+    deco = spec.decorations
+    target = next((node for node in [*deco.all, *deco.first]
+                   if node.type == "document_header"), None)
+    if target is None:
+        return None, None
+    content = next((node for node in spec.story if node.type == "paragraph"
+                    and node.props.get("beleginfoPlacement") == "address_right"), None)
+    return (target.id, content) if content is not None else (None, None)
+
+
+# Keep the persisted German identifier; change only the standard visible caption.
+_ISSUER_TOKEN = r"(?:beleg\.|custom\.vertrag\.)?bearbeiter"
+_ISSUER_FIELD = re.compile(
+    r"(?<!\w)Bearbeiter(?=\s*:\s*(?:<[^>]+>\s*)*(?:\{\{\s*#\s*" + _ISSUER_TOKEN +
+    r"\s*\}\}\s*)?\{\{\s*" + _ISSUER_TOKEN + r"\s*\}\})", re.I)
+_ISSUER_BOUND = re.compile(r"(^|<br\s*/?>|\n)(\s*(?:<[^>]+>\s*)*)Bearbeiter(?=\s*:)", re.I)
+
+
+def _issuer_caption(nodes, *, gebunden=False):
+    for node in nodes:
+        props = node.get('props') or {}
+        typ = node.get('type')
+        for key in ('text', 'details_text'):
+            value = props.get(key)
+            if not isinstance(value, str):
+                continue
+            value = _ISSUER_FIELD.sub('Issuer', value)
+            if gebunden and (
+                key == 'details_text' and typ == 'document_header'
+                or key == 'text' and (props.get('beleginfoPlacement') == 'address_right'
+                    or str(node.get('id', '')).startswith(_BELEGINFO_ID))
+            ):
+                value = _ISSUER_BOUND.sub(r"\1\2Issuer", value)
+            props[key] = value
+        if typ == 'table' and str(props.get('cellStyle', '')).startswith('VertragDaten'):
+            # Earlier standard contract templates put the same field in a cell
+            # with a bold caption, on a separate line above the value.
+            marker = '<b>Bearbeiter</b></font><br/>'
+            variable = '{{custom.vertrag.bearbeiter}}'
+            stock_cell = '<font size="8" color="#41566A">' + marker
+            for row in props.get('data') or []:
+                for i, cell in enumerate(row):
+                    if (isinstance(cell, str) and cell.startswith(stock_cell)
+                            and (gebunden or cell[len(stock_cell):] == variable)):
+                        row[i] = cell.replace(marker, '<b>Issuer</b></font><br/>', 1)
+        _issuer_caption(node.get('children') or [], gebunden=gebunden)
+
+
+def beleginfos_in_dokument(spec, *, gebunden=False):
+    """Move dynamic document data to a normal, editable text block.
+
+    Company/recipient/branding and custom static header text remain in place.
+    Other body blocks win over header copies, including during format changes.
+    """
+    result = deepcopy(spec)
+    story = result.setdefault("story", [])
+    _issuer_caption(story, gebunden=gebunden)
+    for nodes in result.get("decorations", {}).values():
+        _issuer_caption(nodes, gebunden=gebunden)
+    used = set()
+
+    def scan(nodes):
+        for node in nodes:
+            if node.get("type") == "table":
+                continue  # Position columns do not duplicate document details.
+            for line in _info_lines((node.get("props") or {}).get("text")):
+                used.update(key for m in _INFO_MARKER.findall(line) if (key := _info_var(m)))
+                if gebunden or not _INFO_MARKER.search(line):
+                    key, value = _literal_info(line)
+                    if key and value:
+                        used.add(key)
+            scan(node.get("children") or [])
+    scan(story)
+
+    moved = []
+    for section in result.get("decorations", {}).values():
+        for node in section:
+            if node.get("type") != "document_header":
+                continue
+            props = node.get("props") or {}
+            details = props.get("details_text")
+            if not details:
+                continue
+            rest, changed = [], False
+            for line in _info_lines(details):
+                variables = _INFO_MARKER.findall(line)
+                keys = {_info_var(var) for var in variables}
+                if not variables and gebunden:
+                    key, _ = _literal_info(line)
+                    keys = {key} if key else set()
+                if not keys or None in keys:
+                    rest.append(line)
+                    continue
+                changed = True
+                if not keys <= used:
+                    moved.append(line)
+                    used.update(keys)
+            if changed:
+                props["details_text"] = "<br/>".join(line for line in rest if line.strip())
+    # Legacy Word templates did not always define the Bearbeiter at all.
+    # Record the layout migration so deliberately removing that field later
+    # stays effective after saving/reopening.
+    meta = result.get("meta") or {}
+    old_word = (result.get("word_import") and not gebunden and
+                meta.get("sortwareBeleginfoLayout") != 2 and
+                len(used & {"nummer", "datum", "kundennr", "faellig", "referenz"}) >= 2)
+    if old_word and "bearbeiter" not in used:
+        moved.append("Issuer: {{beleg.bearbeiter}}")
+    # Keep manual text and move only an automatically generated block that
+    # still sits above the document title from the previous layout.
+    block = next((node for node in story if str(node.get("id", "")).startswith(_BELEGINFO_ID)), None)
+    if not moved and not (old_word and block):
+        if block:
+            _anker_beleginfo(result, block, used, gebunden=gebunden)
+        return result
+    if block:
+        props = block["props"]
+        props["text"] = "<br/>".join(filter(None, [props.get("text"), *moved]))
+        if old_word and block.get("id") == _BELEGINFO_ID:
+            at = story.index(block)
+            pos = _beleginfo_position(story[:at] + story[at + 1:])
+            if pos > at:
+                story.pop(at)
+                story.insert(pos, block)
+            props.setdefault("fontSize", 9)
+            props.setdefault("leading", 11)
+    else:
+        ids = {node.get("id") for node in story}
+        ident = _BELEGINFO_ID
+        while ident in ids:
+            ident += "_"
+        block = {"id": ident, "type": "paragraph", "children": [],
+                 "props": {"text": "<br/>".join(moved), "fontSize": 9, "leading": 11,
+                           "spaceBefore": 3, "spaceAfter": 7}}
+        story.insert(_beleginfo_position(story), block)
+    _anker_beleginfo(result, block, used, gebunden=gebunden)
+    if old_word:
+        result["meta"] = {**meta, "sortwareBeleginfoLayout": 2}
+    return result
+
+
+def leere_beleginfos_entfernen(spec):
+    """Drop empty generated rows, e.g. 'Bearbeiter:' on a historical record."""
+    for node in spec.get("story", []):
+        if not str(node.get("id", "")).startswith(_BELEGINFO_ID):
+            continue
+        props = node.get("props") or {}
+        lines = []
+        for line in _info_lines(props.get("text")):
+            key, value = _literal_info(line)
+            if line.strip() and (not key or value):
+                lines.append(line)
+        props["text"] = "<br/>".join(lines)
+    story = spec.get("story", [])
+    moved = any(str(node.get("id", "")).startswith(_BELEGINFO_ID) for node in story)
+    story[:] = [
+        node for node in story
+        if not (str(node.get("id", "")).startswith(_BELEGINFO_ID)
+                and not (node.get("props") or {}).get("text"))
+    ]
+    if moved and spec.get("word_import"):
+        # The legacy compact Word example has the same automatic closing
+        # sentence in two adjacent paragraphs. Leave the final styled one.
+        last_closing = None
+        duplicate_closings = set()
+        for i, node in enumerate(story):
+            if node.get("type") == "spacer":
+                continue
+            if node.get("type") != "paragraph":
+                last_closing = None
+                continue
+            text = str((node.get("props") or {}).get("text") or "")
+            plain = unescape(re.sub(r"<[^>]*>", "", text)).strip()
+            if plain == "Vielen Dank für Ihren Auftrag.":
+                if last_closing is not None:
+                    duplicate_closings.add(last_closing)
+                last_closing = i
+            elif plain or re.search(r"<\s*img\b", text, re.I):
+                last_closing = None
+        if duplicate_closings:
+            story[:] = [node for i, node in enumerate(story) if i not in duplicate_closings]
+
+        # A Word field with no value often leaves an empty formatted
+        # paragraph. Do not let a trailing invisible row create a last page.
+        while story and story[-1].get("type") == "paragraph":
+            text = str((story[-1].get("props") or {}).get("text") or "")
+            if re.search(r"<\s*img\b", text, re.I) or unescape(re.sub(r"<[^>]*>", "", text)).strip():
+                break
+            story.pop()
+    return spec
+
+
 def _positions(props):
     output = props.get('_output') or {}
     overrides = (((output.get('format_spec') or {}).get('output_format') or {}).get('positions')
@@ -135,7 +504,7 @@ def _aligned_x(align, x, width, page_width):
             'right': page_width - edge - width}.get(align, x)
 
 
-def header_layout(props, page_width, page_height, *, first=True):
+def header_layout(props, page_width, page_height, *, first=True, beleginfo=None):
     """Return printable rectangles in points measured from the paper top."""
     from reportlab.lib.units import mm
     from reportlab.platypus import Paragraph
@@ -158,22 +527,25 @@ def header_layout(props, page_width, page_height, *, first=True):
         top=custom.get('top',top/mm)*mm
         width=custom.get('width',width/mm)*mm
         custom_style=styles.get(field) or {}
+        if field == 'document_info' and beleginfo:
+            custom_style = {k: beleginfo[k] for k in ('fontName', 'fontSize', 'textColor') if beleginfo.get(k)}
         size=custom_style.get('fontSize',size)
         x = _aligned_x(custom.get('align'), x, width, page_width)
         align={'left':0,'center':1,'right':2}.get(custom.get('align') or custom_style.get('align'),align)
-        value = str(props.get(field) or '')
+        value = str((beleginfo or {}).get('text') if field == 'document_info' else props.get(field) or '')
         lines = re.split(r'<br\s*/?>|\n', value, flags=re.I)
         cleaned = []
         for line in lines:
             plain = unescape(re.sub(r'<[^>]+>', '', line)).strip()
             if plain and not (field == 'details_text' and plain in
-                              ('Referenz:', 'Fällig am:', 'Kundennummer:', 'Bearbeiter:')):
+                              ('Referenz:', 'Fällig am:', 'Kundennummer:', 'Bearbeiter:', 'Issuer:')):
                 cleaned.append(line)
         if not cleaned:
             return 0
         value = '<br/>'.join(cleaned)
         style = ParagraphStyle('header', fontName=custom_style.get('fontName','Helvetica'), fontSize=size,
-                               leading=size * 1.25, alignment=align, textColor=custom_style.get('color','#333333'))
+                               leading=size * 1.25, alignment=align,
+                               textColor=custom_style.get('color', custom_style.get('textColor', '#333333')))
         para = Paragraph(value.replace('\n', '<br/>'), style)
         height = para.wrap(width, page_height)[1]
         regions.append(dict(field=field, x=x, top=top, width=width, height=height,
@@ -213,7 +585,10 @@ def header_layout(props, page_width, page_height, *, first=True):
             address_top = max(12*mm, max(company_end, logo_end) + gap)
     elif first:
         text('recipient_text', left, address_top, half)
-    text('details_text', right-half, address_top, half, 2)
+    details_end = text('details_text', right-half, address_top, half, 2)
+    if first and beleginfo:
+        text('document_info', right-half, max(address_top, details_end + gap if details_end else 0),
+             half, 2, 10)
     end = max(logo_end, window_end, *(r['top']+r['height'] for r in regions))
     bottom = end + gap if end else 0
     if bottom > page_height-45*mm:
@@ -228,18 +603,19 @@ def prepare_headers(spec):
     except ImportError:
         from app.spec import load_spec, parse_length
     result = deepcopy(spec)
-    page = load_spec(result).page
-    width, height = page.points()
-    headers = [(group, node['props'])
+    model = load_spec(result)
+    width, height = model.page.points()
+    anchor_id, anchor = dokumentinfo_anker(model)
+    headers = [(group, node.get('id'), node['props'])
                for group, nodes in result.get('decorations', {}).items()
                for node in nodes if node.get('type') == 'document_header']
     if not headers:
         return result
     margins = result['page'].setdefault('margins', {})
-    base = next((props['_base_top'] for _, props in headers if '_base_top' in props),
+    base = next((props['_base_top'] for _, _, props in headers if '_base_top' in props),
                 parse_length(margins.get('top'), 0))
     first_top = base
-    for group, props in headers:
+    for group, node_id, props in headers:
         output = props.get('_output') or {}
         if output.get('art') == 'brief':
             try:
@@ -251,7 +627,8 @@ def prepare_headers(spec):
                 pass
         else:
             props.pop('_address_geometry', None)
-        regions, bottom = header_layout(props, width, height)
+        regions, bottom = header_layout(props, width, height,
+            beleginfo=anchor.props if anchor and node_id == anchor_id else None)
         _, later_bottom = header_layout(props, width, height, first=False)
         props['_regions'] = [{k: v for k, v in r.items() if k != 'paragraph'} for r in regions]
         props['_bottom'] = bottom
@@ -282,13 +659,13 @@ def prepare_instance(spec, output, *, referenz=None):
     return prepare_headers(result)
 
 
-def draw_header(canvas, props, width, height, page):
+def draw_header(canvas, props, width, height, page, *, beleginfo=None):
     from reportlab.lib.utils import ImageReader
     try:
         from .app.render import StoryBuilder
     except ImportError:
         from app.render import StoryBuilder
-    regions, _ = header_layout(props, width, height, first=page == 1)
+    regions, _ = header_layout(props, width, height, first=page == 1, beleginfo=beleginfo)
     for region in regions:
         region['paragraph'].drawOn(canvas, region['x'], height-region['top']-region['height'])
     source = props.get('file')

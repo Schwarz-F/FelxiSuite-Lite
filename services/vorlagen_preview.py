@@ -190,3 +190,48 @@ def _vorlage_pdf_erzeugen(auftrag, ziel_pdf, app=None):
     return pdf
 
 
+
+
+def vorschau_ausgabe(bibliothek, *vorbelegungen):
+    """Resolve the same explicit type / after-creation / global / Digital order."""
+    from integrations.reportlab_designer.vendor.output_formats import output_choice
+
+    eintraege = bibliothek.liste()
+    for name in (*vorbelegungen, "Digital"):
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
+        for meta in eintraege:
+            if meta["id"] == name or meta["name"].strip().casefold() == name.casefold():
+                return output_choice(bibliothek.hole(meta["id"]))
+    return {}
+
+
+def reise_typvorschau_daten(typ, data, ausgabe):
+    """Fiktiver, repräsentativer Reise-Datensatz für native Vorschau und PDF."""
+    demo = {'typ': typ, 'ausgabe': ausgabe, 'formular_werte': {
+        'reise.ziel': 'Straßburg', 'reise.beginn': '2027-04-16', 'reise.ende': '2027-04-18',
+        'reise.reisende': '2', 'reise.ablauf': 'Altstadt und Bootsfahrt',
+        'hotel1.name': 'Hotel Musterufer', 'hotel1.gesamtpreis': '258 EUR',
+        'leistung1.art': 'Zug', 'leistung1.titel': 'Anreise mit der Bahn',
+    }}
+    meta = {**data['beleg'], 'nummer_label': 'Planungs-Nr.', 'nummer': 'RP-2027-001'}
+    return demo, meta
+
+
+def reise_typvorschau_pdf(layout, typ, data, ausgabe):
+    """Preview the stock travel body with the very same layout as live output."""
+    if layout != 'reiseplanung' or typ != 'Reiseplanung':
+        return None
+    from io import BytesIO
+    from documents.layouts import word_template_path
+    from integrations.reportlab_designer.standard_layout import ist_standard_reiseplanung
+    from pdfs.reisevergleich import build_reisevergleich_pdf
+
+    if not ist_standard_reiseplanung(word_template_path(layout)):
+        return None
+    stream = BytesIO()
+    demo, meta = reise_typvorschau_daten(typ, data, ausgabe)
+    build_reisevergleich_pdf(stream, company=data['firma'], recipient=data['kunde'],
+                            meta=meta, record=demo)
+    return stream.getvalue()

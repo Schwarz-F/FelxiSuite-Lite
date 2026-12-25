@@ -732,6 +732,25 @@ def _hat_platzhalter(el):
                for p in el.iter(f"{{{_W_NS}}}p"))
 
 
+def _standard_issuer_beschriftung(root):
+    """Altes Standardlabel genau an der Word-Feldzeile normalisieren."""
+    for absatz in root.iter(f"{{{_W_NS}}}p"):
+        for seg in _segmente(absatz):
+            text = "".join(t.text or "" for t in seg)
+            treffer = re.fullmatch(r"\s*(Bearbeiter)\s*:\s*\{\{\s*bearbeiter\s*\}\}\s*", text)
+            if not treffer:
+                continue
+            start, ende = treffer.span(1)
+            offset = 0
+            for t in seg:
+                value = t.text or ""
+                finish = offset + len(value)
+                if start < finish and ende > offset:
+                    lokal = max(0, start - offset)
+                    t.text = value[:lokal] + ("Issuer" if offset <= start else "") + value[ende - offset:]
+                offset = finish
+
+
 def _marker_zusammenfuehren(root):
     """Word zergliedert beim Speichern Marker-Text gern über mehrere
     <w:t>/Runs — für die Ersetzung müssen sie ganz vorliegen.
@@ -1343,6 +1362,7 @@ def fuelle_docx(vorlage_pfad, ziel_pfad, rec, company, meta,
             # Word-Roundtrip: zerrissene Marker zuerst reparieren,
             # damit Marker-Erkennung und Ersetzung greifen.
             _marker_zusammenfuehren(root)
+            _standard_issuer_beschriftung(root)
             from documents.reiseoptionen import (hotelblock, hotelbilder, hotelvergleich,
                                             leistungsblock, zusatzvergleich, reiseoptionspreise)
             zusatzvergleich(root, werte)
@@ -1401,6 +1421,7 @@ def fuelle_docx(vorlage_pfad, ziel_pfad, rec, company, meta,
                 if _DOC_TEILE.match(name) and name != "word/document.xml":
                     r2 = ET.fromstring(zin.read(name))
                     _marker_zusammenfuehren(r2)
+                    _standard_issuer_beschriftung(r2)
                     _ersetze_im_baum(r2, werte)
                     neue_teile[name] = ET.tostring(
                         r2, xml_declaration=True, encoding="UTF-8",

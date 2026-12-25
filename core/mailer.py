@@ -68,7 +68,7 @@ DEFAULT_MAIL_TEMPLATES = {
                  "trotz Fälligkeit konnten wir zur Rechnung {nummer} noch keinen "
                  "vollständigen Zahlungseingang feststellen. Anbei erhalten Sie die "
                  "{stufe}. Mahnung.\n\n"
-                 "Bitte begleichen Sie den offenen Betrag von {offen} EUR bis zum "
+                 "Bitte begleichen Sie den offenen Betrag {mahnforderung} bis zum "
                  "{faellig}.{zahlungshinweis}\n\n"
                  "Sollte sich Ihre Zahlung mit dieser E-Mail überschnitten haben, "
                  "betrachten Sie diese Nachricht bitte als gegenstandslos.\n\n"
@@ -101,8 +101,8 @@ DEFAULT_MAIL_TEMPLATES = {
 }
 
 
-def load_mail_templates():
-    t = {k: dict(v) for k, v in DEFAULT_MAIL_TEMPLATES.items()}
+def load_mail_overrides():
+    t = {}
     saved = _S.load_document(_S.MAIL_PATH, {})
     for k, v in (saved.items() if isinstance(saved, dict) else ()):
         if isinstance(k, str) and isinstance(v, dict):
@@ -115,8 +115,17 @@ def load_mail_templates():
             # eine persistente Vorlage. Frühere Versionen warfen die
             # unbekannten Schlüssel beim nächsten Start stillschweigend weg.
             t.setdefault(k, {}).update({x: str(v.get(x, ""))
-                                        for x in ("betreff", "text") if x in v})
+                for x in ("betreff", "text", "html", "absender", "reply_to",
+                          "empfaengerregel", "anlage", "antwortmodus", "ausloeser")
+                if x in v})
     return t
+
+
+def load_mail_templates():
+    templates = {k: dict(v) for k, v in DEFAULT_MAIL_TEMPLATES.items()}
+    for key, override in load_mail_overrides().items():
+        templates.setdefault(key, {}).update(override)
+    return templates
 
 
 def save_mail_templates(t):
@@ -128,16 +137,19 @@ MAIL_TEMPLATES = load_mail_templates()
 
 import mimetypes
 from email.message import EmailMessage
-def _write_eml(to, subject, body, attachments=None, *, html_body=None):
+def _write_eml(to, subject, body, attachments=None, *, html_body=None,
+               reply_to="", anhang_erforderlich=False):
     msg = EmailMessage()
     msg["To"] = to or ""
     msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
     msg["X-Unsent"] = "1"
     msg.set_content(body)
     if html_body is not None:
         msg.add_alternative(html_body, subtype='html')
     for att in attachments or []:
-        if att and os.path.exists(att):
+        if att and (anhang_erforderlich or os.path.isfile(att)):
             ctype, _ = mimetypes.guess_type(att)
             maintype, subtype = (ctype or "application/octet-stream").split("/", 1)
             with open(att, "rb") as f:
@@ -150,11 +162,19 @@ def _write_eml(to, subject, body, attachments=None, *, html_body=None):
     return path
 
 def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
-                      html_body=None, anhang_erforderlich=False):
+                      html_body=None, anhang_erforderlich=False,
+                      absender="", reply_to="", mailto_erlaubt=True):
     alle = [a for a in ([attachment] if attachment else [])
             + list(attachments or []) if a]
     if anhang_erforderlich and (not alle or not all(os.path.isfile(pfad) for pfad in alle)):
-        return False, 'Der Vertragsanhang fehlt.'
+        return False, 'Der Pflichtanhang fehlt.'
+
+    def eml_schreiben():
+        return _write_eml(to, subject, body, alle, html_body=html_body,
+                          reply_to=reply_to, anhang_erforderlich=anhang_erforderlich)
+
+    konto_hinweis = (" Bitte das gewünschte Absenderkonto im Mailprogramm prüfen."
+                     if absender else "")
     if IS_WINDOWS:
         try:
             import win32com.client
@@ -163,6 +183,15 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
             except Exception:
                 outlook = win32com.client.Dispatch("Outlook.Application")
             mail = outlook.CreateItem(0)
+            if absender:
+                konten = outlook.Session.Accounts
+                konto = next((k for k in konten
+                              if str(k.SmtpAddress).casefold() == absender.casefold()), None)
+                if konto is None:
+                    raise ValueError("Das gewünschte Outlook-Konto ist nicht verfügbar.")
+                mail.SendUsingAccount = konto
+            if reply_to:
+                mail.ReplyRecipients.Add(reply_to)
             mail.To = to or ""
             mail.Subject = subject
             if html_body is None:
@@ -170,7 +199,7 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
             else:
                 mail.HTMLBody = html_body
             for att in alle:
-                if att and os.path.exists(att):
+                if att and (anhang_erforderlich or os.path.isfile(att)):
                     mail.Attachments.Add(os.path.abspath(att))
             mail.Display(False)
             return True, None
@@ -213,7 +242,7 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
             # Entwurf als .eml-Datei direkt an Outlook übergeben
             # (öffnet als Nachricht inkl. Anhang).
             try:
-                eml = _write_eml(to, subject, body, alle, html_body=html_body)
+                eml = eml_schreiben()
                 open_ok = subprocess.run(
                     ["open", "-b", gefunden, eml],
                     capture_output=True, text=True, timeout=20)
@@ -222,17 +251,17 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
                         "Neues Outlook (App Store) unterstützt keine "
                         "Automatisierung – der Entwurf inkl. Anhang "
                         "wurde in Outlook geöffnet. Bitte prüfen und "
-                        "versenden.")
+                        "versenden." + konto_hinweis)
             except Exception:
                 pass
-        elif gefunden and html_body is None:
+        elif gefunden and html_body is None and not (absender or reply_to):
             # Klassisches Outlook: voller AppleScript-Support
             def _esc(text):
                 return str(text or "").replace("\\", "\\\\") \
                     .replace('"', '\\"')
             anhang_zeilen = ""
             for att in alle:
-                if att and os.path.exists(att):
+                if att and (anhang_erforderlich or os.path.isfile(att)):
                     anhang_zeilen += (
                         "make new attachment at end of attachments "
                         "of theMsg with properties {file: POSIX file "
@@ -242,6 +271,9 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
                 'set theMsg to make new outgoing message with '
                 'properties {subject:"' + _esc(subject) + '", '
                 'content:"' + _esc(body) + '"}\n'
+                + (f'make new recipient at the end of to recipients of theMsg '
+                   f'with properties {{email address:{{address:"{_esc(to)}"}}}}\n'
+                   if to else '')
                 + anhang_zeilen
                 + "open theMsg\nactivate\nend tell")
             try:
@@ -254,7 +286,7 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
     # Outlook übergeben (funktioniert auch mit dem App-Store-Outlook),
     # sonst Standard-Mailprogramm
     try:
-        eml = _write_eml(to, subject, body, alle, html_body=html_body)
+        eml = eml_schreiben()
         if IS_WINDOWS:
             os.startfile(eml)
         elif IS_MAC:
@@ -272,31 +304,33 @@ def open_outlook_mail(to, subject, body, attachment=None, attachments=None, *,
                 except Exception:
                     continue
             if not geoeffnet:
-                subprocess.run(["open", eml])
+                if subprocess.run(["open", eml]).returncode != 0:
+                    raise OSError("Mailprogramm konnte nicht geöffnet werden.")
         else:
-            subprocess.run(["xdg-open", eml])
+            if subprocess.run(["xdg-open", eml]).returncode != 0:
+                raise OSError("Mailprogramm konnte nicht geöffnet werden.")
         return True, ("Outlook-Automatisierung nicht verfügbar (evtl. 'Neues "
                       "Outlook'). Entwurf inkl. Anhang wurde im Standard-"
-                      "Mailprogramm geöffnet.")
+                      "Mailprogramm geöffnet." + konto_hinweis)
     except Exception:
         pass
     if anhang_erforderlich:
-        return False, 'Der E-Mail-Entwurf mit Vertragsanhang konnte nicht geöffnet werden.'
+        return False, 'Der E-Mail-Entwurf mit Pflichtanhang konnte nicht geöffnet werden.'
+    if reply_to or absender or not mailto_erlaubt:
+        return False, 'Der E-Mail-Entwurf konnte nicht geöffnet werden.'
     # Fallback 2: mailto (ohne Anhang)
     url = (f"mailto:{urllib.parse.quote(to or '')}"
            f"?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}")
     webbrowser.open(url)
     return False, "Nur mailto-Fallback möglich (ohne Anhang)."
 
-def email_preset_for_record(rec, mahn_stufe=None):
-    """Betreff + Text aus den (personalisierbaren) Vorlagen erzeugen."""
-    typ = "Mahnung" if mahn_stufe else rec.get("typ", "Rechnung")
-    art = str(rec.get("auftragsart") or "")
-    tpl = ((MAIL_TEMPLATES.get("auftrag:" + art) if art else None)
-           or MAIL_TEMPLATES.get(typ)
-           or DEFAULT_MAIL_TEMPLATES.get(typ)
-           or {"betreff": "{typ} {nummer} – {firma}",
-               "text": "{anrede}\n\nanbei erhalten Sie {typ} {nummer} vom {datum}.\n\nMit freundlichen Grüßen\n{firma}"})
+ALLGEMEINE_MAILVORLAGE = {
+    "betreff": "{typ} {nummer} – {firma}",
+    "text": "{anrede}\n\nanbei erhalten Sie {typ} {nummer} vom {datum}.\n\nMit freundlichen Grüßen\n{firma}",
+}
+
+
+def email_felder(rec, mahn_stufe=None):
     empf = rec.get("empfaenger") or {}
     name = empf.get("name", "").strip()
     anrede = f"Sehr geehrte(r) {name}," if name else "Sehr geehrte Damen und Herren,"
@@ -311,7 +345,7 @@ def email_preset_for_record(rec, mahn_stufe=None):
                      + (f", BIC {prim['bic']}" if prim.get("bic") else "")
                      + f"\nVerwendungszweck: {rec.get('typ', 'Beleg')} "
                        f"{rec.get('rechnungsnummer', '')}")
-    ctx = defaultdict(str, {
+    return {
         "anrede": anrede,
         "name": name,
         "nummer": rec.get("rechnungsnummer", ""),
@@ -327,12 +361,26 @@ def email_preset_for_record(rec, mahn_stufe=None):
         "bestellbezug": (f" zur Bestellung {rec.get('bestellnr')}"
                          if rec.get("bestellnr") else ""),
         "dokumente": rec.get("_dokumente_liste", ""),
-    })
+        "bearbeiter": rec.get("bearbeiter") or rec.get("ersteller") or "",
+    }
+
+
+def email_preset_for_record(rec, mahn_stufe=None):
+    """Betreff und Text für die älteren Aufrufer rendern."""
+    typ = "Mahnung" if mahn_stufe else rec.get("typ", "Rechnung")
+    art = str(rec.get("auftragsart") or "")
+    tpl = ((MAIL_TEMPLATES.get("auftrag:" + art) if art else None)
+           or MAIL_TEMPLATES.get(typ)
+           or DEFAULT_MAIL_TEMPLATES.get(typ)
+           or ALLGEMEINE_MAILVORLAGE)
+    ctx = defaultdict(str, email_felder(rec, mahn_stufe))
+    if typ == "Mahnung":
+        ctx["mahnforderung"] = f"von {ctx['offen']} EUR"
     try:
         subject = tpl.get("betreff", "").format_map(ctx)
         body = tpl.get("text", "").format_map(ctx)
     except Exception:
         subject = f"{typ} {ctx['nummer']} – {ctx['firma']}"
-        body = (f"{anrede}\n\nanbei erhalten Sie {typ} {ctx['nummer']}.\n\n"
+        body = (f"{ctx['anrede']}\n\nanbei erhalten Sie {typ} {ctx['nummer']}.\n\n"
                 f"Mit freundlichen Grüßen\n{ctx['firma']}")
     return subject, body

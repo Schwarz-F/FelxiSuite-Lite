@@ -31,6 +31,17 @@ PERMISSIONS = [
     ("tab_bondruck",          "Tab: Bondruck"),
     ("tab_personal",          "Tab: Personalverwaltung"),
     ("tab_einstellungen",     "Tab: Einstellungen"),
+    ("tab_kommunikation",     "Tab: Kommunikation"),
+    ("akt_kommunikation_zuordnen", "Aktion: Rückmeldungen zuordnen"),
+    ("akt_mail_konten", "Aktion: Mailkonten einrichten"),
+    ("akt_mail_lesen", "Aktion: Mailpostfach lesen"),
+    ("akt_mail_senden", "Aktion: E-Mail-Entwürfe und Versand"),
+    ("akt_mail_verwalten", "Aktion: Nachrichten und Ordner verwalten"),
+    ("tab_vertraege",         "Aufträge: Verträge ansehen"),
+    ("akt_vertraege_entwurf", "Aktion: Vertragsentwürfe bearbeiten"),
+    ("akt_vertraege_vorlage", "Aktion: Vertragsvorlagen bearbeiten"),
+    ("akt_vertraege_ausgabe", "Aktion: Vertragsfassungen ausgeben"),
+    ("akt_vertraege_nachweis", "Aktion: Vertragsnachweise ablegen und prüfen"),
     ("akt_dokument_erstellen","Aktion: Dokumente erstellen"),
     ("akt_storno",            "Aktion: Stornieren"),
     ("akt_loeschen",          "Aktion: Löschen"),
@@ -72,6 +83,7 @@ PERMISSIONS = [
     ("akt_personal_meldungen", "Aktion: Meldewesen exportieren"),
     ("akt_github_release", "Aktion: GitHub-Releases veröffentlichen"),
     ("akt_update_installieren", "Aktion: Softwareupdates installieren"),
+    ("akt_tokens_verwalten", "Aktion: Zugangsdaten verwalten"),
     ("akt_personal_bescheinigungen", "Aktion: Bescheinigungen/Überweisungsliste"),
 ]
 ALL_PERMISSION_KEYS = [k for k, _ in PERMISSIONS]
@@ -81,6 +93,15 @@ ALL_PERMISSION_KEYS = [k for k, _ in PERMISSIONS]
 # ('Modul nicht aktiv'-Stil). "bereits bestehende" Rechte gemappt:
 # akt_storno/loeschen/mahnung/... decken die entsprechenden Band-Keys.
 AKTIONS_RECHTE = {
+    "mail.neu": "akt_mail_senden", "mail.aktualisieren": "akt_mail_lesen",
+    "mail.antwort": "akt_mail_senden", "mail.antwort_all": "akt_mail_senden",
+    "mail.weiterleiten": "akt_mail_senden", "mail.entwurf": "akt_mail_senden",
+    "mail.gelesen": "akt_mail_verwalten", "mail.markieren": "akt_mail_verwalten",
+    "mail.archiv": "akt_mail_verwalten", "mail.spam": "akt_mail_verwalten",
+    "mail.verschieben": "akt_mail_verwalten", "mail.papierkorb": "akt_mail_verwalten",
+    "mail.zuordnen": "akt_kommunikation_zuordnen",
+    "mail.als_anhang": "akt_kommunikation_zuordnen",
+
     # Einstellungen → Daten: echte Rechte auch im kontextsensitiven Ribbon.
     "daten.feld_neu": "tab_einstellungen",
     "daten.feld_duplizieren": "tab_einstellungen",
@@ -132,6 +153,10 @@ AKTIONS_RECHTE = {
     "auftraege.unternehmen_wechseln": "akt_auftraege_neu",
     "auftraege.bon_nachdruck": "akt_auftraege_drucken",
     "auftraege.email": "akt_auftraege_drucken",
+    "auftraege.korrespondenz": "akt_mail_lesen",
+    "auftraege.kunde_oeffnen": "tab_kunden",
+    "auftraege.mailanlagen": "akt_mail_lesen",
+    "kunden.korrespondenz": "akt_mail_lesen",
     "auftraege.abo_abbuchen": "akt_auftraege_abo",
     "auftraege.abo_abbrechen": "akt_auftraege_abo",
     "auftraege.bestellung_fertig": "akt_auftraege_bestellung",
@@ -161,6 +186,7 @@ AKTIONS_RECHTE = {
     "kunden.kontakt_speichern": "akt_kunden_bearbeiten",
     "kunden.kontakt_zuordnung": "akt_kunden_bearbeiten",
     "kunden.neu": "akt_kunden_bearbeiten",
+    "kunden.kontaktieren": "akt_mail_senden",
     "kunden.speichern": "akt_kunden_bearbeiten",
     "kunden.loeschen": "akt_kunden_loeschen",
     "kunden.historie": "akt_kunden_sepa",
@@ -243,6 +269,7 @@ AKTIONS_RECHTE = {
     "wws.ansicht_erweitert": "tab_warenwirtschaft",
     # Lieferanten (Unterseite der Warenwirtschaft; eigenes Band)
     "lieferant.neu": "akt_wws_lieferanten",
+    "lieferant.kontaktieren": "akt_mail_senden",
     "lieferant.bearbeiten": "akt_wws_lieferanten",
     "lieferant.loeschen": "akt_wws_lieferanten",
     # Portal-Navigation benötigt nur die Erlaubnis für das Personalmodul.
@@ -314,6 +341,9 @@ AKTIONS_RECHTE = {
 # tab_*-Rechts) - ein Klick auf den Ordner gibt damit ALLE Rechte des
 # Moduls auf einmal (tri-state im Rechte-Baum).
 RECHTE_KATEGORIEN = [
+    ("Kommunikation", ["tab_kommunikation", "akt_kommunikation_zuordnen", "akt_mail_konten", "akt_mail_lesen", "akt_mail_senden", "akt_mail_verwalten"]),
+    ("Verträge", ["tab_vertraege", "akt_vertraege_entwurf", "akt_vertraege_vorlage",
+                  "akt_vertraege_ausgabe", "akt_vertraege_nachweis"]),
     ("Aufträge & Belege",
      ["tab_uebersicht", "akt_dokument_erstellen", "akt_auftraege_neu",
       "akt_auftraege_status", "akt_auftraege_drucken",
@@ -340,7 +370,7 @@ RECHTE_KATEGORIEN = [
       "akt_lohn"]),
     ("Einstellungen & Admin",
      ["tab_einstellungen", "akt_benutzer_verwalten", "akt_systemvorlagen_bearbeiten",
-      "akt_update_installieren", "akt_github_release"]),
+      "akt_update_installieren", "akt_github_release", "akt_tokens_verwalten"]),
 ]
 
 # Konsistenz-Wächte: Alle Rechte müssen genau EINEM Ordner zugeordnet
@@ -378,7 +408,14 @@ def _hash_pw(passwort, salt=None):
 
 
 def check_pw(passwort, salt, hashwert):
-    return hmac.compare_digest(_hash_pw(passwort, salt)[1], hashwert)
+    # Defekte oder unvollständige Alt-Kontodaten dürfen weder abstürzen
+    # noch zu einer erfolgreichen Authentifizierung führen.
+    if not isinstance(passwort, str) or not isinstance(salt, str) or not salt or not isinstance(hashwert, str):
+        return False
+    try:
+        return hmac.compare_digest(_hash_pw(passwort, salt)[1], hashwert)
+    except (ValueError, TypeError):
+        return False
 
 
 # ---------------------------------------------------------------- Storage
@@ -397,7 +434,7 @@ def save_benutzer(b):
 # bleiben unangetastet.
 # Stand 2: 'akt_wws_lieferanten' (neues Band der Unterseite Lieferanten)
 # wurde zu den Default-Rechten der Administratoren-Gruppe ergänzt.
-RECHTE_MIGRATIONSSTAND = 3
+RECHTE_MIGRATIONSSTAND = 6
 
 
 def load_gruppen_cfg():
@@ -426,17 +463,43 @@ def _migriere_gruppen_rechte(g):
                 continue
             vorhanden = set(eintrag.get("rechte", []))
             ergaenz = [k for k in standard.get("rechte", []) if k not in vorhanden
-                       and k != "akt_update_installieren"]
+                       and k not in ("akt_update_installieren", "akt_tokens_verwalten")]
             if ergaenz:
                 eintrag["rechte"] = list(eintrag.get("rechte", [])) + ergaenz
                 geaendert = True
-    for eintrag in g.values():
-        if not isinstance(eintrag, dict):
-            continue
-        rechte = eintrag.get("rechte") or []
-        if "akt_github_release" in rechte and "akt_update_installieren" not in rechte:
-            eintrag["rechte"] = [*rechte, "akt_update_installieren"]
-            geaendert = True
+    if stand < 3:
+        for eintrag in g.values():
+            if not isinstance(eintrag, dict):
+                continue
+            rechte = eintrag.get("rechte") or []
+            if "akt_github_release" in rechte and "akt_update_installieren" not in rechte:
+                eintrag["rechte"] = [*rechte, "akt_update_installieren"]
+                geaendert = True
+    if stand < 4:
+        admins = g.get("Administratoren")
+        if isinstance(admins, dict):
+            rechte = admins.get("rechte") or []
+            if "akt_tokens_verwalten" not in rechte:
+                admins["rechte"] = [*rechte, "akt_tokens_verwalten"]
+                geaendert = True
+    if stand < 5:
+        admins = g.get("Administratoren")
+        if isinstance(admins, dict):
+            rechte = admins.get("rechte") or []
+            ergaenzung = [key for bereich, keys in RECHTE_KATEGORIEN
+                          if bereich in ("Kommunikation", "Verträge")
+                          for key in keys if key not in rechte]
+            if ergaenzung:
+                admins["rechte"] = [*rechte, *ergaenzung]
+                geaendert = True
+    if stand < 6:
+        admins = g.get("Administratoren")
+        if isinstance(admins, dict):
+            rechte = admins.get("rechte") or []
+            neu = [k for k in ("akt_mail_konten", "akt_mail_lesen", "akt_mail_senden", "akt_mail_verwalten") if k not in rechte]
+            if neu:
+                admins["rechte"] = [*rechte, *neu]
+                geaendert = True
     _save(_personal_path(), "rechte_migrationsstand", RECHTE_MIGRATIONSSTAND)
     return geaendert
 
@@ -462,7 +525,11 @@ def ensure_admin():
     """
     setup_path = Path(_S.data_dir()) / "ADMIN_ERSTEINRICHTUNG.txt"
     with _S.transaction():
-        if load_benutzer():
+        bestehend = load_benutzer()
+        if bestehend:
+            admin = _lokaler_benutzer(bestehend, "admin")
+            if admin and admin.get("passwortwechsel_erforderlich"):
+                return str(setup_path)
             return
         kennwort = secrets.token_urlsafe(24)
         salt, h = _hash_pw(kennwort)
@@ -493,66 +560,78 @@ def ensure_admin():
 # Mitarbeiter-Objekt trägt den Login gespiegelt im Feld 'login').
 
 
-def mitarbeiter_fuer_login(login):
-    """Mitarbeiter-Record, der einem Login zugeordnet ist (oder None)."""
-    login = str(login or "").lower()
-    if not login:
+def mitarbeiter_fuer_login(login, quelle=None):
+    """Mitarbeiterzuordnung ohne willkürliche Auswahl bei Konflikten."""
+    key = str(login or "").strip().casefold()
+    if not key:
         return None
     from core.payroll import daten as _daten
     personal = _daten.load_mitarbeiter()
-    for m in personal:
-        if str(m.get("login", "")).casefold() == login.casefold():
-            return m
-    # Older migrated databases can contain the authoritative account-side
-    # link before the mirrored employee.login was filled. This is an exact
-    # login-to-personnel mapping, not a name or department guess.
-    account = next((b for b in load_benutzer()
-                    if str(b.get('login') or '').casefold() == login.casefold()), None)
-    linked = str((account or {}).get('mitarbeiter') or '')
-    if linked:
-        return next((m for m in personal if str(m.get('persnr')) == linked), None)
-    return None
+    alle_konten = load_benutzer()
+    konten = [b for b in alle_konten if str(b.get("login") or "").casefold() == key]
+    # Ein gleichnamiges LDAP-Konto ist nicht das lokale Mitarbeiterkonto.
+    if quelle == "ldap" and any((b.get("quelle") or "lokal") == "lokal" for b in konten):
+        return None
+    if len(konten) > 1:
+        return None
+    if konten and "mitarbeiter" in konten[0]:
+        linked = str(konten[0].get("mitarbeiter") or "")
+        if not linked:
+            return None
+        verantwortlich = [b for b in alle_konten if str(b.get("mitarbeiter") or "") == linked]
+        treffer = [m for m in personal if str(m.get("persnr")) == linked]
+        return treffer[0] if len(treffer) == 1 and len(verantwortlich) == 1 else None
+    if quelle == "lokal" and not konten:
+        return None
+    # Legacy: eindeutiger gespiegelter Login kann verwendet werden,
+    # wenn kein explizit widersprechender Konto-Eintrag vorhanden ist.
+    treffer = [m for m in personal if str(m.get("login") or "").casefold() == key]
+    return treffer[0] if len(treffer) == 1 else None
 
 
 def login_fuer_mitarbeiter(persnr):
-    """Login, dem eine Personalnummer zugeordnet ist (oder '')."""
     if not persnr:
         return ""
-    for b in load_benutzer():
-        if str(b.get("mitarbeiter", "")) == str(persnr):
-            return b.get("login", "")
-    return ""
+    treffer = [b.get("login", "") for b in load_benutzer()
+               if str(b.get("mitarbeiter") or "") == str(persnr)]
+    return treffer[0] if len(treffer) == 1 else ""
 
 
 def zuordnung_setzen(login, persnr):
-    """Login <-> Personalnummer zuordnen (beidseitig gespiegelt).
-    persnr='' hebt die Zuordnung des Logins auf; ein Mitarbeiter kann
-    nur EIN Konto haben (alte Zuordnungen werden gelöst)."""
-    benutzer = load_benutzer()
-    # alte Zuordnung dieses Logins lösen
-    for b in benutzer:
-        if b.get("login") == login:
-            alt = b.get("mitarbeiter", "")
-            b["mitarbeiter"] = str(persnr or "")
-            if alt and alt != str(persnr or ""):
-                _login_im_mitarbeiter_loeschen(alt)
-        elif persnr and str(b.get("mitarbeiter", "")) == str(persnr):
-            # Mitarbeiter war anderem Konto zugeordnet -> dort lösen
-            b["mitarbeiter"] = ""
-    save_benutzer(benutzer)
-    if persnr:
-        _login_im_mitarbeiter_setzen(str(persnr), login)
-    else:
-        # zusätzlich eventuell gespiegelten Eintrag räumen
-        from core.payroll import daten as _daten
-        for m in _daten.load_mitarbeiter():
-            if str(m.get("login", "")).lower() == str(login).lower():
-                liste = _daten.load_mitarbeiter()
-                for x in liste:
-                    if x.get("persnr") == m.get("persnr"):
-                        x["login"] = ""
-                _daten.save_mitarbeiter(liste)
-                break
+    """Eindeutige beidseitige Zuordnung, vollständig in einer Transaktion."""
+    from core.payroll import daten as _daten
+    key = str(login or "").strip().casefold()
+    nummer = str(persnr or "")
+    if not key and not nummer:
+        return
+    with _S.transaction():
+        benutzer = load_benutzer()
+        personal = _daten.load_mitarbeiter()
+        konten = [b for b in benutzer if str(b.get("login") or "").casefold() == key] if key else []
+        if key and len(konten) != 1:
+            raise ValueError("Benutzerkonto nicht eindeutig vorhanden.")
+        mitarbeiter = [m for m in personal if str(m.get("persnr")) == nummer] if nummer else []
+        if nummer and len(mitarbeiter) != 1:
+            # Beim Abmelden eines bereits gelöschten Mitarbeiters darf
+            # allerdings die vorhandene Konto-Zuordnung bereinigt werden.
+            if key or len(mitarbeiter) > 1:
+                raise ValueError("Mitarbeiter nicht eindeutig vorhanden.")
+        konto = konten[0] if konten else None
+        alt = str((konto or {}).get("mitarbeiter") or "")
+        for b in benutzer:
+            if b is konto:
+                b["mitarbeiter"] = nummer
+            elif nummer and str(b.get("mitarbeiter") or "") == nummer:
+                b["mitarbeiter"] = ""
+        for m in personal:
+            mnr = str(m.get("persnr") or "")
+            mlogin = str(m.get("login") or "").casefold()
+            if nummer and mnr == nummer:
+                m["login"] = konto.get("login") if konto else ""
+            elif key and mlogin == key:
+                m["login"] = ""
+        save_benutzer(benutzer)
+        _daten.save_mitarbeiter(personal)
 
 
 def _login_im_mitarbeiter_setzen(persnr, login):
@@ -585,10 +664,11 @@ class Session:
     def __init__(self, login, name, rechte, quelle):
         self.login, self.name = login, name
         self.rechte = set(rechte)
-        if login == "admin":
-            # Schutz vor fehlkonfigurierten Gruppen: Der eingebaute
-            # Admin besitzt die kritischen Rechte immer.
+        if quelle == "lokal" and str(login).casefold() == "admin":
+            # Nur der eingebaute lokale Admin bekommt die Notfallrechte,
+            # niemals ein gleichnamiges LDAP-Konto ohne Gruppenfreigabe.
             self.rechte |= set(ADMIN_IMMER)
+            self.rechte.add("akt_tokens_verwalten")
         self.quelle = quelle
         self.angemeldet_um = datetime.now()
 
@@ -617,27 +697,42 @@ def passwortwechsel_noetig(login):
                for b in load_benutzer())
 
 
-def passwort_aendern(login, neues_passwort):
+def passwort_aendern(login, neues_passwort, *, bisheriges_passwort=None, nur_erstpasswort=False):
     """Beim ersten Login ein individuelles ausreichend langes Passwort setzen."""
     if not isinstance(neues_passwort, str) or len(neues_passwort) < 12:
         raise ValueError("Mindestens 12 Zeichen für das neue Passwort erforderlich.")
     with _S.transaction():
         users = load_benutzer()
-        u = next((x for x in users if x.get("login", "").lower() == login.lower()), None)
+        u = _lokaler_benutzer(users, login)
         if u is None:
-            raise ValueError("Benutzer nicht gefunden.")
-        if check_pw(neues_passwort, u["salt"], u["hash"]):
+            raise ValueError("Benutzer nicht gefunden oder nicht aktiv.")
+        if nur_erstpasswort and (not u.get("passwortwechsel_erforderlich")
+                or bisheriges_passwort is None):
+            raise ValueError("Die Anmeldung wurde zwischenzeitlich geändert. Bitte erneut anmelden.")
+        if bisheriges_passwort is not None and not check_pw(bisheriges_passwort, u.get("salt"), u.get("hash")):
+            raise ValueError("Die Anmeldung wurde zwischenzeitlich geändert. Bitte erneut anmelden.")
+        if check_pw(neues_passwort, u.get("salt"), u.get("hash")):
             raise ValueError("Das neue Passwort muss sich vom alten unterscheiden.")
         salt, h = _hash_pw(neues_passwort)
         u.update(salt=salt, hash=h, passwortwechsel_erforderlich=False)
+        u.pop("pin_salt", None)
+        u.pop("pin_hash", None)
         save_benutzer(users)
     return True
 
 
+def _lokaler_benutzer(users, login):
+    key = str(login or "").strip().casefold()
+    if not key:
+        return None
+    gefunden = [b for b in users if str(b.get("login") or "").casefold() == key
+                and (b.get("quelle") or "lokal") == "lokal"]
+    return gefunden[0] if len(gefunden) == 1 and gefunden[0].get("aktiv") else None
+
+
 def login_lokal(login, passwort):
-    u = next((b for b in load_benutzer()
-              if b["login"].lower() == login.lower() and b.get("aktiv")), None)
-    if not u or not check_pw(passwort, u["salt"], u["hash"]):
+    u = _lokaler_benutzer(load_benutzer(), login)
+    if not passwort or not u or not check_pw(passwort, u.get("salt"), u.get("hash")):
         return None
     return Session(u["login"], u.get("name", u["login"]),
                    _rechte_fuer_gruppen(u.get("gruppen", [])), "lokal")
@@ -646,6 +741,8 @@ def login_lokal(login, passwort):
 def login_ldap(login, passwort):
     """AD/LDAP-Bind; AD-Gruppen werden über 'ad_gruppe' der lokalen
     Gruppen auf App-Rechte gemappt."""
+    if not str(login or "").strip() or not passwort:
+        return None
     cfg = load_ldap_cfg()
     if not cfg.get("aktiv"):
         return None
@@ -692,30 +789,24 @@ def authenticate(login, passwort):
 
 # --- Lokale Sperrbildschirm-PIN (nur für die bereits angemeldete Sitzung) ---
 def pin_vorhanden(login):
-    return any(u.get("login", "").casefold() == str(login).casefold()
-               and u.get("aktiv") and u.get("pin_hash")
-               for u in load_benutzer())
+    u = _lokaler_benutzer(load_benutzer(), login)
+    return bool(u and u.get("pin_salt") and u.get("pin_hash"))
 
 
 def pin_einrichten(login, pin, passwort):
-    """Eine PIN darf nur nach Re-Authentifizierung eingerichtet werden."""
-    if not (str(pin).isdigit() and 4 <= len(pin) <= 10):
-        raise ValueError("Die PIN muss aus 4–10 Ziffern bestehen.")
-    from core.auth import login_lokal
-    if login_lokal(login, passwort) is None:
-        raise ValueError("Das Benutzerpasswort ist nicht korrekt.")
-    users = load_benutzer()
-    for user in users:
-        if user.get("login", "").casefold() == str(login).casefold() and user.get("aktiv"):
-            user["pin_salt"], user["pin_hash"] = _hash_pw(pin)
-            save_benutzer(users)
-            return
-    raise ValueError("Benutzer nicht gefunden.")
+    """PIN-Reauthentifizierung und Änderung erfolgen in einer Transaktion."""
+    if not (str(pin).isascii() and str(pin).isdigit() and 4 <= len(str(pin)) <= 10):
+        raise ValueError("Die PIN muss aus 4-10 Ziffern bestehen.")
+    with _S.transaction():
+        users = load_benutzer()
+        user = _lokaler_benutzer(users, login)
+        if not user or not check_pw(passwort, user.get("salt"), user.get("hash")):
+            raise ValueError("Das Benutzerpasswort ist nicht korrekt.")
+        user["pin_salt"], user["pin_hash"] = _hash_pw(str(pin))
+        save_benutzer(users)
 
 
 def pin_pruefen(login, pin):
-    user = next((u for u in load_benutzer()
-                 if u.get("login", "").casefold() == str(login).casefold()
-                 and u.get("aktiv")), None)
+    user = _lokaler_benutzer(load_benutzer(), login)
     return bool(user and user.get("pin_salt") and user.get("pin_hash")
                 and check_pw(str(pin), user["pin_salt"], user["pin_hash"]))

@@ -364,10 +364,26 @@ def lauf_fuer_monat(jahr, monat):
 
 
 def lauf_speichern(lauf):
-    laeufe = load_laeufe()
-    laeufe = [l for l in laeufe if l.get("id") != lauf.get("id")]
-    laeufe.append(lauf)
-    save_laeufe(laeufe)
+    from core.payroll.lauf import StatusFehler
+    with _S.transaction():
+        laeufe = load_laeufe()
+        alte = [l for l in laeufe if l.get("id") == lauf.get("id")]
+        if len(alte) > 1:
+            raise StatusFehler("Mehrere Abrechnungsläufe mit identischer ID")
+        if alte:
+            alt = alte[0]
+            status = alt.get("status")
+            if status in ("freigegeben", "abgeschlossen"):
+                erlaubt = (status == "freigegeben" and lauf.get("status") == "abgeschlossen")
+                vergleiche = {k: v for k, v in alt.items() if k not in ("status", "status_geaendert", "jahresabschluss")}
+                neu = {k: v for k, v in lauf.items() if k not in ("status", "status_geaendert", "jahresabschluss")}
+                if lauf == alt:
+                    return
+                if not erlaubt or vergleiche != neu:
+                    raise StatusFehler("Freigegebener oder abgeschlossener Lauf darf nicht verändert werden")
+        laeufe = [l for l in laeufe if l.get("id") != lauf.get("id")]
+        laeufe.append(lauf)
+        save_laeufe(laeufe)
 
 
 # ------------------------------------------------------------ Feiertage

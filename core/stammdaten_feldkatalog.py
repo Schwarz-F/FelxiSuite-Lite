@@ -15,6 +15,7 @@ _FELDER = {
         ('unternehmen_profil','Zugeordnetes Unternehmen','Stammdaten','Text'),
         ('strasse','Straße, Hausnummer','Adresse','Text'), ('plz','Postleitzahl','Adresse','Text'),
         ('ort','Ort','Adresse','Text'), ('land','Land','Adresse','Text'),
+        ('adresszusatz','Adresszusatz','Adresse','Text'),
         ('anrede','Anrede','Kontakt','Text'), ('ansprechpartner','Ansprechpartner','Kontakt','Text'),
         ('email','E-Mail','Kontakt','Text'), ('telefon','Telefon','Kontakt','Text'),
         ('ustid','USt-IdNr.','Kontakt','Text'), ('iban','IBAN','Bankdaten','Text'),

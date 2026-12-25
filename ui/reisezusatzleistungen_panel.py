@@ -8,8 +8,7 @@ import json
 import re
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-                               QStackedWidget, QComboBox, QPushButton, QMessageBox,
-                               QLabel)
+                               QStackedWidget, QComboBox, QPushButton, QMessageBox)
 from core.reisezusatzleistungen import leistungs_ids, LEISTUNG_KEY
 
 
@@ -37,10 +36,6 @@ class ReisezusatzleistungenPanel(QWidget):
             bar.addWidget(widget)
         bar.setStretch(1, 1)
         layout.addLayout(bar)
-        self.help = QLabel('Flüge, Mietwagen, Aktivitäten, Transfers und weitere Leistungen individuell erfassen. '
-                           'Leistungsarten und Felder lassen sich im Dokumenttyp-Editor anpassen.')
-        self.help.setWordWrap(True)
-        layout.addWidget(self.help)
         self.stack = QStackedWidget()
         layout.addWidget(self.stack)
         self.combo.currentIndexChanged.connect(self.stack.setCurrentIndex)
@@ -90,7 +85,11 @@ class ReisezusatzleistungenPanel(QWidget):
                 if isinstance(field.get(prop), dict):
                     field[prop] = {k: change(v) for k, v in field[prop].items()}
             field['key'] = re.sub(r'^leistung[0-9]+\.', f'leistung{ident}.', original)
-            widget = self.editor._formular_feld_widget(field)
+            if field['key'].endswith('.anbieter'):
+                from ui.reise_anbieter_feld import anbieter_feld
+                widget = anbieter_feld(self.editor, field)
+            else:
+                widget = self.editor._formular_feld_widget(field)
             if field['key'].endswith('.art') and isinstance(widget, QComboBox):
                 # Preserve user-defined category names even when the configured
                 # category options are later changed in the document type editor.
@@ -111,12 +110,19 @@ class ReisezusatzleistungenPanel(QWidget):
         self.combo.addItem(f'Leistung {len(self.ids)}', ident)
         self.combo.setCurrentIndex(len(self.ids) - 1)
         self._refresh_buttons()
+        self._anbieterliste_aktualisieren(ident)
         if notify and not self._loading:
             self.editor._formular_geaendert()
         return ident
 
+    def _anbieterliste_aktualisieren(self, ident):
+        from ui.reise_anbieter_feld import anbieter_aktualisieren
+        feld = self.editor._formular_widgets.get(f'leistung{ident}.anbieter')
+        anbieter_aktualisieren(self.editor, feld, self.editor._zielwert(f'leistung{ident}.art'))
+
     def refresh_titles(self, *_):
         for pos, ident in enumerate(self.ids):
+            self._anbieterliste_aktualisieren(ident)
             typ = self.editor._zielwert(f'leistung{ident}.art').strip()
             title = self.editor._zielwert(f'leistung{ident}.titel').strip()
             summary = ' · '.join(x for x in (typ, title) if x)

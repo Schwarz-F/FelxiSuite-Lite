@@ -38,7 +38,7 @@ import platform
 import subprocess
 import tempfile
 
-from ui.kit import SEGMENTED_QSS, Panel, field, form_row, badge, kpi_card
+from ui.kit import Panel, field, form_row, badge, kpi_card
 from ui.sizing import editable_columns
 from ui.context_menu import attach_standard_context_menu
 from core.storage import next_lieferscheinnr, save_belege
@@ -387,15 +387,17 @@ class KpiCard(QFrame):
     def __init__(self, label, value="", accent="#217346"):
         super().__init__()
         self.setObjectName("kpiCard")
+        if accent == "#217346":
+            accent = "palette(link)"
         self.setStyleSheet(
-            "QFrame#kpiCard { background:#252526; border:1px solid #3c3c3c;"
+            "QFrame#kpiCard { border:1px solid palette(mid);"
             f" border-top:3px solid {accent}; border-radius:8px; }}")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 12, 14, 10)
         self.lbl = QLabel(label)
-        self.lbl.setStyleSheet("color:#8a8a8a; font-size:10.5px; background:transparent;")
+        self.lbl.setStyleSheet("color:palette(placeholder-text); font-size:10.5px; background:transparent;")
         self.val = QLabel(value)
-        self.val.setStyleSheet("color:#d4d4d4; font-family:'IBM Plex Mono', "
+        self.val.setStyleSheet("color:palette(text); font-family:'IBM Plex Mono', "
                                "Consolas, monospace; font-size:20px; "
                                "font-weight:600; background:transparent;")
         lay.addWidget(self.lbl)
@@ -448,7 +450,10 @@ def _kpi_row(labels_werte):
 # ---------------------------------------------------------------------------
 # WWS-Tab
 # ---------------------------------------------------------------------------
-class WarenwirtschaftTab(QWidget):
+from wws.massenaktionen import BestandsMassenaktionen, auswahlschluessel
+
+
+class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         from ui.stammdaten_splitview import SplitDetailManager
@@ -459,14 +464,20 @@ class WarenwirtschaftTab(QWidget):
                 for manager in pane.findChildren(SplitDetailManager):
                     manager.aktualisieren()
 
-    def __init__(self, app, artikel=None, *, initial_refresh=True):
+    def __init__(self, app, artikel=None, *, initial_refresh=True, server_supplier_source=None, server_inventory_source=None):
         super().__init__()
         self.app = app
         # Artikelverwaltung: Unterseite des Moduls (früher eigener Tab)
         self.artikel_tab = artikel
+        self._server_supplier_source = server_supplier_source
+        self._server_inventory_source = server_inventory_source
         # Modulweite App-Referenz (für _aktueller_benutzer im Journal)
-        WarenwirtschaftTab._app_ref = app
+        if server_supplier_source is None:
+            WarenwirtschaftTab._app_ref = app
         self._build_ui()
+        if server_supplier_source is not None:
+            self._initial_refresh_pending = False
+            return
         # Bestandsabgleich bleibt beim Start erhalten (Datenintegrität).
         # Nur die teure Anzeige aller Unterseiten wird bei Bedarf gefüllt.
         sync_bestaende()
@@ -479,12 +490,19 @@ class WarenwirtschaftTab(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         self.sub = QTabWidget()
         self.sub.setObjectName("segmented")
-        self.sub.setStyleSheet(SEGMENTED_QSS)
         outer.addWidget(self.sub)
         # 'Artikel' immer als erste Unterseite: In der Simpel-Ansicht
         # ist sie die einzige, in der erweiterten steht sie vorne.
         if self.artikel_tab is not None:
             self.sub.addTab(self.artikel_tab, "Artikel")
+        if self._server_supplier_source is not None:
+            # Bestand/Lagerorte/Reports/Journal require their authoritative
+            # services. Never instantiate local storage-backed controllers.
+            if self._server_inventory_source is not None:
+                self._build_bestand()
+                self._build_lagerorte()
+            self._build_lieferanten()
+            return
         self._build_bestand()
         self._build_lagerorte()
         self._build_lieferanten()
@@ -495,25 +513,52 @@ class WarenwirtschaftTab(QWidget):
     def _build_lieferanten(self):
         """Tab 'Lieferanten' (Stammdaten wie Kundenverwaltung)."""
         from ww_lieferanten import LieferantenPanel
-        self.panel_lieferanten = LieferantenPanel(self.app)
+        self.panel_lieferanten = LieferantenPanel(self.app, data_source=self._server_supplier_source)
         self.sub.addTab(self.panel_lieferanten, "Lieferanten")
 
     # ------------------------------------------------------------ Bestand
     def _build_bestand(self):
+        server = getattr(self, "_server_inventory_source", None) is not None
         w = QWidget(); v = QVBoxLayout(w)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        w.setProperty("wwsListenSeite", True)
+        w.setAttribute(Qt.WA_StyledBackground, True)
+        tabellen_seitenrand(v)
 
         # ---- Aktionsleiste, Zeile 1: Filter + Suche + Lagerwert ----
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("Lagerort:"))
         self.bestand_loc = QComboBox()
+        self.bestand_loc.setProperty("glasSuchfeld", True)
         self.bestand_loc.setMinimumWidth(180)
         self.bestand_loc.currentIndexChanged.connect(self.refresh_bestand)
         row1.addWidget(self.bestand_loc)
         self.e_search = QLineEdit()
+        self.e_search.setProperty("glasSuchfeld", True)
         self.e_search.setPlaceholderText("Artikel suchen …")
-        self.e_search.setMinimumWidth(220)
+        self.e_search.setMinimumWidth(110)
+        self.e_search.setMaximumWidth(320)
         self.e_search.textChanged.connect(self.refresh_bestand)
         row1.addWidget(self.e_search, 1)
+        row1.addStretch(1)
+        self.lbl_bestandsauswahl = QLabel("")
+        self.lbl_bestandsauswahl.hide()
+        row1.addWidget(self.lbl_bestandsauswahl)
+        from PySide6.QtWidgets import QToolButton, QMenu
+        self.b_bestandsauswahl = QToolButton()
+        self.b_bestandsauswahl.setText("Massenaktionen")
+        self.b_bestandsauswahl.setToolTip("Mehrere Artikel mit Strg oder Umschalt markieren")
+        self.b_bestandsauswahl.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.b_bestandsauswahl)
+        self._bestandsaktionen = {}
+        for label, feld in (() if server else self._bestand_bulk_aktionen()):
+            aktion = menu.addAction(label)
+            aktion.triggered.connect(lambda _checked=False, key=feld: self._bestand_bulk_ausfuehren(key))
+            self._bestandsaktionen[feld] = aktion
+        self.b_bestandsauswahl.setMenu(menu)
+        self.b_bestandsauswahl.setEnabled(False)
+        self.b_bestandsauswahl.setVisible(not server)
+        row1.addWidget(self.b_bestandsauswahl)
         self.lbl_wert = QLabel("")
         row1.addWidget(self.lbl_wert)
         v.addLayout(row1)
@@ -620,6 +665,7 @@ class WarenwirtschaftTab(QWidget):
         # Bestandstabelle: Elternzeile pro Artikel + Kindzeilen je Lagerort
         # Spalten 6 (Kategorie) + 7 (POS) per Doppelklick editierbar
         self.t_bestand = QTreeWidget()
+        self.t_bestand.setProperty("wwsListenTabelle", True)
         self.t_bestand.setColumnCount(8)
         self.t_bestand.setHeaderLabels(["Artikel / Lagerort", "Bestand",
                                         "Mindestbestand", "Status",
@@ -629,32 +675,46 @@ class WarenwirtschaftTab(QWidget):
         from ui.responsive_tables import dynamische_spalten
         dynamische_spalten(self.t_bestand, mindestbreite=98)
         self.t_bestand.setRootIsDecorated(True)
-        self.t_bestand.itemSelectionChanged.connect(self._bestand_sel_changed)
-        self.t_bestand.viewport().installEventFilter(self)
-        self.t_bestand.itemChanged.connect(self._bestand_zelle_geaendert)
-        # Gleiche Edit-Triggers wie die funktionierenden Bäume
-        # (Artikel/Belege): Doppelklick oder F2/Enter startet die
-        # Zell-Editierung, außerhalb des Edit-Modus gehen Enter/Entf
-        # an attach_keyboard_navigation (unten).
-        self.t_bestand.setEditTriggers(
-            QAbstractItemView.DoubleClicked
-            | QAbstractItemView.EditKeyPressed)
-        editable_columns(self.t_bestand)
-        # Rechtsklick -> Spalten ein-/ausblenden (persistiert)
-        try:
-            from ui.spalten_wahl import installiere_spaltenwahl
-            installiere_spaltenwahl(self.t_bestand, "wws.bestand")
-        except Exception:
-            pass
-        # Tastatur wie in Kunden/Belegen: Enter lädt den Artikel in die
-        # Artikelverwaltung, Entf löscht ihn über denselben Pfad
-        # (Bestätigung + Undo). Die Zell-Editierung (F6/EditKey)
-        # bleibt unangetastet.
-        from ui.context_menu import attach_keyboard_navigation
-        attach_keyboard_navigation(
-            self.t_bestand,
-            on_open=self._bestand_artikel_laden,
-            on_delete=self._bestand_artikel_loeschen)
+        self.t_bestand.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.t_bestand.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        if not server:
+            attach_standard_context_menu(self.t_bestand, actions=[
+                (label, lambda key=feld: self._bestand_bulk_ausfuehren(key),
+                 lambda key=feld: bool(self._bestandschluessel()) and self._bestand_bulk_darf(key))
+                for label, feld in self._bestand_bulk_aktionen()
+            ])
+            self.t_bestand.itemSelectionChanged.connect(self._bestand_sel_changed)
+            self.t_bestand.viewport().installEventFilter(self)
+            self.t_bestand.itemChanged.connect(self._bestand_zelle_geaendert)
+            # Gleiche Edit-Triggers wie die funktionierenden Bäume
+            # (Artikel/Belege): Doppelklick oder F2/Enter startet die
+            # Zell-Editierung, außerhalb des Edit-Modus gehen Enter/Entf
+            # an attach_keyboard_navigation (unten).
+            self.t_bestand.setEditTriggers(
+                QAbstractItemView.DoubleClicked
+                | QAbstractItemView.EditKeyPressed)
+            editable_columns(self.t_bestand)
+            # Rechtsklick -> Spalten ein-/ausblenden (persistiert)
+            try:
+                from ui.spalten_wahl import installiere_spaltenwahl
+                installiere_spaltenwahl(self.t_bestand, "wws.bestand")
+            except Exception:
+                pass
+            # Tastatur wie in Kunden/Belegen: Enter lädt den Artikel in die
+            # Artikelverwaltung, Entf löscht ihn über denselben Pfad
+            # (Bestätigung + Undo). Die Zell-Editierung (F6/EditKey)
+            # bleibt unangetastet.
+            from ui.context_menu import attach_keyboard_navigation
+            attach_keyboard_navigation(
+                self.t_bestand,
+                on_open=self._bestand_artikel_laden,
+                on_delete=self._bestand_artikel_loeschen)
+        else:
+            self.t_bestand.setHeaderLabels(["Artikel / Lagerort", "Bestand", "Reserviert", "Verfügbar", "", "", "", ""])
+            for col in range(4,8): self.t_bestand.setColumnHidden(col, True)
+            for button in (self.b_neu, self.b_bearbeiten, self.b_eti, self.b_min, self.b_foto, self.b_umlag, self.b_eingang, self.b_ausgang, self.b_lieferschein, self.b_ls_verwalten):
+                button.setEnabled(False); button.hide()
+            self.lbl_akt_dyn.hide(); self.lbl_buch_dyn.hide()
         # Erweiterter Modus: identische Artikeldetails wie in der
         # vereinfachten Artikelverwaltung, rechts neben der Tabelle.
         # Der vollständige Formularbereich wird erst bei erster Auswahl
@@ -676,9 +736,10 @@ class WarenwirtschaftTab(QWidget):
         self.bestand_detail_host.setMinimumWidth(0)
         self.bestand_detail_host.setVisible(False)
         from ui.stammdaten_splitview import installiere_detailfenster
-        self.bestand_detail_manager = installiere_detailfenster(
-            self.bestand_splitter, self.t_bestand, self.bestand_detail_host,
-            titel='Artikelbestand bearbeiten')
+        if not server:
+            self.bestand_detail_manager = installiere_detailfenster(
+                self.bestand_splitter, self.t_bestand, self.bestand_detail_host,
+                titel='Artikelbestand bearbeiten')
         self._bestand_detail_editor = None
         v.addWidget(self.bestand_splitter, 1)
         self.sub.addTab(w, "Bestand")
@@ -879,6 +940,13 @@ class WarenwirtschaftTab(QWidget):
         Artikel ausgewählt ist (ghost/grau -> secondary/grün). Die
         Band-Buttons folgen über das 'wws.artikel_gewaehlt'-Prädikat
         (Ribbon-Refresh nachziehen)."""
+        auswahl = self._bestandschluessel()
+        anzahl = len(auswahl)
+        self.lbl_bestandsauswahl.setText(f"{anzahl} Artikel ausgewählt")
+        self.lbl_bestandsauswahl.setVisible(anzahl > 0)
+        for feld, aktion in self._bestandsaktionen.items():
+            aktion.setEnabled(bool(auswahl) and self._bestand_bulk_darf(feld))
+        self.b_bestandsauswahl.setEnabled(any(a.isEnabled() for a in self._bestandsaktionen.values()))
         art = self._sel_artikel(quiet=True)
         self._bestand_detail_anzeigen(art)
         hat = art is not None
@@ -904,7 +972,22 @@ class WarenwirtschaftTab(QWidget):
         if app is not None and hasattr(app, "_ribbon_buttons_aktualisieren"):
             app._ribbon_buttons_aktualisieren()
 
+    def set_server_inventory_source(self, source):
+        if getattr(self, "_server_inventory_source", None) is None or source is None:
+            raise ValueError("Keine Server-Lageransicht.")
+        self._server_inventory_source = source
+        self.refresh_server_inventory()
+
+    def refresh_server_inventory(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            self._fill_loc_combo()
+            self.refresh_bestand()
+            self._refresh_loc_list()
+
     def _fill_loc_combo(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            from wws.server_inventory_view import fill_sites
+            return fill_sites(self)
         orte = load_lagerorte()
         cur = self.bestand_loc.currentData()
         self.bestand_loc.blockSignals(True)
@@ -923,17 +1006,29 @@ class WarenwirtschaftTab(QWidget):
     def _build_lagerorte(self):
         """Eigener Untertab 'Lagerorte': Liste + Detailformular mit
         Anschrift, Kontakt, Eigenschaften und Bestand je Ort."""
+        server = getattr(self, "_server_inventory_source", None) is not None
         w = QWidget(); v = QVBoxLayout(w)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        w.setProperty("wwsListenSeite", True)
+        w.setAttribute(Qt.WA_StyledBackground, True)
+        tabellen_seitenrand(v)
         split = QSplitter(Qt.Horizontal)
 
-        # -- Links: Lagerort-Liste + Anlegen --
-        links = QWidget(); lv = QVBoxLayout(links)
-        lv.setContentsMargins(0, 0, 0, 0)
-        # '_dyn'-Markierung: Band 'Lagerorte' zeigt dieselben Aktionen
-        self.lbl_loc_dyn = QLabel("Lagerorte")
-        self.lbl_loc_dyn.setProperty("_dyn", True)
-        lv.addWidget(self.lbl_loc_dyn)
+        zeile = QHBoxLayout()
+        zeile.addWidget(QLabel("Suchen:"))
+        self.loc_suche = QLineEdit()
+        self.loc_suche.setProperty("glasSuchfeld", True)
+        self.loc_suche.setPlaceholderText("Lagerort, Typ oder Ort …")
+        self.loc_suche.setMinimumWidth(110)
+        self.loc_suche.setMaximumWidth(320)
+        self.loc_suche.setAccessibleName("Lagerorte durchsuchen")
+        zeile.addWidget(self.loc_suche, 1)
+        zeile.addStretch(1)
+        v.addLayout(zeile)
+        self._loc_filter = ""
+        self._loc_neu = False
         self.t_locs = QTreeWidget()
+        self.t_locs.setProperty("wwsListenTabelle", True)
         self.t_locs.setColumnCount(3)
         self.t_locs.setHeaderLabels(["Name", "Typ", "Status"])
         self.t_locs.setRootIsDecorated(False)
@@ -941,39 +1036,32 @@ class WarenwirtschaftTab(QWidget):
         from ui.responsive_tables import dynamische_spalten
         dynamische_spalten(self.t_locs, mindestbreite=95)
         editable_columns(self.t_locs)
-        try:
-            from ui.spalten_wahl import installiere_spaltenwahl
-            installiere_spaltenwahl(self.t_locs, "wws.lagerorte")
-        except Exception:
-            pass
-        self.t_locs.itemSelectionChanged.connect(self._loc_select)
-        # Entf entfernt den gewählten Lagerort (mit Schutz-Dialogen aus
-        # _loc_remove); Enter ist hier schon 'Details laden' (Auswahl).
-        from ui.context_menu import attach_keyboard_navigation
-        attach_keyboard_navigation(self.t_locs,
-                                   on_delete=self._loc_remove)
-        lv.addWidget(self.t_locs, 1)
-        add = QHBoxLayout()
-        self.e_new_loc = QLineEdit()
-        self.e_new_loc.setPlaceholderText("Neuer Lagerort, z. B. Filiale Süd")
-        add.addWidget(self.e_new_loc, 1)
-        self.cb_new_loc_typ = QComboBox()
-        self.cb_new_loc_typ.addItems(ORT_TYPEN)
-        add.addWidget(self.cb_new_loc_typ)
-        self.b_loc_add = QPushButton("+ Hinzufügen")
-        self.b_loc_add.setProperty("class", "secondary")
-        self.b_loc_add.setProperty("_dyn", True)
-        self.b_loc_add.clicked.connect(self._loc_add)
-        add.addWidget(self.b_loc_add)
-        lv.addLayout(add)
-        split.addWidget(links)
+        if not server:
+            try:
+                from ui.spalten_wahl import installiere_spaltenwahl
+                installiere_spaltenwahl(self.t_locs, "wws.lagerorte")
+            except Exception:
+                pass
+            self.t_locs.itemSelectionChanged.connect(self._loc_select)
+            # Entf entfernt den gewählten Lagerort (mit Schutz-Dialogen aus
+            # _loc_remove); Enter ist hier schon 'Details laden' (Auswahl).
+            from ui.context_menu import attach_keyboard_navigation
+            attach_keyboard_navigation(self.t_locs,
+                                       on_open=self._loc_oeffnen, on_delete=self._loc_remove)
+        # Die Tabelle ist die linke Splitseite; der Standardrahmen wird
+        # nur um den gemeinsamen Splitter gezeichnet.
+        split.addWidget(self.t_locs)
 
         # -- Rechts: Detailformular --
         rechts = QWidget(); rv = QVBoxLayout(rechts)
         rv.setContentsMargins(0, 0, 0, 0)
         gb_details = QGroupBox("Details des gewählten Lagerorts")
         form = QFormLayout(gb_details)
+        form.setHorizontalSpacing(12)
+        from ui.responsive_forms import DETAIL_FELDABSTAND
+        form.setVerticalSpacing(DETAIL_FELDABSTAND)
         form.setLabelAlignment(Qt.AlignLeft)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.ld_name = QLineEdit()
         self.ld_typ = QComboBox()
         self.ld_typ.addItems(ORT_TYPEN)
@@ -996,6 +1084,7 @@ class WarenwirtschaftTab(QWidget):
         form.addRow("Typ:", self.ld_typ)
         form.addRow("Adresse:", self.ld_adresse)
         zeile_plz = QHBoxLayout()
+        zeile_plz.setSpacing(8)
         zeile_plz.addWidget(self.ld_plz)
         zeile_plz.addWidget(QLabel("Ort:"))
         zeile_plz.addWidget(self.ld_ort, 1)
@@ -1009,25 +1098,13 @@ class WarenwirtschaftTab(QWidget):
         self.ld_bestand = QLabel("")
         self.ld_bestand.setStyleSheet("color:#8a8a8a; font-size:11px;")
         form.addRow("Lagerwert (EK):", self.ld_bestand)
-        rrow = QHBoxLayout()
-        self.b_loc_save = QPushButton("Änderungen speichern")
-        self.b_loc_save.setProperty("_dyn", True)
-        self.b_loc_save.clicked.connect(self._loc_save_details)
-        self.b_loc_del = QPushButton("Entfernen")
-        self.b_loc_del.setProperty("class", "danger")
-        self.b_loc_del.setProperty("_dyn", True)
-        self.b_loc_del.clicked.connect(self._loc_remove)
-        rrow.addWidget(self.b_loc_save)
-        rrow.addWidget(self.b_loc_del)
-        rrow.addStretch()
-        # Vorher lagen Aktionsbuttons mitten im Lagerortformular.
-        # Die Abschlussleiste am unteren rechten Rand ersetzt sie.
-        self.b_loc_save.setParent(rechts)
-        self.b_loc_del.setParent(rechts)
-        self.b_loc_save.hide()
-        self.b_loc_del.hide()
-        rv.addWidget(gb_details)
-        rv.addStretch(1)
+        from ui.responsive_forms import form_scroll
+        details = QWidget()
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(8, 8, 8, 0)
+        details_layout.addWidget(gb_details)
+        details_layout.addStretch()
+        rv.addWidget(form_scroll(details, rahmen=False, detail=True), 1)
         from ui.stammdaten_splitview import abschlussleiste
         bottom, self.b_loc_save_bottom, self.b_loc_del_bottom = abschlussleiste(
             rechts, speichern=self._loc_save_details, loeschen=self._loc_remove)
@@ -1035,28 +1112,70 @@ class WarenwirtschaftTab(QWidget):
         from ui.stammdaten_splitview import splitter_absichern, DetailEditMode
         self.lagerort_edit_mode=DetailEditMode(rechts, direkt=True,
                     on_save=self._loc_save_details,on_cancel=self._loc_select)
-        rv.insertLayout(0,self.lagerort_edit_mode.toolbar())
-        self.b_loc_save.hide()
         split.addWidget(rechts)
-        splitter_absichern(split, table_minimum=520)
+        splitter_absichern(split, table_minimum=300)
         self.lagerort_splitter=split
         from ui.stammdaten_splitview import installiere_detailfenster
         self.lagerort_detail_manager = installiere_detailfenster(
-            split, self.t_locs, rechts, titel='Lagerort bearbeiten', edit_mode=self.lagerort_edit_mode)
+            split, self.t_locs, rechts, titel='Lagerort bearbeiten', edit_mode=self.lagerort_edit_mode,
+            can_edit=lambda: self._loc_neu or bool(self.t_locs.selectedItems()),
+            leer_klick_geschlossen=self._loc_select)
+        self.lagerort_detail_manager.set_detail_requested(False)
+        self.loc_suche.textChanged.connect(self._loc_filter_wechseln)
+        if server:
+            self.t_locs.setColumnHidden(1, True)
+            self.lagerort_detail_manager.can_edit = lambda: False
+            rechts.hide()
+        if not server:
+            attach_standard_context_menu(self.t_locs, actions=[
+            ("Bearbeiten", self._loc_oeffnen, lambda: bool(self.t_locs.selectedItems())),
+            ("Neuer Lagerort …", self._loc_add),
+        ])
         split.setSizes([320, 560])
         v.addWidget(split, 1)
         self._page_lagerorte = w   # für _dyn_unterseiten_widgets()
         self.sub.addTab(w, "Lagerorte")
 
-    def _loc_select(self):
-        """Lagerort in der Liste gewählt -> Details ins Formular laden."""
-        sel = self.t_locs.selectedItems()
-        if not sel:
+    def _loc_erlaubt(self, key):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False
+        session = getattr(self.app, "session", None)
+        return session is None or session.darf_aktion(key)
+
+    def _loc_filter_wechseln(self, text):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return self._refresh_loc_list()
+        if not self.lagerort_edit_mode.pruefe_verlassen(self):
+            with QSignalBlocker(self.loc_suche):
+                self.loc_suche.setText(self._loc_filter)
             return
-        ort_id = sel[0].data(0, Qt.UserRole)
+        self._loc_filter = text
+        self._refresh_loc_list()
+
+    def _loc_oeffnen(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False
+        if self.t_locs.selectedItems():
+            return self.lagerort_detail_manager.oeffnen()
+
+    def _loc_select(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return
+        self._loc_neu = False
+        sel = self.t_locs.selectedItems()
+        ort_id = sel[0].data(0, Qt.UserRole) if sel else None
         ort = next((o for o in load_lagerorte() if o["id"] == ort_id), None)
         if not ort:
+            self.lagerort_detail_manager.set_detail_requested(False)
+            self.lagerort_edit_mode.reset(bearbeitbar=False)
             return
+        self._loc_form(ort)
+        self.lagerort_detail_manager.set_detail_requested(True)
+
+    def _loc_form(self, ort):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
+        ort_id = ort.get("id")
         for wdg in (self.ld_name, self.ld_adresse, self.ld_plz, self.ld_ort,
                     self.ld_land, self.ld_telefon, self.ld_email,
                     self.ld_notizen):
@@ -1076,8 +1195,13 @@ class WarenwirtschaftTab(QWidget):
             wdg.blockSignals(False)
         self.ld_aktiv.setChecked(bool(ort.get("aktiv", True)))
         self.ld_verkauf.setChecked(bool(ort.get("verkauf", False)))
-        if hasattr(self, "lagerort_edit_mode"):
-            self.lagerort_edit_mode.reset()
+        erlaubt = self._loc_erlaubt("wws.ort_details")
+        self.lagerort_edit_mode.reset(bearbeitbar=erlaubt)
+        self.b_loc_save_bottom.setEnabled(erlaubt)
+        self.b_loc_del_bottom.setEnabled(not self._loc_neu and self._loc_erlaubt("wws.ort_loeschen"))
+        if not ort_id:
+            self.ld_bestand.setText("–")
+            return
         # Bestand & Wert am Ort
         stamm = load_artikel()
         menge = sum(artikel_an_ort(a, ort_id) or 0 for a in stamm)
@@ -1088,11 +1212,14 @@ class WarenwirtschaftTab(QWidget):
 
     def _loc_save_details(self):
         """Formular -> Lagerort speichern (inkl. Typ- und Verkauf-Fokus)."""
-        sel = self.t_locs.selectedItems()
-        if not sel:
-            QMessageBox.information(self, "Lagerorte", "Bitte Lagerort auswählen.")
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
+        if not self._loc_erlaubt("wws.ort_neu" if self._loc_neu else "wws.ort_details"):
             return False
-        ort_id = sel[0].data(0, Qt.UserRole)
+        sel = self.t_locs.selectedItems()
+        if not self._loc_neu and not sel:
+            return False
+        ort_id = sel[0].data(0, Qt.UserRole) if sel else None
         name = self.ld_name.text().strip()
         if not name:
             QMessageBox.warning(self, "Lagerorte", "Name darf nicht leer sein.")
@@ -1113,22 +1240,42 @@ class WarenwirtschaftTab(QWidget):
                   "aktiv": self.ld_aktiv.isChecked(),
                   "verkauf": self.ld_verkauf.isChecked(),
                   "notizen": self.ld_notizen.toPlainText().strip()}
-        update_lagerort(ort_id, felder)
+        if self._loc_neu:
+            ort_id = self._loc_anlegen(orte, felder)
+            self._loc_filter = ""
+            with QSignalBlocker(self.loc_suche):
+                self.loc_suche.clear()
+        else:
+            update_lagerort(ort_id, felder)
+        self._loc_neu = False
+        self.lagerort_edit_mode.reset()
         self.refresh()
+        for i in range(self.t_locs.topLevelItemCount()):
+            zeile = self.t_locs.topLevelItem(i)
+            if zeile.data(0, Qt.UserRole) == ort_id:
+                self.t_locs.setCurrentItem(zeile)
+                break
         self.app.statusBar().showMessage(
             f"Lagerort '{name}' gespeichert.", 3000)
         return True
 
     def _loc_add(self):
-        name = self.e_new_loc.text().strip()
-        if not name:
-            return QMessageBox.information(self, "Lagerorte",
-                                           "Bitte einen Namen angeben.")
-        orte = load_lagerorte()
-        if any(o["name"].lower() == name.lower() for o in orte):
-            return QMessageBox.warning(self, "Lagerorte", "Existiert bereits.")
-        neu = dict(ORT_STANDARD, id="l" + uuid.uuid4().hex[:8], name=name,
-                   typ=self.cb_new_loc_typ.currentText())
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
+        if not self._loc_erlaubt("wws.ort_neu") or not self.lagerort_edit_mode.pruefe_verlassen(self):
+            return
+        self.t_locs.clearSelection()
+        self._loc_neu = True
+        self._loc_form(dict(ORT_STANDARD))
+        self.lagerort_detail_manager.set_detail_requested(True)
+        self.lagerort_detail_manager.oeffnen()
+        self.ld_name.setFocus()
+
+    def _loc_anlegen(self, orte, felder):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
+        neu = dict(ORT_STANDARD, id="l" + uuid.uuid4().hex[:8])
+        neu.update(felder)
         orte.append(neu)
         save_lagerorte(orte)
         stamm = load_artikel()
@@ -1140,15 +1287,14 @@ class WarenwirtschaftTab(QWidget):
                 bo[neu["id"]] = 0
                 a["bestand_orte"] = bo
         save_artikel(stamm)
-        self.e_new_loc.clear()
-        self.refresh()
-        # neuen Ort in der Liste markieren
-        for i in range(self.t_locs.topLevelItemCount()):
-            if self.t_locs.topLevelItem(i).data(0, Qt.UserRole) == neu["id"]:
-                self.t_locs.setCurrentItem(self.t_locs.topLevelItem(i))
-                break
+        return neu["id"]
 
     def _loc_remove(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
+        if (not self._loc_erlaubt("wws.ort_loeschen")
+                or not self.lagerort_edit_mode.pruefe_verlassen(self)):
+            return
         sel = self.t_locs.selectedItems()
         if not sel:
             return QMessageBox.information(self, "Lagerorte",
@@ -1164,25 +1310,22 @@ class WarenwirtschaftTab(QWidget):
             if QMessageBox.question(
                     self, "Lagerort entfernen",
                     f"'{ort['name']}' hat noch {rest:g} Einheiten. "
-                    "Aufs Hauptlager umbuchen?") != QMessageBox.Yes:
+                    f"Auf '{next(o['name'] for o in orte if o['id'] != ort_id)}' umbuchen?") != QMessageBox.Yes:
                 return
-        stamm = load_artikel()
-        for a in stamm:
-            bo = a.get("bestand_orte")
-            if isinstance(bo, dict) and ort_id in bo:
-                if rest > 0 and ort_id != hauptlager_id():
-                    bo[hauptlager_id()] = (bo.get(hauptlager_id(), 0) or 0) \
-                        + (bo.pop(ort_id) or 0)
-                else:
-                    bo.pop(ort_id, None)
-        save_artikel(stamm)
-        save_lagerorte([o for o in orte if o["id"] != ort_id])
+        from application.lagerbewegung_service import LagerbewegungService
+        try:
+            LagerbewegungService().lagerort_entfernen(
+                ort_id, umbuchung_erlaubt=rest > 0, benutzer=_aktueller_benutzer())
+        except (ValueError, RuntimeError) as exc:
+            return QMessageBox.warning(self, "Lagerorte", str(exc))
         self.refresh()
         self._extern_refresh()
 
     # --------------------------------------------------- Buchungs-Dialoge
     def _umlagerung_dialog(self):
         """Umlagerung als eigenes Fenster (statt Untertab)."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         dlg = UmlagerungDialog(self)
         dlg.exec()
         self.refresh()
@@ -1190,6 +1333,8 @@ class WarenwirtschaftTab(QWidget):
 
     def _eingang_dialog(self):
         """Wareneingang als eigenes Fenster."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         dlg = WareneingangDialog(self)
         dlg.exec()
         self.refresh()
@@ -1197,6 +1342,8 @@ class WarenwirtschaftTab(QWidget):
 
     def _ausgang_dialog(self):
         """Warenausgang als eigenes Fenster."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         dlg = WarenausgangDialog(self)
         dlg.exec()
         self.refresh()
@@ -1205,6 +1352,8 @@ class WarenwirtschaftTab(QWidget):
     def _lieferschein_dialog(self):
         """Freien Lieferschein erstellen (eigenes Fenster, Lagerort +
         Positionseditor ohne Rabatt-Button)."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ui.lieferung_dialog import LieferungDialog
         dlg = LieferungDialog(self.app, None, self)
         if dlg.exec() == QDialog.Accepted:
@@ -1213,6 +1362,8 @@ class WarenwirtschaftTab(QWidget):
 
     def _ls_verwalten(self):
         """Bestehende Lieferscheine verwalten (eigenes Fenster)."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         dlg = LieferscheinListeDialog(self)
         dlg.exec()
 
@@ -1225,70 +1376,94 @@ class WarenwirtschaftTab(QWidget):
         return art.get("name") if art else None
 
     def _duplizieren_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import ArtikelDuplizierenDialog
         ArtikelDuplizierenDialog(self, self._sel_name()).exec()
         self.refresh()
         self._extern_refresh()
 
     def _preise_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import PreiseDialog
         PreiseDialog(self, self._sel_name()).exec()
         self.refresh()
         self._extern_refresh()
 
     def _korrektur_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import KorrekturDialog
         KorrekturDialog(self, self._sel_name()).exec()
         self.refresh()
         self._extern_refresh()
 
     def _inventur_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import InventurDialog
         InventurDialog(self).exec()
         self.refresh()
         self._extern_refresh()
 
     def _charge_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import ChargeMhdDialog
         ChargeMhdDialog(self, self._sel_name()).exec()
         self.refresh()
         self._extern_refresh()
 
     def _historie_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import HistorieDialog
         HistorieDialog(self, self._sel_name()).exec()
 
     def _bestellung_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import BestellungDialog
         BestellungDialog(self).exec()
         self.refresh()
         self._extern_refresh()
 
     def _bestell_uebersicht_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import BestelluebersichtDialog
         BestelluebersichtDialog(self).exec()
         self.refresh()
         self._extern_refresh()
 
     def _bundle_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import BundleDialog
         BundleDialog(self, self._sel_name()).exec()
         self.refresh()
         self._extern_refresh()
 
     def _ki_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import KiVorschlaegeDialog
         KiVorschlaegeDialog(self).exec()
         self.refresh()
         self._extern_refresh()
 
     def _import_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import ImportDialog
         ImportDialog(self).exec()
         self.refresh()
         self._extern_refresh()
 
     def _export_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ww_ribbon_dialoge import ExportDialog
         ExportDialog(self).exec()
 
@@ -1335,6 +1510,8 @@ class WarenwirtschaftTab(QWidget):
     # ------------------------------------------- Tastatur (Bestandstabelle)
     def _bestand_artikel_laden(self):
         """Enter im Bestand öffnet das Formular in der rechten Split-View."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art = self._sel_artikel(quiet=True)
         if art is not None:
             self._bestand_detail_anzeigen(art)
@@ -1342,6 +1519,8 @@ class WarenwirtschaftTab(QWidget):
     def _bestand_artikel_loeschen(self):
         """Entf auf dem Bestand: Artikel wie in der Artikelverwaltung
         löschen (gleiche Bestätigung, gleicher Undo-Snapshot)."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art = self._sel_artikel(quiet=True)
         if art is None:
             return
@@ -1355,11 +1534,10 @@ class WarenwirtschaftTab(QWidget):
         self.refresh_bestand()
 
     def refresh_bestand(self):
-        selected = self.t_bestand.selectedItems()
-        selected_node = selected[0] if selected else None
-        if selected_node is not None and selected_node.parent() is not None:
-            selected_node = selected_node.parent()
-        selected_name = selected_node.text(0) if selected_node is not None else ""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            from wws.server_inventory_view import render_balances
+            return render_balances(self)
+        gewaehlt = set(self._bestandschluessel())
         q = self.e_search.text().strip().lower()
         orte = load_lagerorte()
         filter_id = self.bestand_loc.currentData() or "all"
@@ -1418,18 +1596,19 @@ class WarenwirtschaftTab(QWidget):
                     c.setFlags(c.flags() & ~Qt.ItemIsEditable)
                     node.addChild(c)
             self.t_bestand.addTopLevelItem(node)
-        # Zeilen-Neuaufbau sonst verliert die rechte Split-View den Artikel.
-        # 'itemSelectionChanged' war absichtlich blockiert, daher hier
-        # gezielt den Detailzustand nachziehen.
-        matches = self.t_bestand.findItems(selected_name, Qt.MatchExactly, 0) if selected_name else []
-        if matches:
-            self.t_bestand.setCurrentItem(matches[0])
+        from PySide6.QtCore import QItemSelectionModel
+        erste = None
+        for i in range(self.t_bestand.topLevelItemCount()):
+            node = self.t_bestand.topLevelItem(i)
+            if auswahlschluessel(node) in gewaehlt:
+                node.setSelected(True)
+                if erste is None:
+                    erste = node
+        if erste is not None:
+            self.t_bestand.setCurrentItem(erste, 0, QItemSelectionModel.NoUpdate)
         self.t_bestand.blockSignals(False)
-        if selected_name:
-            if matches:
-                self._bestand_sel_changed()
-            else:
-                self._bestand_detail_anzeigen(None)
+        if gewaehlt:
+            self._bestand_sel_changed()
         self.lbl_wert.setText(f"Gesamter Lagerwert (EK): {wert_summe:.2f} EUR")
 
     @staticmethod
@@ -1441,6 +1620,8 @@ class WarenwirtschaftTab(QWidget):
     def _bestand_zelle_geaendert(self, item, col):
         """Doppelklick-Edit in Kategorie (6) / Kasse (7): direkt speichern.
         Kindzeilen (Lagerorte) sind nicht editierbar."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art_id = item.data(0, Qt.UserRole)
         if not art_id or col not in (6, 7):
             if col in (0, 6, 7):
@@ -1469,20 +1650,21 @@ class WarenwirtschaftTab(QWidget):
 
         quiet=True: keine Meldung anzeigen (für die Button-Aktivierung).
         """
-        sel = self.t_bestand.selectedItems()
-        node = sel[0] if sel else None
-        if node is not None and node.parent() is not None:
-            node = node.parent()
-        name = node.text(0) if node is not None else ""
-        artikel_id = node.data(0, Qt.UserRole) if node is not None else None
-        art = next((a for a in load_artikel()
-                    if (artikel_id and a.get("id") == artikel_id)
-                    or a.get("name") == name), None)
+        auswahl = self._bestandschluessel()
+        art = None
+        if len(auswahl) == 1:
+            from wws.massenaktionen import artikel_auswahl
+            try:
+                art = artikel_auswahl(load_artikel(), auswahl)[0]
+            except ValueError:
+                pass
         if art is None and not quiet:
-            QMessageBox.information(self, "Hinweis", "Bitte Artikel auswählen.")
+            QMessageBox.information(self, "Hinweis", "Bitte genau einen Artikel auswählen.")
         return art
 
     def _set_min(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art = self._sel_artikel()
         if not art:
             return False
@@ -1528,6 +1710,8 @@ class WarenwirtschaftTab(QWidget):
         self.refresh_bestand()
 
     def _etikett_drucken(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art = self._sel_artikel()
         if not art:
             return False
@@ -1555,6 +1739,8 @@ class WarenwirtschaftTab(QWidget):
 
     def _artikel_foto(self):
         """Artikelfoto wählen/entfernen (Anzeige an der Kasse)."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art = self._sel_artikel()
         if not art:
             return False
@@ -1644,6 +1830,8 @@ class WarenwirtschaftTab(QWidget):
     def _artikel_speichern_stamm(self, neu):
         """Artikel-Datensatz in den Stamm schreiben (neu oder per ID
         ersetzt) und alles aktualisieren."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         stamm = load_artikel()
         for i, a in enumerate(stamm):
             if a.get("id") == neu.get("id"):
@@ -1659,6 +1847,8 @@ class WarenwirtschaftTab(QWidget):
 
     def _artikel_neu(self):
         """Neuen Artikel mit allen Eigenschaften anlegen (Dialog)."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         dlg = ArtikelDialog(self)
         if dlg.exec() != QDialog.Accepted or not dlg.result_artikel:
             return False
@@ -1670,10 +1860,14 @@ class WarenwirtschaftTab(QWidget):
         return True
 
     def _artikel_neu_dialog(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         self._artikel_neu()
 
     def _artikel_bearbeiten_dialog(self):
         """Gewählten Artikel bearbeiten (Band-Knopf 'Artikel bearbeiten')."""
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         art = self._sel_artikel()
         if not art:
             return False
@@ -1688,9 +1882,12 @@ class WarenwirtschaftTab(QWidget):
     # ------------------------------------------------------------ Reports
     def _build_reports(self):
         w = QWidget(); v = QVBoxLayout(w)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v)
         row = QHBoxLayout()
         row.addWidget(QLabel("Zeitraum:"))
         self.rep_periode = QComboBox()
+        self.rep_periode.setProperty("glasSuchfeld", True)
         self.rep_periode.addItems(["Gesamt", "Heute", "Letzte 7 Tage",
                                    "Dieser Monat", "Dieses Jahr"])
         self.rep_periode.currentIndexChanged.connect(self.refresh_reports)
@@ -1888,6 +2085,8 @@ class WarenwirtschaftTab(QWidget):
         self._rep_combo_fuellen()
 
     def refresh_reports(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ui.collection_snapshot import geladene_liste
         journal_alle = geladene_liste(self, '_wws_journal_snapshot',
                                      _S.WWS_PATH, load_journal)
@@ -1944,11 +2143,16 @@ class WarenwirtschaftTab(QWidget):
     # ---------------------------------------------------------- Journal
     def _build_journal(self):
         w = QWidget(); v = QVBoxLayout(w)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        w.setProperty("wwsListenSeite", True)
+        w.setAttribute(Qt.WA_StyledBackground, True)
+        tabellen_seitenrand(v)
 
         # ---- Filterzeile: Typ, Artikel, Benutzer, Zeitraum ----
         frow = QHBoxLayout()
         frow.addWidget(QLabel("Typ:"))
         self.jf_typ = QComboBox()
+        self.jf_typ.setProperty("glasSuchfeld", True)
         self.jf_typ.addItem("Alle")
         self.jf_typ.setMinimumWidth(190)
         self.jf_typ.currentIndexChanged.connect(self.refresh_journal)
@@ -1956,6 +2160,7 @@ class WarenwirtschaftTab(QWidget):
         frow.addSpacing(10)
         frow.addWidget(QLabel("Artikel:"))
         self.jf_artikel = QLineEdit()
+        self.jf_artikel.setProperty("glasSuchfeld", True)
         self.jf_artikel.setPlaceholderText("enthält …")
         self.jf_artikel.setClearButtonEnabled(True)
         self.jf_artikel.setMinimumWidth(140)
@@ -1964,6 +2169,7 @@ class WarenwirtschaftTab(QWidget):
         frow.addSpacing(10)
         frow.addWidget(QLabel("Benutzer:"))
         self.jf_benutzer = QLineEdit()
+        self.jf_benutzer.setProperty("glasSuchfeld", True)
         self.jf_benutzer.setPlaceholderText("enthält …")
         self.jf_benutzer.setClearButtonEnabled(True)
         self.jf_benutzer.setMinimumWidth(110)
@@ -1972,12 +2178,14 @@ class WarenwirtschaftTab(QWidget):
         frow.addSpacing(10)
         frow.addWidget(QLabel("Von:"))
         self.jf_von = QLineEdit()
+        self.jf_von.setProperty("glasSuchfeld", True)
         self.jf_von.setPlaceholderText("TT.MM.JJJJ")
         self.jf_von.setFixedWidth(95)
         self.jf_von.textChanged.connect(self.refresh_journal)
         frow.addWidget(self.jf_von)
         frow.addWidget(QLabel("Bis:"))
         self.jf_bis = QLineEdit()
+        self.jf_bis.setProperty("glasSuchfeld", True)
         self.jf_bis.setPlaceholderText("TT.MM.JJJJ")
         self.jf_bis.setFixedWidth(95)
         self.jf_bis.textChanged.connect(self.refresh_journal)
@@ -2000,6 +2208,7 @@ class WarenwirtschaftTab(QWidget):
         self.t_journal = self._journal_tree(
             ["Zeit", "Typ", "Artikel", "Lagerort", "Menge", "Wert",
              "Benutzer"])
+        self.t_journal.setProperty("wwsListenTabelle", True)
         v.addWidget(self.t_journal, 1)
         self.sub.addTab(w, "Lagerjournal")
 
@@ -2085,6 +2294,11 @@ class WarenwirtschaftTab(QWidget):
             self.panel_lieferanten.refresh()
 
     def refresh(self):
+        if self._server_supplier_source is not None:
+            if self.artikel_tab is not None:self.artikel_tab.refresh()
+            self.panel_lieferanten.refresh()
+            if self._server_inventory_source is not None:self.refresh_server_inventory()
+            return
         self._fill_loc_combo()
         self.refresh_bestand()
         self._refresh_loc_list()
@@ -2092,7 +2306,13 @@ class WarenwirtschaftTab(QWidget):
         self.refresh_journal()
 
     def _refresh_loc_list(self):
+        if getattr(self, "_server_inventory_source", None) is not None:
+            from wws.server_inventory_view import render_sites
+            return render_sites(self)
         """Lagerorte-Tab: Liste füllen (Auswahl möglichst erhalten)."""
+        if self.lagerort_edit_mode.is_dirty():
+            return
+        suchtext = self._loc_filter.strip().casefold()
         sel_id = None
         sel = self.t_locs.selectedItems()
         if sel:
@@ -2100,6 +2320,9 @@ class WarenwirtschaftTab(QWidget):
         self.t_locs.setSortingEnabled(False)
         self.t_locs.clear()
         for o in load_lagerorte():
+            if suchtext and suchtext not in " ".join(
+                    str(o.get(feld) or "") for feld in ("name", "typ", "ort", "plz")).casefold():
+                continue
             if not o.get("aktiv", True):
                 status = "Inaktiv"
             elif o.get("typ") == "Verkauf" or o.get("verkauf"):
@@ -2118,6 +2341,8 @@ class WarenwirtschaftTab(QWidget):
 
     def refresh_journal(self):
         # Typ-Combo aktualisieren (alle vorkommenden Typen), Auswahl halten
+        if getattr(self, "_server_inventory_source", None) is not None:
+            return False  # Keine lokale Aktion aus dem Lagerpilot.
         from ui.collection_snapshot import geladene_liste
         alle = geladene_liste(self, '_wws_journal_snapshot',
                              _S.WWS_PATH, load_journal)

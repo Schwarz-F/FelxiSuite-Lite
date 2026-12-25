@@ -9,9 +9,15 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import re
 
-from core.reiseoptionen import hotel_ids
+from integrations.reportlab_designer.vendor.word_bindings import druckbare_hotel_ids
 
-_PRICE = re.compile(r"(?:EUR|USD|GBP|CHF|€|£|\$)?\s*([0-9]+(?:[., ][0-9]{3})*(?:[.,][0-9]{1,2})?)\s*(EUR|USD|GBP|CHF|€|£|\$)?", re.I)
+_PRICE = re.compile(
+    r"(?P<before>[A-Z]{3}|€|£|\$)?\s*"
+    r"(?P<number>(?:[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]{1,2})?"
+    r"|[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?"
+    r"|[0-9]{1,3}(?: [0-9]{3})+(?:[.,][0-9]{1,2})?"
+    r"|[0-9]+(?:[.,][0-9]{1,2})?))"
+    r"\s*(?P<after>[A-Z]{3}|€|£|\$)?", re.I)
 _CURRENCIES = {'€': 'EUR', '£': 'GBP', '$': 'USD'}
 
 
@@ -19,7 +25,7 @@ def _date(value):
     value = str(value or '').strip()
     for fmt in ('%Y-%m-%d', '%d.%m.%Y'):
         try:
-            return datetime.strptime(value[:10], fmt).date()
+            return datetime.strptime(value, fmt).date()
         except ValueError:
             continue
     return None
@@ -30,35 +36,60 @@ def _display_date(value):
     return parsed.strftime('%d.%m.%Y') if parsed else str(value or '').strip()
 
 
-def _money(value, currency=''):
-    """Return display text and numeric value for explicit monetary input."""
-    raw = str(value or '').strip()
-    if not raw:
-        return '', None
-    matches = list(_PRICE.finditer(raw))
-    if not matches:
-        return raw[:65], None
-    match = next((m for m in matches if m.group(2) or any(symbol in raw[:m.end()] for symbol in ('€','£','$'))), matches[0])
-    number = match.group(1).replace(' ', '')
+def _hotel_nights(arrival, departure, manual):
+    """A complete invalid or zero-length date range cannot use stale nights."""
+    begin, end = _date(arrival), _date(departure)
+    if arrival and not begin or departure and not end:
+        return None, None
+    if begin and end:
+        days = (end - begin).days
+        return (days, days) if 0 < days < 366 else (None, None)
+    raw = str(manual if manual is not None else '').strip()
+    return None, int(raw) if re.fullmatch(r'[0-9]{1,3}', raw) and 0 < int(raw) < 366 else None
+
+
+def _parse_money(value, currency=''):
+    """Only a complete nonnegative money amount may supply arithmetic."""
+    raw = str(value if value is not None else '').strip().replace('\u00a0', ' ').replace('\u202f', ' ')
+    match = _PRICE.fullmatch(raw)
+    if not match:
+        return None
+    before = _CURRENCIES.get(match['before'], (match['before'] or '').upper())
+    after = _CURRENCIES.get(match['after'], (match['after'] or '').upper())
+    if before and after and before != after:
+        return None
+    unit = before or after or str(currency or 'EUR').strip().upper()
+    number = match['number'].replace(' ', '')
     if ',' in number and '.' in number:
         if number.rfind(',') > number.rfind('.'):
             number = number.replace('.', '').replace(',', '.')
         else:
             number = number.replace(',', '')
     elif ',' in number:
-        groups = number.split(',')
-        number = number.replace(',', '') if len(groups[-1]) == 3 else number.replace(',', '.')
-    elif '.' in number:
-        groups = number.split('.')
-        if len(groups) > 2 or len(groups[-1]) == 3:
-            number = number.replace('.', '')
+        number = number.replace(',', '') if len(number.split(',')[-1]) == 3 else number.replace(',', '.')
+    elif '.' in number and len(number.split('.')[-1]) == 3:
+        number = number.replace('.', '')
     try:
+        # Keep arithmetic inside the useful numeric range of this form.
         amount = Decimal(number)
+        if amount > Decimal('999999999999.99'):
+            return None
     except InvalidOperation:
-        return raw[:65], None
-    token = (match.group(2) or '').upper() or next((s for s in ('€','£','$') if s in raw), '')
-    token = _CURRENCIES.get(token, token) or str(currency or 'EUR').strip().upper()
-    return f'{amount:,.2f}'.replace(',', 'X').replace('.', ',').replace('X', '.') + f' {token}', amount
+        return None
+    return amount, unit
+
+
+def _format_money(amount, currency):
+    return f'{amount:,.2f}'.replace(',', 'X').replace('.', ',').replace('X', '.') + f' {currency}'
+
+
+def _money(value, currency=''):
+    """Preserve ambiguous source text instead of inventing a numeric amount."""
+    parsed = _parse_money(value, currency)
+    if parsed is None:
+        return str(value if value is not None else '').strip()[:65], None
+    amount, unit = parsed
+    return _format_money(amount, unit), amount
 
 
 def _true(value):
@@ -71,23 +102,15 @@ def hotelangebote(values):
     result = []
     global_from = values.get('reise.beginn') or ''
     global_to = values.get('reise.ende') or ''
-    for number, ident in enumerate(hotel_ids(values, include_empty=True), 1):
+    for number, ident in enumerate(druckbare_hotel_ids(values), 1):
         prefix = f'hotel{ident}.'
         def get(key):
             return values.get(prefix+key, '')
         name = str(get('name') or '').strip()
         link = str(get('link') or '').strip()
-        if not (name or link or get('angebot') or get('gesamtpreis') or get('preis_pro_nacht') or get('preis_wert')):
-            continue
         arrival = get('anreise') or global_from
         departure = get('abreise') or global_to
-        begin, end = _date(arrival), _date(departure)
-        days = (end-begin).days if begin and end and end > begin else None
-        nights = days if days is not None else None
-        if nights is None:
-            raw_nights = str(get('naechte') or '').strip()
-            if raw_nights.isdecimal() and 0 < int(raw_nights) < 366:
-                nights = int(raw_nights)
+        _, nights = _hotel_nights(arrival, departure, get('naechte'))
         currency = str(get('waehrung') or 'EUR').strip().upper()
         nightly, nightly_number = _money(get('preis_pro_nacht'), currency)
         total, total_number = _money(get('gesamtpreis'), currency)
@@ -97,6 +120,10 @@ def hotelangebote(values):
         compact_type = str(get('preis_typ') or '').strip()
         basis = compact_type or str(get('preisbasis') or '').strip()
         if compact_price and compact_type:
+            # The compact price is the currently selected basis. Old imported
+            # price fields may remain stored, but must not supersede it.
+            total = nightly = person_price = reference_price = ''
+            total_number = nightly_number = None
             if compact_type == 'Gesamtpreis':
                 total = compact_price
                 total_number = _money(get('preis_wert'), currency)[1]
@@ -108,7 +135,7 @@ def hotelangebote(values):
             elif compact_type == 'Referenzpreis':
                 reference_price = compact_price
         # A legacy per-person/reference estimate is not a full-stay quote.
-        if not total and get('angebot'):
+        if not total and not compact_price and get('angebot'):
             legacy = str(get('angebot'))
             for line in legacy.splitlines():
                 if re.search(r'\b(?:gesamtpreis|gesamt\s*:|total\s*:|preis\s+für\s+\d+\s+nächte)\b', line, re.I):
@@ -121,6 +148,8 @@ def hotelangebote(values):
             if total and not str(get('gesamtpreis') or '').strip():
                 total, total_number = '', None
         badges=[]
+        if _true(get('empfehlung')):
+            badges.append('Empfehlung')
         meal = str(get('verpflegung') or '').strip()
         if meal and meal != 'Ohne Verpflegung':
             badges.append(meal)
@@ -140,7 +169,9 @@ def hotelangebote(values):
         # This is explicitly a *calculated* amount, not a supplier-provided rate.
         calculated = ''
         if total_number is not None and nights:
-            calculated, _ = _money(str((total_number / nights).quantize(Decimal('0.01'))), currency)
+            parsed_total = _parse_money(total, currency)
+            if parsed_total is not None:
+                calculated = _format_money(total_number / nights, parsed_total[1])
         legacy_quote = ''
         raw_old = str(get('angebot') or '').strip()
         if (not total and not nightly and raw_old and len(raw_old) < 180
@@ -161,6 +192,7 @@ def hotelangebote(values):
             'nachtpreis_berechnet': calculated, 'waehrung': currency,
             'preisbasis': basis, 'preis_status': str(get('preis_status') or 'Unverifiziert').strip(),
             'steuern_gebuehren': str(get('steuern_gebuehren') or '').strip(),
+            'stornierbar_bis': _display_date(get('stornierbar_bis')) if _date(get('stornierbar_bis')) else '',
             'verfuegbarkeit': str(get('verfuegbarkeit') or '').strip(),
             'kurzbeschreibung': str(get('kurzbeschreibung') or get('details') or '').strip()[:650],
             'notiz': str(get('vergleich_notiz') or '').strip()[:400],

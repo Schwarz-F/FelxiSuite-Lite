@@ -19,7 +19,7 @@ def _datenquelle(ziel):
     if ziel == 'firmen':
         return storage.load_profiles, storage.save_profiles
     if ziel == 'lieferanten':
-        return storage.load_lieferanten, storage.save_lieferanten
+        return storage.load_eigene_lieferanten, storage.save_lieferanten
     if ziel == 'personal':
         from core.payroll import daten
         return daten.load_mitarbeiter, daten.save_mitarbeiter

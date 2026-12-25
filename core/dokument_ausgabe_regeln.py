@@ -47,3 +47,12 @@ def format_vorwahlen():
         # nicht unbenutzbar machen; Altformate bleiben erreichbar.
         pass
     return result
+
+
+def original_pdf_erlaubt(record):
+    """Native Original-PDFs gehören nur zu regulären A4-Belegen."""
+    record = record or {}
+    typ = str(record.get("typ") or "").casefold()
+    return not (record.get("kasse") or record.get("bon_only")
+                or typ.startswith(("kasse","tse"))
+                or typ in ("z-bon","z-bericht","kassenabschluss","kassenstorno","kassenrechnung"))

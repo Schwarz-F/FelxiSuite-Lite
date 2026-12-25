@@ -115,6 +115,8 @@ def _profilwurzeln(pfade, root, work):
 
 def erstellen(work, root, plan, report):
     programmpfade = set(plan["files"])
+    retired = dict(plan.get("retire_selected", {}))
+    programmpfade.update(retired)
     # Diese beiden Stammdateien kann die Startbestätigung aus einem
     # kompatiblen ZIP nachziehen, obwohl sie dort einen anderen Pfad haben.
     if "core/release_payload/README.md" in programmpfade:
@@ -150,7 +152,7 @@ def erstellen(work, root, plan, report):
                 (ziel / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(quelle / name, ziel / name)
         report("Datenprofil sichern", nummer, len(profile), str(quelle))
-    bestand = {"programm": programm, "programmbestand": programmbestand, "profile": profile}
+    bestand = {"programm": programm, "programmbestand": programmbestand, "profile": profile, "retired": retired}
     atomar_schreiben(work / "rollback.json", json.dumps(bestand).encode("utf-8"))
     return bestand
 
@@ -160,7 +162,12 @@ def wiederherstellen(work, root, bestand, report):
     for name in bestand["programm"]:
         try:
             ziel = sichere_datei(root, name)
-            if name in bestand["programmbestand"]:
+            if name in bestand.get("retired", {}):
+                # If an untouched or externally modified historical file
+                # is still present, never overwrite it during rollback.
+                if not ziel.exists() and name in bestand["programmbestand"]:
+                    atomar_kopieren(work / "backup" / name, ziel)
+            elif name in bestand["programmbestand"]:
                 atomar_kopieren(work / "backup" / name, ziel)
             else:
                 ziel.unlink(missing_ok=True)

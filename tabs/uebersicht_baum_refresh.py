@@ -12,7 +12,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 
 from core.doktypen import ist_intern, dokumenttypen_lesesnapshot
+from core.vertragstypen import alt_auftragsarten_lesesnapshot
 from core.firmen_snapshot import beleg_unternehmen
+from core.beleg_hierarchie import firmenindex, gleiche_firma
 from core.beleg_regeln import ist_finanzbeleg, anzeigebetrag
 from ui.beleg_auswahl_index import BelegAuswahlIndex
 from ui.belegbaum_refresh_guard import baum_gebuendelt as _baum_gebuendelt
@@ -20,6 +22,7 @@ from ui.belegbaum_signatur import baum_signatur
 from ui.belegbaum_update_plan import geaenderte_zeilen
 from ui.belegbaum_struktur_plan import struktur_delta
 from ui.belegbaum_hierarchie import baum_planen
+from ui.belegbaum_auswahl import zeilenschluessel
 from ui.belegbaum_zustand import zustand_sichern, zustand_wiederherstellen
 
 
@@ -29,19 +32,23 @@ def _rechnungen_pro_bestellung(records, nummern=None):
         referenz = rec.get("bestellnr")
         if (referenz
                 and rec.get("typ") in ("Rechnung", "Anforderung")
-                and rec.get("status") != "storniert"
+                and rec.get("status") not in ("storniert","abgebrochen","entwurf")
+                and not rec.get("entwurf") and not rec.get("historische_fassung")
                 and (nummern is None or referenz in nummern)):
             rechnungen.setdefault(referenz, []).append(rec)
     return rechnungen
 
 
-def _bestellstatus(bestellung, rechnungen):
+def _bestellstatus(bestellung, rechnungen, index=None):
     status = bestellung.get("status")
     if status in ("storniert", "abgebrochen"):
         return status
     if bestellung.get("entwurf"):
         return "entwurf"
-    if rechnungen and all(rec["status"] == "bezahlt" for rec in rechnungen):
+    if index is None:
+        index = firmenindex()
+    rechnungen = [r for r in rechnungen if gleiche_firma(bestellung,r,index)]
+    if rechnungen and all(rec.get("status") == "bezahlt" for rec in rechnungen):
         return "bezahlt"
     return "offen"
 
@@ -68,6 +75,10 @@ class UebersichtBaumRefresh:
 
     def refresh_bei_aktivierung(self):
         """Beim Wiederöffnen nur aktualisieren, wenn Daten verändert wurden."""
+        if getattr(self, "_server_draft_source", None) is not None:
+            self.refresh()
+            return True
+        getattr(self, "reise_hinweise_aktualisieren", lambda: None)()
         signatur = None
         if (getattr(self, "_hatte_refresh", False)
                 and not getattr(self, "_beleg_refresh_ausstehend", False)):
@@ -75,6 +86,7 @@ class UebersichtBaumRefresh:
             if signatur == getattr(self, "_letzte_aktivierungs_signatur", None):
                 self.aktionsleiste.setVisible(not bool(
                     getattr(self.app, "_ribbon_aktions_versteckt", lambda: False)()))
+                getattr(self, "_vertragsdetail_aktualisieren", lambda **_: None)()
                 return False
         if signatur is None:
             self.refresh()
@@ -91,6 +103,8 @@ class UebersichtBaumRefresh:
 
 
     def refresh(self, *_, aktuelle_signatur=None, zahlung_ids=()):
+        if getattr(self, "_server_draft_source", None) is not None:
+            return self._refresh_server_drafts()
         # Andere Aktionen (Status, Firmenwechsel, Speichern) aktualisieren
         # sofort und machen eine ausstehende Suchaktualisierung überflüssig.
         timer = getattr(self, '_such_timer', None)
@@ -99,7 +113,7 @@ class UebersichtBaumRefresh:
         # Ein einzelner Neuaufbau rendert oft tausende Eintraege. Ohne
         # Lesesnapshot wuerde jeder Betrag und jede Richtungspruefung die
         # gesamte Dokumenttyp-Registry erneut kopieren/aus SQLite laden.
-        with dokumenttypen_lesesnapshot():
+        with dokumenttypen_lesesnapshot(), alt_auftragsarten_lesesnapshot():
             # Der bisherige Vollrefresh normalisiert alle Finanzbelege vor
             # dem Anzeigen. Auch beim Teilrefresh muss das zuerst geschehen,
             # damit keine noch unnormalisierten Werte gezeigt werden.
@@ -122,10 +136,13 @@ class UebersichtBaumRefresh:
                     and self.group_combo.currentText() == "Keine"
                     and self.e_status.currentText() == "Alle"):
                 signatur = self._aktivierungs_signatur()
-            if self._versuche_zeilen_refresh(aktuelle_signatur=signatur, zahlung_ids=zahlung_ids):
+            if not getattr(self, "im_vertragsbereich", lambda: False)() and not getattr(
+                    self, "_vertragszeilen", {}) and self._versuche_zeilen_refresh(
+                        aktuelle_signatur=signatur, zahlung_ids=zahlung_ids):
                 self._beleg_refresh_ausstehend = False
                 return
-            if self._versuche_struktur_refresh(aktuelle_signatur=signatur):
+            if not getattr(self, "im_vertragsbereich", lambda: False)() and not getattr(
+                    self, "_vertragszeilen", {}) and self._versuche_struktur_refresh(aktuelle_signatur=signatur):
                 self._beleg_refresh_ausstehend = False
                 return
             result = self._refresh_mit_snapshot()
@@ -190,6 +207,7 @@ class UebersichtBaumRefresh:
                          and belege[rid].get("typ") in ("Rechnung", "Anforderung")}
         if bestellnummern:
             rechnungen = _rechnungen_pro_bestellung(records, bestellnummern)
+            index = firmenindex()
             signatur_zeilen = list(aktuelle_signatur[2])
             bestellungen = []
             for pos, best in enumerate(records):
@@ -198,7 +216,7 @@ class UebersichtBaumRefresh:
                 if (best.get("typ") != "Bestellung" or nummer not in bestellnummern
                         or rid not in self._knoten_nach_id):
                     continue
-                status = _bestellstatus(best, rechnungen.get(nummer, ()))
+                status = _bestellstatus(best, rechnungen.get(nummer, ()), index)
                 if status != best.get("status"):
                     best["status"] = status
                     belege[rid] = best
@@ -299,6 +317,8 @@ class UebersichtBaumRefresh:
         zu_erganzen = []
         for identifier in delta.hinzugefuegt:
             record = belege[identifier]
+            if record.get("typ") in ("Reiseplanung", "Reisevertrag") or record.get("vertragsbezug"):
+                return False
             if not self._matches(record, "", firma_filter, "Alle",
                                  getrennt=getrennt):
                 continue
@@ -344,16 +364,17 @@ class UebersichtBaumRefresh:
             if nr := r.get("rechnungsnummer"):
                 nach_nummer.setdefault(nr, []).append(r)
         zuordnung = {}
+        index = firmenindex()
         for r in records:
             if r.get("typ") not in ("Rechnungskorrektur", "Änderungsrechnung"):
                 continue
             mutter = nach_id.get(r.get("aenderung_fuer_id"))
-            if mutter is None:
-                kandidaten = nach_nummer.get(r.get("aenderung_fuer"), [])
-                if len(kandidaten) > 1:
-                    firma = self._beleg_profil(r) or beleg_unternehmen(r)
-                    kandidaten = [k for k in kandidaten
-                                  if (self._beleg_profil(k) or beleg_unternehmen(k)) == firma]
+            if mutter is not None:
+                if not gleiche_firma(r,mutter,index):
+                    continue
+            else:
+                kandidaten = [k for k in nach_nummer.get(r.get("aenderung_fuer"), [])
+                              if gleiche_firma(r,k,index)]
                 mutter = kandidaten[0] if len(kandidaten) == 1 else None
             if mutter is not None:
                 zuordnung[id(r)] = mutter
@@ -393,8 +414,17 @@ class UebersichtBaumRefresh:
                 return self._matches(record, suche, firma_filter, status_filter,
                                      getrennt=getrennt)
 
+            vertragsknoten = getattr(self, "_vertragszeilen_laden", lambda *_: ())(
+                q, firma_filter, status_filter)
             visible = [r for r in app.belege_records
                        if id(r) not in korrektur_rechnungen and passt(r, q)]
+            # Bei getrennter Belegansicht oder einer Suche den passenden
+            # sichtbaren Vertragsvorgang mit seiner echten Planungszeile zeigen.
+            kontextplanungen = getattr(self, "_vertragsbaum_planungskontext", lambda *_: ())
+            sichtbare_ids = {id(r) for r in visible}
+            visible.extend(r for r in kontextplanungen(vertragsknoten)
+                           if id(r) not in sichtbare_ids and self._matches(
+                               r, "", firma_filter, status_filter, getrennt=False))
             sichtbare_rechnungen = {id(r) for r in visible}
             sichtbar_durch_korrektur = set()
             korrekturen = []
@@ -422,8 +452,9 @@ class UebersichtBaumRefresh:
             bestellungen = [r for r in visible if r.get("typ") == "Bestellung"]
             if bestellungen:
                 rechnungen = _rechnungen_pro_bestellung(app.belege_records)
+                index = firmenindex()
                 for best in bestellungen:
-                    best["status"] = _bestellstatus(best, rechnungen.get(best.get("rechnungsnummer"), ()))
+                    best["status"] = _bestellstatus(best, rechnungen.get(best.get("rechnungsnummer"), ()), index)
 
             # Hierarchieberechnung und Qt-Darstellung sind getrennt. Dadurch
             # lassen sich Belegbeziehungen künftig auch in einem
@@ -471,6 +502,14 @@ class UebersichtBaumRefresh:
                     group_nodes[key] = n
                 return group_nodes[key]
 
+            beziehungen = getattr(self, "_vertragsbaum_beziehungen", lambda *_: ({}, {}))
+            planung_eltern, vertrag_eltern = beziehungen(entries, vertragsknoten)
+            such_weiter_ausklappen = {
+                schluessel
+                for parent in (*planung_eltern.values(), *vertrag_eltern.values())
+                if (schluessel := zeilenschluessel(parent, Qt.UserRole)) is not None
+            } if q else set()
+
             for eintrag, node in entries:
                 parent = node_by_obj.get(eintrag.parent_objekt)
                 if eintrag.art == "wawi":
@@ -486,6 +525,8 @@ class UebersichtBaumRefresh:
                     node.setData(0, Qt.UserRole + 3, ls.get("nummer", ""))
                     for c in range(12):
                         node.setForeground(c, QColor("#6f9fd8"))
+                if parent is None and eintrag.art == "beleg":
+                    parent = planung_eltern.get(id(node)) or vertrag_eltern.get(id(node))
                 if parent is not None:
                     parent.addChild(node)
                 elif eintrag.gruppe is not None:
@@ -493,15 +534,24 @@ class UebersichtBaumRefresh:
                 else:
                     self.tree.addTopLevelItem(node)
 
+            for node in vertragsknoten:
+                if (parent := planung_eltern.get(id(node))) is not None:
+                    parent.addChild(node)
+                    continue
+                gruppe = node.text(2 if mode == "Empfänger" else 1) if mode in ("Empfänger", "Typ") else ""
+                if mode in ("Empfänger", "Typ"):
+                    gnode(gruppe or "Ohne Empfänger").addChild(node)
+                else:
+                    self.tree.addTopLevelItem(node)
             for key, n in group_nodes.items():
                 n.setText(0, f"{key} ({n.childCount()})")
 
         zustand_wiederherstellen(
             self.tree, vorheriger_zustand,
-            extra_ausgeklappt=korrektur_ausklappen,
+            extra_ausgeklappt=korrektur_ausklappen | such_weiter_ausklappen,
         )
-        self.lbl_offen.setText(
-            f"Saldo: {offen:.2f} EUR")
+        self.lbl_offen.setText(f"Saldo: {offen:.2f} EUR")
+        getattr(self, "_vertragsdetail_aktualisieren", lambda **_: None)(nach_refresh=True)
         self._update_buttons()
         # Nach dem vollständigen Baum-Neuaufbau ist die Signatur gültig;
         # spätere Tabwechsel dürfen die unveränderte Ansicht wiederverwenden.

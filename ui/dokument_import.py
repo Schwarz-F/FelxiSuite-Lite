@@ -134,6 +134,8 @@ class DokumentImportDialog(DokumentEditor):
                 record["datum"] = self.import_datum.text()
             if self.import_faellig.text():
                 record["faellig"] = self.import_faellig.text()
+            elif self.import_datum.text():
+                record["faellig"] = self._faelligkeitsdatum(self.cfg,self.import_datum.text())
         return record
 
     def _original_laden(self, pfad):

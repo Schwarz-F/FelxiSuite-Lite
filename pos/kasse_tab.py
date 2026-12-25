@@ -16,7 +16,7 @@ import importlib
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QSize, QByteArray, QRect, QRectF, QTimer
-from PySide6.QtGui import (QFont, QColor, QPixmap, QPainter, QPainterPath)
+from PySide6.QtGui import (QFont, QFontMetrics, QColor, QPixmap, QPainter, QPainterPath)
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QComboBox, QCheckBox, QGroupBox, QTableWidget,
@@ -28,14 +28,15 @@ from core.storage import (_load,
                           _save, load_kasse_state, save_kasse_state,
                           load_gruppen, save_gruppen, next_bon_nr)
 from core import storage as _S
-from core.berechnung import brutto_summe, gruppen_summe
+from core.berechnung import brutto_summe, compute_tax_breakdown, gruppen_summe, nachlass_positionen
 from pos.kassenbuch import kassenbuch_eintrag, TSESimulation
 from pos.terminal import lade_terminals, KartenzahlungDialog
 from pos.dialoge import (BarzahlungDialog, TrinkgeldDialog, SplitZahlungDialog,
                          GruppenAuswahlDialog, TerminalAuswahlDialog,
                          ABRECHNUNGS_OPTIONEN)
 from pos.shortcuts import ShortcutManager
-from pos.steuer_modus import steuerfelder, modus_anwenden, artikelpreis
+from pos.steuer_modus import steuerfelder, modus_anwenden, artikelpreis, variabel
+from pos.rabatt_verteilung import neu_verteilen as _rabatte_verteilen
 from application.lagerbewegung_service import LagerbewegungService
 from application.gutschein_service import GutscheinService
 from application.kassenbuch_service import KassenBuchungsService
@@ -47,24 +48,12 @@ from application.sammelgruppen_service import SammelgruppenService
 from pos.kategorien_layout import kategorie_breite
 from ui.adaptive_master_detail import splitter_ausrichtung_anpassen
 
-# Kategorie-Tabs über den Produktkacheln (Segmented-Look wie in der Wawi)
-CAT_QSS = (
-    "QTabBar { background: #2d2d2d; border: 1px solid #3c3c3c;"
-    " border-radius: 8px; }"
-    "QTabBar::tab { background: transparent; color: #8a8a8a;"
-    " padding: 7px 16px; margin: 3px; border-radius: 6px;"
-    " font-weight: 500; border: none; }"
-    "QTabBar::tab:selected { background: #217346; color: #ffffff;"
-    " font-weight: 600; border: none; }"
-    "QTabBar::tab:hover:!selected { color: #d4d4d4; border: none; }"
-    # Scroll-Pfeile (viele Kategorien): bewusst flach OHNE Rahmen -
-    # die globale QToolButton-Regel zeichnet sonst helle Kaestchen
-    # in die Leiste.
-    "QTabBar QToolButton { background: transparent; border: none;"
-    " border-radius: 6px; margin: 2px; width: 20px; height: 20px; }"
-    "QTabBar QToolButton:hover { background: #3a3a3b; border: none; }"
-    "QTabBar QToolButton:pressed { background: #454546; border: none; }"
-)
+
+class _KassenoptionCheckbox(QCheckBox):
+    """Der ganze Optionsstreifen ist als Touch-Ziel nutzbar."""
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
 
 
 class _ProduktFilterleiste(QWidget):
@@ -248,6 +237,7 @@ class KasseTab(QWidget):
         self._artikel_ansicht_bereit = False
         self.terminals = lade_terminals()   # echte SumUp-Reader + Simulation
         self.cart = []
+        self._letzter_mailbeleg = None
         self._verzehrmodus = "inhaus"
         self.active_group_id = None
         self.state = load_kasse_state()
@@ -322,7 +312,7 @@ class KasseTab(QWidget):
         self.cat_bar.setFixedHeight(40)
         self.cat_bar.setMinimumWidth(0)
         self.cat_bar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.cat_bar.setStyleSheet(CAT_QSS)
+        self.cat_bar.setObjectName("posKategorieLeiste")
         self.cat_bar.addTab("Alle")
         self.cat_bar.currentChanged.connect(lambda *_: self._refresh_produkte_spaeter())
         self.verzehrgruppe = QWidget(self.produkt_filterleiste)
@@ -331,8 +321,16 @@ class KasseTab(QWidget):
         verzehr.setSpacing(6)
         self.b_inhaus = QPushButton("In-Haus (19 %)")
         self.b_ausserhaus = QPushButton("Außer-Haus (7 %)")
-        for button in (self.b_inhaus, self.b_ausserhaus):
+        schalter = (self.b_inhaus, self.b_ausserhaus)
+        breite = max(button.sizeHint().width() for button in schalter)
+        for button in schalter:
+            fett = QFont(button.font())
+            fett.setBold(True)
+            breite = max(breite, QFontMetrics(fett).horizontalAdvance(button.text()) + 34)
+        for button in schalter:
+            button.setFixedWidth(breite)
             button.setCheckable(True)
+            button.setProperty("posVerzehr", True)
             button.setFixedHeight(36)
             button.setToolTip(
                 "Nur verzehrortsabhängig besteuerte Speisen wechseln den MwSt.-Satz.")
@@ -343,6 +341,8 @@ class KasseTab(QWidget):
         left.addWidget(self.produkt_filterleiste, 0)
         self._verzehr_buttons_aktualisieren()
         scroll = QScrollArea()
+        scroll.setObjectName("posProduktScroll")
+        scroll.setProperty("glasScrollInhalt", True)
         scroll.setWidgetResizable(True)
         self.grid_host = QWidget()
         self.grid = QGridLayout(self.grid_host)
@@ -354,6 +354,7 @@ class KasseTab(QWidget):
         srow = QHBoxLayout()
         srow.addWidget(QLabel("Suchen:"))
         self.e_search = QLineEdit()
+        self.e_search.setProperty("glasSuchfeld", True)
         self.e_search.textChanged.connect(self.refresh_produkte)
         srow.addWidget(self.e_search)
         left.addLayout(srow)
@@ -422,91 +423,88 @@ class KasseTab(QWidget):
         self.cart_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.cart_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.cart_table.setAlternatingRowColors(True)
+        # Warenkorbpositionen werden direkt per Zeilenklick ausgewählt;
+        # der native Nummernrand war dafür nicht nötig.
+        self.cart_table.verticalHeader().hide()
+        self.cart_table.setStyleSheet(
+            "QTableCornerButton::section { background: transparent; border: none; }"
+            "QTableWidget::corner { background: transparent; border: none; }")
         right.addWidget(self.cart_table, 1)
 
+        # Diese Gesamtzeile gehört sichtbar zur Tabelle, nicht zur Aktionsebene.
+        summe = QHBoxLayout()
+        summe.setContentsMargins(8, 0, 8, 0)
+        self.lbl_netto = QLabel()
+        self.lbl_total = QLabel()
+        self.lbl_total.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        gesamt_font = QFont(self.lbl_total.font())
+        gesamt_font.setBold(True)
+        self.lbl_total.setFont(gesamt_font)
+        summe.addWidget(self.lbl_netto)
+        summe.addStretch(1)
+        summe.addWidget(self.lbl_total)
+        right.addLayout(summe)
+
         crow = QHBoxLayout()
-        for text, slot in (("+", lambda: self._change_qty(1)),
-                           ("−", lambda: self._change_qty(-1)),
-                           ("Entfernen", self._remove), ("Leeren", self._clear)):
+        for text, slot, rolle in (("+", lambda: self._change_qty(1), "primary"),
+                                  ("−", lambda: self._change_qty(-1), "secondary"),
+                                  ("%", self._rabatt, "secondary"),
+                                  ("Entfernen", self._remove, "danger"),
+                                  ("Leeren", self._clear, "danger")):
             b = QPushButton(text)
-            b.setProperty("class", "secondary")
-            b.setMinimumHeight(48)
+            if text == "%":
+                self.b_rabatt = b
+                b.setToolTip("Rabatt auf den gesamten Warenkorb")
+                b.setAccessibleName("Rabatt")
+            b.setProperty("class", rolle)
+            b.setFixedHeight(52)
             b.clicked.connect(slot)
             crow.addWidget(b)
         right.addLayout(crow)
 
-        rrow = QHBoxLayout()
-        rrow.addWidget(QLabel("Rabatt:"))
-        self.e_rabatt = QLineEdit(); self.e_rabatt.setFixedWidth(70)
-        rrow.addWidget(self.e_rabatt)
-        self.rabatt_typ = QComboBox(); self.rabatt_typ.addItems(["%", "EUR"])
-        rrow.addWidget(self.rabatt_typ)
-        b_rab = QPushButton("Anwenden")
-        b_rab.setProperty("class", "secondary")
-        b_rab.setMinimumHeight(36)
-        b_rab.clicked.connect(self._rabatt)
-        rrow.addWidget(b_rab)
-        rrow.addStretch()
-        right.addLayout(rrow)
-    
-        self.lbl_total = QLabel("0.00 EUR")
-        f2 = QFont(); f2.setPointSize(26); f2.setBold(True)
-        self.lbl_total.setFont(f2)
-        self.lbl_total.setAlignment(Qt.AlignRight)
-        self.lbl_total.setStyleSheet("color: #6fbf92; padding: 8px;")
-        right.addWidget(self.lbl_total)
         grow = QHBoxLayout()
         b_gs_neu = QPushButton("GUTSCHEIN VERKAUFEN")
-        b_gs_neu.setProperty("class", "secondary")
-        b_gs_neu.setMinimumHeight(44)
+        b_gs_neu.setProperty("class", "primary")
+        b_gs_neu.setFixedHeight(52)
         b_gs_neu.clicked.connect(self._gutschein_verkaufen)
         b_gs_ein = QPushButton("GUTSCHEIN EINLÖSEN")
         b_gs_ein.setProperty("class", "secondary")
-        b_gs_ein.setMinimumHeight(44)
+        b_gs_ein.setFixedHeight(52)
         b_gs_ein.clicked.connect(self._gutschein_einloesen)
         grow.addWidget(b_gs_neu); grow.addWidget(b_gs_ein); grow.addStretch()
+        from ui.shell import svg_icon
+        self.b_kassenoptionen = QPushButton()
+        self.b_kassenoptionen.setProperty("class", "secondary")
+        self.b_kassenoptionen.setFixedSize(52, 52)
+        self.b_kassenoptionen.setObjectName("posKassenoptionen")
+        self.b_kassenoptionen.setStyleSheet("QPushButton#posKassenoptionen { padding: 0px; }")
+        self.b_kassenoptionen.setIcon(svg_icon(
+            '<path d="M10 3h4l.7 2.4 2 .9 2.2-1.1 2.1 3.6-1.9 1.6v2.2l1.9 1.6-2.1 3.6-2.2-1.1-2 .9L14 21h-4l-.7-2.4-2-.9-2.2 1.1L3 15.2l1.9-1.6v-2.2L3 9.8l2.1-3.6 2.2 1.1 2-.9z"/><circle cx="12" cy="12" r="3"/>',
+            self.palette().text().color().name(), size=24))
+        self.b_kassenoptionen.setIconSize(QSize(24, 24))
+        self.b_kassenoptionen.setToolTip("Kassenoptionen und Verwaltung")
+        self.b_kassenoptionen.setAccessibleName(self.b_kassenoptionen.toolTip())
+        self.b_kassenoptionen.clicked.connect(self._kassenoptionen_oeffnen)
+        grow.addWidget(self.b_kassenoptionen)
         right.addLayout(grow)
-        # Optionen KOMPAKT: Die vier Checkboxen (inkl. 'Bon drucken
-        # (Belegausgabepflicht §146a AO)') lagen früher ALLE IN EINER
-        # ZEILE und summierten sich auf ~1160 px Mindestbreite - das
-        # linke Panel der Kasse öffnete dadurch mit nur 38 %. Jetzt:
-        # jetzt: kurze Optionen in 2 Spalten, der lange Bon-Text allein
-        # darunter über die volle Breite -> Mindestbreite = dieser Text
-        # allein (~528 px) statt ~1160 px in einer Zeile.
-        ogrid = QHBoxLayout()
-        ogrid.setContentsMargins(0, 0, 0, 0)
-        ogrid.setSpacing(18)
-        self.cb_pdf = QCheckBox("PDF erzeugen")
-        # NEU: Trinkgeld-Abfrage optional abschaltbar
-        self.cb_trinkgeld = QCheckBox("Trinkgeld abfragen")
-        self.cb_trinkgeld.setChecked(True)
-        self.cb_bewirtung = QCheckBox("Bewirtungsbeleg")
-        # Bon zu POS-Rechnungen wird IMMER automatisch mitgedruckt
-        # (verpflichtend, §146a AO): Der A4-Druck der Rechnung gibt im
-        # Druckdienst (services/druck_service.py) ohne Abfrage den
-        # zugehörigen Kassenbon aus. Die frühere Checkbox ist entfernt.
-        ogrid.addWidget(self.cb_pdf)
-        ogrid.addWidget(self.cb_bewirtung)
-        ogrid.addWidget(self.cb_trinkgeld)
-        ogrid.addStretch(1)
-        right.addLayout(ogrid)
+        self._kassenoptionen_bauen()
 
         prow = QHBoxLayout()
         self.btn_bar = QPushButton("BAR")
-        self.btn_bar.setMinimumHeight(52)
+        self.btn_bar.setFixedHeight(52)
         self.btn_bar.clicked.connect(lambda: self._kassieren("bar"))
         self.btn_karte = QPushButton("KARTE")
-        self.btn_karte.setMinimumHeight(52)
+        self.btn_karte.setFixedHeight(52)
         self.btn_karte.clicked.connect(lambda: self._kassieren("karte"))
         # NEU: Kauf auf Rechnung
         self.btn_rechnung = QPushButton("RECHNUNG")
-        self.btn_rechnung.setMinimumHeight(52)
-        self.btn_rechnung.setProperty("class", "secondary")
+        self.btn_rechnung.setFixedHeight(52)
+        self.btn_rechnung.setProperty("class", "primary")
         self.btn_rechnung.setToolTip("Kauf auf Rechnung – Kunde muss "
                                      "ausgewählt sein.")
         self.btn_rechnung.clicked.connect(lambda: self._kassieren("rechnung"))
         self.btn_split = QPushButton("AUFTEILEN")
-        self.btn_split.setMinimumHeight(52)
+        self.btn_split.setFixedHeight(52)
         self.btn_split.setProperty("class", "secondary")
         self.btn_split.clicked.connect(lambda: self._kassieren("split"))
         prow.addWidget(self.btn_bar)
@@ -668,6 +666,9 @@ class KasseTab(QWidget):
         if not ok or not code.strip():
             return
         code = code.strip().upper()
+        items, _ = self._items_view()
+        if any(str((it.get("gutschein_einloesung") or {}).get("code", "")).casefold() == code.casefold() for it in items):
+            return QMessageBox.warning(self,"Gutschein","Dieser Gutschein ist bereits im aktuellen Warenkorb vorgemerkt.")
         gs = next((x for x in load_gutscheine()
                    if x["code"].upper() == code and x.get("status") == "aktiv"),
                   None)
@@ -800,6 +801,163 @@ class KasseTab(QWidget):
             return None
         return dlg.terminal
 
+    def _kassenoptionen_bauen(self):
+        from PySide6.QtWidgets import QLayout
+        from ui.sizing import fit_to_screen, wrap_in_scroll
+
+        dialog = self._kassenoptionen = QDialog(self)
+        dialog.setWindowTitle("Kassenoptionen")
+        dialog.setModal(True)
+        fit_to_screen(dialog, 480, 560)
+        layout = QVBoxLayout(dialog)
+        layout.setSpacing(10)
+        inhalt = QWidget()
+        gruppen = QVBoxLayout(inhalt)
+        gruppen.setContentsMargins(0, 0, 0, 0)
+        gruppen.setSpacing(10)
+        gruppen.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        optionen = QGroupBox("Beim Kassieren")
+        option_layout = QVBoxLayout(optionen)
+        self.cb_pdf = _KassenoptionCheckbox("PDF erzeugen")
+        self.cb_bewirtung = _KassenoptionCheckbox("Bewirtungsbeleg")
+        self.cb_trinkgeld = _KassenoptionCheckbox("Trinkgeld abfragen")
+        self.cb_trinkgeld.setChecked(True)
+        for feld in (self.cb_pdf, self.cb_bewirtung, self.cb_trinkgeld):
+            feld.setMinimumHeight(44)
+            option_layout.addWidget(feld)
+        from ui.shell import svg_icon
+
+        self.b_belegmail = QPushButton("Letzten Beleg per E-Mail …")
+        self.b_belegmail.setProperty("class", "secondary")
+        self.b_belegmail.setFixedHeight(48)
+        self.b_belegmail.setIcon(svg_icon('<path d="M3 5h18v14H3zM3 6l9 7 9-7"/>',
+                                        self.palette().text().color().name()))
+        self.b_belegmail.setToolTip("Öffnet die Vorschau des letzten gebuchten Kassenbelegs; kein automatischer Versand.")
+        self.b_belegmail.clicked.connect(self._belegmail_aus_kassenoptionen)
+        option_layout.addWidget(self.b_belegmail)
+        gruppen.addWidget(optionen)
+        self._kassenverwaltung_box = QGroupBox("Kassenverwaltung")
+        steuerung = QVBoxLayout(self._kassenverwaltung_box)
+        steuerung.setContentsMargins(12, 12, 12, 12)
+        steuerung.setSpacing(8)
+        self._optionen_status = QLabel()
+        self._optionen_status.setWordWrap(True)
+        steuerung.addWidget(self._optionen_status)
+        self._optionen_kasse = QPushButton()
+        self._optionen_einlage = QPushButton("Einlage · mit Stückelung")
+        self._optionen_entnahme = QPushButton("Entnahme · mit Stückelung")
+        for knopf in (self._optionen_kasse, self._optionen_einlage, self._optionen_entnahme):
+            knopf.setProperty("class", "secondary")
+            knopf.setFixedHeight(48)
+            knopf.setAutoDefault(False)
+            steuerung.addWidget(knopf)
+        self._optionen_kasse.clicked.connect(lambda: self._optionen_verwaltung("kasse"))
+        self._optionen_einlage.clicked.connect(lambda: self._optionen_verwaltung("Einlage"))
+        self._optionen_entnahme.clicked.connect(lambda: self._optionen_verwaltung("Entnahme"))
+        gruppen.addWidget(self._kassenverwaltung_box)
+        gruppen.addStretch(1)
+        layout.addWidget(wrap_in_scroll(inhalt), 1)
+        schliessen = QPushButton("Schließen")
+        schliessen.setProperty("class", "secondary")
+        schliessen.setFixedHeight(48)
+        schliessen.clicked.connect(dialog.accept)
+        layout.addWidget(schliessen)
+
+    def _optionen_darf(self, recht):
+        session = getattr(self.app, "session", None)
+        return session is None or (session.darf("tab_kassenverwaltung") and session.darf(recht))
+
+    def _kassenoptionen_oeffnen(self):
+        rec = self._letzter_mailbeleg_aktuell()
+        self.b_belegmail.setVisible(self._belegmail_modus() != "aus" and self._darf_belegmail())
+        self.b_belegmail.setEnabled(rec is not None)
+        self.b_belegmail.setText(f"{rec['typ']} {rec['rechnungsnummer']} per E-Mail …"
+                                 if rec else "Letzten Beleg per E-Mail …")
+        panel = getattr(getattr(self.app, "kassenverwaltung_tab", None), "abschluss_panel", None)
+        offen = bool(self.state.get("offen"))
+        bargeld = offen and not self.state.get("card_only")
+        self._optionen_status.setText("Kasse geöffnet" if offen else "Kasse geschlossen")
+        self._optionen_kasse.setText("Kassenabschluss · Z-Bericht" if offen else "Kasse öffnen · Zählprotokoll")
+        self._optionen_kasse.setProperty("class", "danger" if offen else "primary")
+        self._optionen_kasse.style().unpolish(self._optionen_kasse)
+        self._optionen_kasse.style().polish(self._optionen_kasse)
+        self._optionen_kasse.setVisible(bool(panel and self._optionen_darf(
+            "akt_kasse_abschluss" if offen else "akt_kv_oeffnen")))
+        for knopf in (self._optionen_einlage, self._optionen_entnahme):
+            knopf.setVisible(bool(panel and self._optionen_darf("akt_kv_bewegung")))
+            knopf.setEnabled(bargeld)
+            knopf.setToolTip("" if bargeld else "Nur bei geöffneter Barkasse verfügbar.")
+        self._kassenoptionen.exec()
+
+    @staticmethod
+    def _belegmail_modus():
+        from settings import load_settings
+
+        modus = load_settings().get("pos_belegmail_modus")
+        return modus if modus in ("aus", "manuell", "nach_verkauf") else "manuell"
+
+    def _darf_belegmail(self):
+        session = getattr(self.app, "session", None)
+        return bool(getattr(self.app, "mail_service", None)) and (
+            session is None or session.darf_aktion("auftraege.email"))
+
+    def _belegmail_kontext(self):
+        firma = self.app.get_company_data()
+        return (_S.data_dir(), firma.get("id") or firma.get("profil_name") or firma.get("name"),
+                getattr(self.app, "session", None))
+
+    def _letzter_mailbeleg_aktuell(self):
+        eintrag = self._letzter_mailbeleg
+        if not eintrag or not self._darf_belegmail():
+            return None
+        pfad, firma, session = self._belegmail_kontext()
+        if eintrag[0:2] != (pfad, firma) or eintrag[2] is not session:
+            return None
+        return eintrag[3]
+
+    def _belegmail_aus_kassenoptionen(self):
+        if self._belegmail_modus() == "aus" or self._letzter_mailbeleg_aktuell() is None:
+            return
+        self._kassenoptionen.accept()
+        QTimer.singleShot(0, self, self._belegmail_oeffnen)
+
+    def _belegmail_oeffnen(self, *, erwartet=None):
+        modus = self._belegmail_modus()
+        rec = self._letzter_mailbeleg_aktuell()
+        if (rec is None or modus == "aus" or
+                (erwartet is not None and (rec is not erwartet or modus != "nach_verkauf"))):
+            return
+        try:
+            self.app.mail_service.email_pos_beleg(
+                rec, ausloeser="nach_erstellung" if erwartet is not None else "manuell")
+        except Exception as exc:
+            QMessageBox.warning(self, "Beleg gespeichert · E-Mail-Entwurf nicht geöffnet",
+                                f"Nicht erneut kassieren. Den Entwurf bei Bedarf erneut öffnen.\n{exc}")
+
+    def _belegmail_nach_verkauf(self, rec):
+        if not self._darf_belegmail():
+            self._letzter_mailbeleg = None
+            return
+        self._letzter_mailbeleg = (*self._belegmail_kontext(), rec)
+        if self._belegmail_modus() == "nach_verkauf":
+            QTimer.singleShot(0, self, lambda: self._belegmail_oeffnen(erwartet=rec))
+
+    def _optionen_verwaltung(self, aktion):
+        panel = getattr(getattr(self.app, "kassenverwaltung_tab", None), "abschluss_panel", None)
+        if panel is None:
+            return
+        if aktion == "kasse":
+            recht = "akt_kasse_abschluss" if self.state.get("offen") else "akt_kv_oeffnen"
+            if self._optionen_darf(recht):
+                self._kassenoptionen.accept()
+                self._kasse_toggle()
+        elif (aktion in ("Einlage", "Entnahme") and self._optionen_darf("akt_kv_bewegung")
+              and self.state.get("offen") and not self.state.get("card_only")):
+            self._kassenoptionen.accept()
+            panel._bewegung(aktion)
+            self.state = load_kasse_state()
+            self._update_status()
+
     def _kasse_toggle(self):
         """Ein Button für beides: Öffnen (Zählprotokoll) bzw. schließen
         (Z-Bericht/Tagesabschluss) – je nach Kassenzustand."""
@@ -923,6 +1081,7 @@ class KasseTab(QWidget):
                 b = ArtikelKachel(btxt, pm)
             else:
                 b = QPushButton(btxt)
+                b.setProperty("posTextKachel", True)
             b.setMinimumHeight(110)
             b.setMinimumWidth(150)
             b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1041,12 +1200,34 @@ class KasseTab(QWidget):
                 if not gruppe:
                     QMessageBox.warning(self, "Gruppe laden", "Die Gruppe ist nicht mehr offen.")
                     return
-                if not self._gruppen_aenderung(gruppe, deepcopy(gruppe.get("items", [])) + deepcopy(self.cart)):
+                if not self._gruppe_aus_warenkorb_erweitern(gruppe):
                     return
             # Ausschließlich nach bestätigter Aktion / erfolgreichem Speichern.
             self.cart.clear()
         self.active_group_id = neue_id
         self._gruppe_ui()
+
+    def _gruppe_aus_warenkorb_erweitern(self, gruppe):
+        """Warenkorb erst gemeinsam mit der tatsächlichen Lagerreservierung übertragen."""
+        ort=self._aktueller_verkaufsort() or 'hl'
+        neu=deepcopy(self.cart)
+        lagerpositionen=[]
+        for item in neu:
+            if item.get("preis",0)>=0 and not item.get("gutschein_neu") and not item.get("gutschein_einloesung") and not item.get("pos_rabatt_id"):
+                item["reserviert_lagerort_id"]=ort;lagerpositionen.append(item)
+        def reservieren():
+            for item in lagerpositionen:
+                _artikel_bestand_aendern(item['name'],-item['menge'],f"Gruppe {gruppe['name']}",ort_id=ort,artikel_id=item.get('artikel_id'))
+        return self._gruppen_aenderung(gruppe,deepcopy(gruppe.get("items",[]))+neu,reservieren)
+
+    def _gruppen_reservierungsort(self,item):
+        ort=item.get("reserviert_lagerort_id")
+        if ort:return ort
+        # Alte offene Gruppen ohne Herkunft: bei mehreren Orten niemals
+        # eine Rückbuchung auf den gerade gewählten Ort raten.
+        orte=LagerbewegungService._orte()
+        if len(orte)==1:return next(iter(orte))
+        raise ValueError("Der ursprüngliche Lagerort dieser offenen Altposition ist nicht gespeichert. Bitte Bestand und Gruppe prüfen.")
 
     def _gruppe_schliessen(self):
         self.active_group_id = None
@@ -1076,6 +1257,7 @@ class KasseTab(QWidget):
         return (deepcopy(g.get("items", [])) if g else self.cart), g
 
     def _save_group_items(self, g, items):
+        _rabatte_verteilen(items)
         _gruppe, revision = SammelgruppenService().hole(g['id'])
         if _gruppe is None or _gruppe.get('items') != g.get('items'):
             raise ValueError('Sammelgruppe wurde inzwischen verändert')
@@ -1138,12 +1320,15 @@ class KasseTab(QWidget):
             for item in items:
                 if "steuer_umschaltbar" not in item:
                     basis = katalog.get(str(item.get("name") or "").casefold())
-                    if basis:
+                    if basis and variabel(basis):
                         meta = steuerfelder(basis, self._verzehrmodus)
                         meta["preis_basis_brutto"] = item.get("preis", 0)
                         meta["mwst_standard"] = item.get("mwst", basis.get("mwst", 19))
                         item.update(meta)
+                    elif basis:
+                        item["steuer_umschaltbar"] = False
         modus_anwenden(items, modus)
+        _rabatte_verteilen(items)
         if gruppe and not self._gruppen_aenderung(gruppe, items):
             self._verzehrmodus = vorheriger_modus
             self._verzehr_buttons_aktualisieren()
@@ -1162,11 +1347,13 @@ class KasseTab(QWidget):
                "beschreibung": art.get("beschreibung", ""),
                "menge": 1, "preis": artikelpreis(art, self._verzehrmodus),
                **steuerfelder(art, self._verzehrmodus)}
+        ort=self._aktueller_verkaufsort() or 'hl'
+        if g:neu["reserviert_lagerort_id"]=ort
         for it in items:
             gleiche_artikel = (it["artikel_id"] == neu["artikel_id"]
                                if it.get("artikel_id") else it["name"] == neu["name"])
             if (gleiche_artikel and it["preis"] == neu["preis"]
-                    and it.get("mwst") == neu.get("mwst")):
+                    and it.get("mwst") == neu.get("mwst") and (not g or it.get("reserviert_lagerort_id")==ort)):
                 it["menge"] += 1
                 it["artikel_id"] = neu["artikel_id"]
                 break
@@ -1176,7 +1363,7 @@ class KasseTab(QWidget):
             if not self._gruppen_aenderung(
                 g, items, lambda: _artikel_bestand_aendern(
                     art['name'], -1, f"Gruppe {g['name']}",
-                    ort_id=self._aktueller_verkaufsort(), artikel_id=art.get("id"))):
+                    ort_id=ort, artikel_id=art.get("id"))):
                 return
             self.refresh_produkte()
         else:
@@ -1192,6 +1379,18 @@ class KasseTab(QWidget):
         if r is None or r >= len(items):
             return
         it = items[r]
+        if it.get("gutschein_neu") or it.get("gutschein_einloesung"):
+            if delta < 0:self._remove()
+            return
+        if it.get("pos_rabatt_id"):
+            # Ein auf mehrere Steuersätze verteilter Nachlass ist eine
+            # logische Rabattaktion, keine unabhängig multiplizierbare Ware.
+            if delta < 0:self._remove()
+            return
+        ort=self._aktueller_verkaufsort() or 'hl'
+        if g and it['preis'] >= 0:
+            try:ort=self._gruppen_reservierungsort(it)
+            except ValueError as exc:return QMessageBox.warning(self,"Lager",str(exc))
         if delta > 0:
             stamm = _load(_S.ARTIKEL_PATH, "artikel")
             if it.get("artikel_id"):
@@ -1199,7 +1398,7 @@ class KasseTab(QWidget):
             else:
                 art = next((a for a in stamm
                             if a.get("name", "").lower() == it["name"].lower()), None)
-            if art and not self._stock_ok(art, 1, items, bool(g)):
+            if art and not g and not self._stock_ok(art, 1, items, False):
                 return QMessageBox.warning(self, "Lager",
                                            "Nicht genügend Bestand.")
         it["menge"] += delta
@@ -1211,7 +1410,7 @@ class KasseTab(QWidget):
         if g:
             lager = (lambda: _artikel_bestand_aendern(
                 it['name'], -delta, f"Gruppe {g['name']}",
-                ort_id=self._aktueller_verkaufsort(),
+                ort_id=ort,
                 artikel_id=it.get("artikel_id"))) if it['preis'] >= 0 else None
             if not self._gruppen_aenderung(g, items, lager):
                 return
@@ -1224,13 +1423,19 @@ class KasseTab(QWidget):
         items, g = self._items_view()
         if r is None or r >= len(items):
             return
-        it = items.pop(r)
+        it=items[r];ort=self._aktueller_verkaufsort() or 'hl'
+        if g and it['preis']>=0 and not it.get("gutschein_neu"):
+            try:ort=self._gruppen_reservierungsort(it)
+            except ValueError as exc:return QMessageBox.warning(self,"Lager",str(exc))
+        items.pop(r)
+        if it.get("pos_rabatt_id"):
+            items[:] = [e for e in items if e.get("pos_rabatt_id") != it["pos_rabatt_id"]]
         self._keep_row_next = min(r, len(items) - 1) if items else None
         if g:
             lager = (lambda: _artikel_bestand_aendern(
                 it['name'], it['menge'], f"Gruppe {g['name']} Korrektur",
-                ort_id=self._aktueller_verkaufsort(),
-                artikel_id=it.get("artikel_id"))) if it['preis'] >= 0 else None
+                ort_id=ort,
+                artikel_id=it.get("artikel_id"))) if it['preis'] >= 0 and not it.get("gutschein_neu") else None
             if not self._gruppen_aenderung(g, items, lager):
                 return
             self.refresh_produkte()
@@ -1250,35 +1455,31 @@ class KasseTab(QWidget):
         items, g = self._items_view()
         if not items:
             return
-        try:
-            wert = float(self.e_rabatt.text().replace(",", "."))
-        except ValueError:
-            return QMessageBox.warning(self, "Rabatt",
-                                       "Bitte gültigen Wert eingeben.")
+        from pos.rabatt_dialog import RabattDialog, rabatt_betrag
+
+        dialog = RabattDialog(brutto_summe(items), self)
+        ergebnis = dialog.rabatt if dialog.exec() == QDialog.DialogCode.Accepted else None
+        dialog.deleteLater()
+        if ergebnis is None:
+            return
+        wert, einheit = ergebnis
+        items, aktuelle_gruppe = self._items_view()
+        if not items or aktuelle_gruppe != g:
+            return
         gesamt = brutto_summe(items)
-        if self.rabatt_typ.currentText() == "%":
-            if not 0 < wert <= 100:
-                return QMessageBox.warning(self, "Rabatt", "1–100 % erlaubt.")
-            betrag = round(gesamt * wert / 100, 2)
-            name = f"Rabatt ({wert:g}%)"
-        else:
-            betrag = round(wert, 2)
-            name = "Rabatt"
-        # FIX 100%-Rabatt: 'betrag > gesamt' blockierte durch Rundung auch
-        # exakte 100 % – kleine Toleranz zulassen, 0-EUR-Ziel ist erlaubt.
-        if betrag <= 0 or betrag - gesamt > 0.005:
-            return QMessageBox.warning(self, "Rabatt",
-                                       "Ungültiger Rabattbetrag.")
-        betrag = min(betrag, gesamt)   # nie unter 0,00 EUR gesamt
-        items.append({"name": name, "beschreibung": "Preisnachlass",
-                      "menge": 1, "preis": -betrag, "mwst": 0.0})
-        if g:
-            self._save_group_items(g, items)
-        self.e_rabatt.clear()
+        try:
+            betrag = rabatt_betrag(gesamt, wert, einheit)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Rabatt", str(exc))
+        name = f"Rabatt ({wert:g}%)" if einheit == "%" else "Rabatt"
+        items.extend(nachlass_positionen(items,betrag,name,pos_rabatt_id=uuid.uuid4().hex,
+                                          pos_rabatt_betrag=betrag))
+        if g and not self._gruppen_aenderung(g,items):return
         self._render()
 
     def _total(self):
-        items, _ = self._items_view()
+        items, gruppe = self._items_view()
+        if not gruppe:_rabatte_verteilen(items)
         return brutto_summe(items)
 
     def _render(self):
@@ -1286,7 +1487,8 @@ class KasseTab(QWidget):
         # damit ein Posten markiert bleibt, bis woanders hingeklickt wird.
         keep = getattr(self, "_keep_row_next", None)
         self._keep_row_next = None
-        items, _ = self._items_view()
+        items, gruppe = self._items_view()
+        if not gruppe:_rabatte_verteilen(items)
         self.cart_table.setRowCount(0)
         for c in items:
             r = self.cart_table.rowCount()
@@ -1303,7 +1505,13 @@ class KasseTab(QWidget):
         if keep is not None and self.cart_table.rowCount():
             self.cart_table.selectRow(
                 min(max(keep, 0), self.cart_table.rowCount() - 1))
-        self.lbl_total.setText(f"{self._total():.2f} EUR")
+        netto = sum(zeile["netto"] for zeile in compute_tax_breakdown(items))
+        self.lbl_netto.setText("Netto gesamt: " + self._summe_anzeigen(netto))
+        self.lbl_total.setText("Brutto gesamt: " + self._summe_anzeigen(brutto_summe(items)))
+
+    @staticmethod
+    def _summe_anzeigen(wert):
+        return f"{wert:,.2f} EUR".translate(str.maketrans(".,", ",."))
 
     # ------------------------------------------------------------ Zahlung
     def _current_terminal(self):
@@ -1665,6 +1873,9 @@ class KasseTab(QWidget):
             _perf = getattr(app, "_perf_log", None)
             kasse_info["zeitpunkt"] = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
             kasse_info["verzehrart"] = self._verzehrmodus
+            # Derselbe Ort wird im Bon gespeichert und an die Lagerbuchung übergeben.
+            if not lager_schon_gebucht:
+                kasse_info["verkaufsort_id"] = self._aktueller_verkaufsort()
             if kunde_name:
                 kasse_info["kunde"] = kunde_name
             bewirtung = bool(getattr(self, "cb_bewirtung", None) and
@@ -1719,7 +1930,7 @@ class KasseTab(QWidget):
                                  threshold_ms=10)
 
             def lager_buchen(beleg):
-                ort = self._aktueller_verkaufsort()
+                ort = kasse_info.get("verkaufsort_id")
                 if verkauf_an_ort is not None:
                     _pos_lager_buchen(beleg["items"], ort,
                                       f"Bon {beleg['rechnungsnummer']}")
@@ -1856,4 +2067,8 @@ class KasseTab(QWidget):
                 "Beleg wiederholen.\n\n" + "\n".join(ausgabefehler))
         self._kunde_name = ""
         self._update_status()
+        try:
+            self._belegmail_nach_verkauf(rec)
+        except Exception:
+            self._letzter_mailbeleg = None
         return True

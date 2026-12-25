@@ -28,8 +28,8 @@ def report_rows(key, app=None):
     source = REPORTS[key][2]
     records = source_rows(source, app)
     if key in ('umsatz_monat', 'top_kunden', 'offene_forderungen'):
-        from core.beleg_regeln import ist_eingang, ist_finanzbeleg
-        records = [r for r in records if not ist_eingang(r) and ist_finanzbeleg(r)]
+        from core.beleg_regeln import ist_eingang, ist_betragswirksam
+        records = [r for r in records if not ist_eingang(r) and ist_betragswirksam(r)]
     if source == 'belege':
         records = [r for r in records if r.get('typ') != 'Storno'
                    and r.get('status') != 'storniert' and not r.get('entwurf')]
@@ -51,12 +51,21 @@ def report_rows(key, app=None):
         return ['Monat', 'Umsatz (€)'], [(f'{m:02d}.{y}', round(amounts[(y, m)], 2))
                                         for y, m in reversed(months)]
     if key == 'top_kunden':
-        amounts = defaultdict(float)
+        from core.sammelrechnung import kunden_schluessel,kunden_label
+        from core.beleg_hierarchie import firmenschluessel,firmenindex
+        index=firmenindex();amounts=defaultdict(float);namen={};labels={}
         for r in records:
-            emp = r.get('empfaenger') or {}
-            name = emp.get('name') if isinstance(emp, dict) else ''
-            amounts[str(name or 'Ohne Kundenname')] += number(r.get('gesamtbetrag'))
-        return ['Kunde', 'Umsatz (€)'], sorted(amounts.items(), key=lambda p: -p[1])[:15]
+            emp=r.get('empfaenger') or {};name=str(emp.get('name') or 'Ohne Kundenname') if isinstance(emp,dict) else 'Ohne Kundenname'
+            ident=kunden_schluessel(r,index)
+            if ident is None:
+                ident=(firmenschluessel(r,index),('legacy-name',name.casefold()))
+                label=f"{name} · {r.get('unternehmen_profil') or (r.get('firma_snapshot') or {}).get('name') or 'Ohne Firmenzuordnung'}"
+            else:label=kunden_label(r,index)
+            namen[ident]=name;labels[ident]=label;amounts[ident]+=number(r.get('gesamtbetrag'))
+        from collections import Counter
+        mehrdeutig=Counter(n.casefold() for n in namen.values())
+        rows=[(labels[k] if mehrdeutig[namen[k].casefold()]>1 else namen[k],round(v,2)) for k,v in amounts.items()]
+        return ['Kunde','Umsatz (€)'],sorted(rows,key=lambda p:-p[1])[:15]
     if key == 'offene_forderungen':
         amount = sum(max(0.0, number(r.get('gesamtbetrag')) -
                          number(r.get('bezahlter_betrag')))

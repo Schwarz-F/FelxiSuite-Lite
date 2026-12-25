@@ -187,6 +187,16 @@ class DruckService:
             if not recs:
                 return
             rec = recs[0]
+        from core.beleg_vorschau_optionen import bondruck_erlaubt
+        if not bondruck_erlaubt(rec):
+            meldung = "Für diesen Dokumenttyp ist kein Bondruck vorgesehen."
+            if streng:
+                raise AusgabeNichtAusgefuehrt(meldung)
+            try:
+                app.statusBar().showMessage(meldung, 5000)
+            except AttributeError:
+                pass
+            return False
         drucker = self._drucker()
         if not drucker:
             # Still ohne Meldung: An der Kasse (Autodruck) soll kein
@@ -222,7 +232,9 @@ class DruckService:
             rec = recs[0]
         try:
             from core.pos_quittung import ist_pos_bon
-            if ist_pos_bon(rec):
+            from core.doktypen import doktyp
+            if (ist_pos_bon(rec) or rec.get("bon_only")
+                    or doktyp(rec.get("typ", "")).get("bon_only")):
                 return self.print_bon_for_record(rec, streng=streng)
             tmp = app.pdf_service.build_temp_pdf(rec)
             gesendet = self._print_pdf_native(tmp)

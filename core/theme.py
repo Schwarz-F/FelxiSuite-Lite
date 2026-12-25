@@ -72,6 +72,43 @@ DEFAULT_THEME = {
 }
 
 
+# Mitgelieferte Farbwelten bleiben getrennt von Dateien im Benutzerprofil.
+VORLAGEN = {
+    "standard": ("Sortware Standard", {}),
+    "nachtblau": ("Nachtblau", {
+        "bg_dark": "#181e28", "bg_panel": "#202938", "bg_input": "#293548",
+        "border": "#40516a", "text": "#e1e9f4", "accent": "#365eab",
+        "accent_hover": "#2b4d90", "accent_pressed": "#213d75",
+    }),
+    "graphit": ("Graphit", {
+        "bg_dark": "#181819", "bg_panel": "#232326", "bg_input": "#2b2b30",
+        "border": "#42424b", "text": "#e3e3e9", "accent": "#655195",
+        "accent_hover": "#564381", "accent_pressed": "#47366b",
+    }),
+    "kupfer": ("Kupfer", {
+        "bg_dark": "#221d1a", "bg_panel": "#2b2420", "bg_input": "#362d27",
+        "border": "#504239", "text": "#eee5df", "accent": "#8f4e32",
+        "accent_hover": "#783e27", "accent_pressed": "#61311f",
+    }),
+}
+
+
+def theme_vorlage(kennung: str) -> dict:
+    name, farben = VORLAGEN.get(kennung, VORLAGEN["standard"])
+    return {**DEFAULT_THEME, **farben, "name": name}
+
+
+def theme_aus_einstellungen(einstellungen: dict):
+    """Aktives Benutzer- oder Vorlagen-Theme; None steht für Sortware Standard."""
+    name = einstellungen.get("theme_aktiv") or ""
+    if name:
+        return theme_laden(name)
+    kennung = einstellungen.get("theme_vorlage") or "standard"
+    if kennung in VORLAGEN and kennung != "standard":
+        return theme_vorlage(kennung)
+    return None
+
+
 # ------------------------------------------------------------ Validierung
 _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|"
                      r"[0-9a-fA-F]{8})$")
@@ -101,6 +138,12 @@ def normalisiere(theme: dict) -> dict:
     out.update({k: v for k, v in (theme or {}).items()
                 if k in DEFAULT_THEME})
     out["name"] = str(out.get("name") or "Unbenannt").strip() or "Unbenannt"
+    for key, _label, default, _h in TOKENS:
+        wert = out.get(key)
+        out[key] = wert.strip() if ist_farbe(wert) and wert.strip() else default
+    for key, _label, _hinweis in GRADIENTS:
+        wert = out.get(key)
+        out[key] = wert.strip() if ist_verlauf(wert) else ""
     # Transparenz clampen
     for key, _label, default, _h in OPACITIES:
         try:
@@ -149,61 +192,62 @@ def _stop_dir(w: str) -> str:
     return "x1=0,x2=0,y1=0,y2=1"
 
 
-def _parse_stops(rest: str):
-    """Farbstopps 'color pos%, color pos%' -> Liste (farbe, pos 0..1)."""
+_FARBSTOPP = re.compile(
+    r"^(rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}"
+    r"(?:\s*,\s*(?:\d+(?:\.\d*)?|\.\d+))?\s*\)"
+    r"|#[0-9a-f]{6}(?:[0-9a-f]{2})?|#[0-9a-f]{3}|[a-z]{3,24})"
+    r"(?:\s+((?:\d+(?:\.\d*)?|\.\d+))%)?$", re.IGNORECASE)
+
+
+def _parse_stops(teile: list[str]):
+    """Nur Farben und optionale Stopp-Prozentwerte aus dem Eingabefeld übernehmen."""
+    if len(teile) < 2:
+        return None
     stops = []
-    parts = [p.strip() for p in rest.split(",") if p.strip()]
-    for i, teil in enumerate(parts):
-        m = re.match(
-            r"^(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8})\s*([\d.]+)?%?$",
-            teil.strip())
-        farbe = m.group(1) if m else teil
-        pos = None
-        if m and m.group(2) is not None:
-            pos = float(m.group(2)) / 100.0
+    for i, teil in enumerate(teile):
+        m = _FARBSTOPP.fullmatch(teil)
+        if not m:
+            return None
+        farbe, position = m.groups()
+        if farbe.lower().startswith(("rgb(", "rgba(")):
+            zahlen = farbe[farbe.index("(") + 1:-1].split(",")
+            if len(zahlen) != (4 if farbe.lower().startswith("rgba") else 3):
+                return None
+            if any(not 0 <= int(v) <= 255 for v in zahlen[:3]):
+                return None
+            if len(zahlen) == 4 and not 0 <= float(zahlen[3]) <= 1:
+                return None
+        pos = float(position) / 100 if position is not None else i / (len(teile) - 1)
+        if not 0 <= pos <= 1:
+            return None
         stops.append((_farbe_css_qss(farbe), pos))
-    # Positionen ergänzen (gleichmäßig verteilen)
-    n = len(stops)
-    for i, (farbe, pos) in enumerate(stops):
-        if pos is None:
-            pos = i / (n - 1) if n > 1 else 0.0
-        stops[i] = (farbe, pos)
     return stops
 
 
 def css_zu_qss_verlauf(css: str) -> str:
-    """CSS linear-/radial-gradient -> QSS qlineargradient/qradialgradient.
-
-    Unterstützt: linear-gradient mit Richtung (to …, Ndeg) und
-    Farbstopps; radial-gradient wird zu einem kreisförmigen Verlauf
-    (center) vereinfacht. Ungültige Eingaben -> ''.
-    """
-    css = (css or "").strip().rstrip(";")
-    if not css:
+    """CSS-Verlauf mit Hex-/RGB-Farben in eine Qt-Farbfläche übersetzen."""
+    if not isinstance(css, str):
         return ""
-    m = re.match(r"^(linear|radial)-gradient\s*\((.*)\)$",
-                 css, re.IGNORECASE | re.DOTALL)
+    m = re.fullmatch(r"(linear|radial)-gradient\s*\((.*)\)",
+                     css.strip().rstrip(";"), re.IGNORECASE)
     if not m:
         return ""
     art, rest = m.group(1).lower(), m.group(2)
-    if art == "radial":
-        # Erstes Argument (shape/position) überspringen, wenn keine Farbe
-        teile = [t.strip() for t in rest.split(",")]
-        if teile and not re.match(
-                r"^(rgba?\(|#)", teile[0], re.IGNORECASE):
-            rest = ",".join(teile[1:])
-        stops = _parse_stops(rest)
-        s = ", ".join(
-            f"stop:{pos:.3f} {farbe}" for farbe, pos in stops)
-        return f"qradialgradient(cx:0.5, cy:0.5, radius:0.9, {s})"
-    # Linear: erstes Argument ist Richtung, falls es keine Farbe ist
-    teile = [t.strip() for t in rest.split(",")]
+    teile = [t.strip() for t in re.split(r",\s*(?![^()]*\))", rest)]
     richtung = "to bottom"
-    if teile and not re.match(r"^(rgba?\(|#)", teile[0], re.IGNORECASE):
-        richtung = teile[0]
-        rest = ",".join(teile[1:])
-    stops = _parse_stops(rest)
+    if art == "linear" and re.fullmatch(
+            r"(?:to\s+(?:top|bottom|right|left)(?:\s+(?:top|bottom|right|left))?"
+            r"|-?(?:\d+(?:\.\d*)?|\.\d+)deg)", teile[0], re.IGNORECASE):
+        richtung = teile.pop(0)
+    elif art == "radial" and re.fullmatch(
+            r"(?:circle|ellipse)(?:\s+at\s+center)?", teile[0], re.IGNORECASE):
+        teile.pop(0)
+    stops = _parse_stops(teile)
+    if stops is None:
+        return ""
     s = ", ".join(f"stop:{pos:.3f} {farbe}" for farbe, pos in stops)
+    if art == "radial":
+        return f"qradialgradient(cx:0.5, cy:0.5, radius:0.9, {s})"
     return f"qlineargradient({_stop_dir(richtung)}, {s})"
 
 
@@ -268,7 +312,7 @@ def theme_exportieren(theme: dict, ziel_pfad: str) -> str:
     return ziel_pfad
 
 
-def theme_importieren(quelle_pfad: str):
+def theme_importieren(quelle_pfad: str, *, ueberschreiben=True):
     """JSON-Datei einlesen, validieren und als Theme speichern.
     Liefert (name, theme) oder wirft ValueError bei ungültigem Format."""
     with open(quelle_pfad, encoding="utf-8") as f:
@@ -282,10 +326,13 @@ def theme_importieren(quelle_pfad: str):
             raise ValueError(f"Ungültige Farbe in '{key}': "
                              f"{daten[key]!r}")
     for key, _l, _d in GRADIENTS:
-        if key in daten and not ist_verlauf(daten[key]):
+        if key in daten and (not ist_verlauf(daten[key])
+                             or (daten[key].strip() and not css_zu_qss_verlauf(daten[key]))):
             raise ValueError(f"Ungültiger Verlauf in '{key}' – "
                              "erwartet linear-/radial-gradient(...)")
     name = str(daten["name"]).strip() or "Importiert"
+    if not ueberschreiben and _db.json_exists(theme_pfad(name)):
+        raise FileExistsError(name)
     daten["name"] = name
     theme_speichern(daten)
     return name, normalisiere(daten)

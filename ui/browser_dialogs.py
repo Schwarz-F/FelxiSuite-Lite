@@ -31,7 +31,8 @@ def current_shell(dialog=None):
         node = dialog
         while node is not None and node is not app:
             name = type(node).__name__.lower()
-            if 'designer' in name or ('reportlab' in name and 'editor' in name):
+            if (getattr(node, '_designer_top_level', False)
+                    or 'designer' in name or ('reportlab' in name and 'editor' in name)):
                 return None
             node = node.parentWidget()
         if isinstance(dialog, QFileDialog):
@@ -82,7 +83,7 @@ def install_browser_dialogs(app):
         original = _original_messages[name]
         def message(parent, title, text, buttons=None,
                     defaultButton=QMessageBox.NoButton, _original=original, _icon=icon):
-            if current_shell() is None:
+            if current_shell(parent) is None:
                 if buttons is None:
                     return _original(parent, title, text)
                 return _original(parent, title, text, buttons, defaultButton)
@@ -130,7 +131,7 @@ def install_browser_dialogs(app):
     original_text = _original_inputs['getText']
     def get_text(parent, title, label, echo=QLineEdit.Normal, text='', flags=Qt.WindowFlags(),
                  inputMethodHints=Qt.ImhNone):
-        if current_shell() is None:
+        if current_shell(parent) is None:
             return original_text(parent, title, label, echo, text, flags, inputMethodHints)
         dialog = QInputDialog(parent)
         dialog.setWindowTitle(title)
@@ -144,11 +145,12 @@ def install_browser_dialogs(app):
     for name in ('getInt', 'getDouble', 'getItem'):
         original = _original_inputs[name]
         def get_value(*args, _name=name, _original=original, **kwargs):
-            if current_shell() is None:
-                return _original(*args, **kwargs)
             def value(index, key, default):
                 return args[index] if len(args) > index else kwargs.get(key, default)
-            dialog = QInputDialog(value(0, 'parent', None))
+            parent = value(0, 'parent', None)
+            if current_shell(parent) is None:
+                return _original(*args, **kwargs)
+            dialog = QInputDialog(parent)
             dialog.setWindowTitle(value(1, 'title', ''))
             dialog.setLabelText(value(2, 'label', ''))
             if _name == 'getItem':

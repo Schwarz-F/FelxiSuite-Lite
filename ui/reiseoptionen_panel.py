@@ -2,9 +2,63 @@
 from copy import deepcopy
 import json
 import re
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QStackedWidget,
-                               QComboBox,QPushButton,QMessageBox)
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QGridLayout,QStackedWidget,
+                               QComboBox,QPushButton,QMessageBox,QLabel,QLineEdit,QCheckBox,QSizePolicy)
 from core.reiseoptionen import hotel_ids
+
+
+class _HotelOptionSeite(QWidget):
+    """Dieselbe Bildmaske neben den Feldern oder kompakt oberhalb."""
+    _seitenleiste_ab = 620
+
+    def __init__(self):
+        super().__init__()
+        self.raster = QGridLayout(self)
+        self.raster.setContentsMargins(0, 0, 0, 0)
+        self.raster.setHorizontalSpacing(12)
+        self.raster.setVerticalSpacing(8)
+        self.raster.setColumnStretch(0, 1)
+        self.eingaben = QWidget()
+        self.form = QFormLayout(self.eingaben)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setVerticalSpacing(10)
+        self.form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        self.form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.foto = None
+        self._foto_rechts = None
+        self.raster.addWidget(self.eingaben, 0, 0)
+
+    def foto_formular(self):
+        self.foto = QWidget()
+        self.foto.setObjectName("hoteloptionFoto")
+        self.foto.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        form = QFormLayout(self.foto)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        # Die feste Bildgröße und ihre integrierten Aktionen bleiben ein Block.
+        self._anordnen()
+        return form
+
+    def _anordnen(self):
+        if self.foto is None:
+            return
+        rechts = self.width() >= self._seitenleiste_ab
+        if rechts == self._foto_rechts:
+            return
+        self._foto_rechts = rechts
+        self.raster.removeWidget(self.eingaben)
+        self.raster.removeWidget(self.foto)
+        if rechts:
+            self.raster.addWidget(self.eingaben, 0, 0)
+            self.raster.addWidget(self.foto, 0, 1, Qt.AlignTop | Qt.AlignRight)
+        else:
+            self.raster.addWidget(self.foto, 0, 0, Qt.AlignLeft | Qt.AlignTop)
+            self.raster.addWidget(self.eingaben, 1, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._anordnen()
 
 
 class HoteloptionenPanel(QWidget):
@@ -24,7 +78,10 @@ class HoteloptionenPanel(QWidget):
         self.add=QPushButton('+ Option');self.add.setToolTip('Weitere Hoteloption hinzufügen')
         self.remove=QPushButton('−');self.remove.setToolTip('Aktuelle Hoteloption entfernen')
         for w in (self.previous,self.combo,self.next,self.add,self.remove):bar.addWidget(w)
+        self.empfehlungen=QStackedWidget(); bar.addWidget(self.empfehlungen)
+        self._nightly={}
         bar.setStretch(1,1);layout.addLayout(bar)
+        self.combo.currentIndexChanged.connect(self.empfehlungen.setCurrentIndex)
         self.stack=QStackedWidget();layout.addWidget(self.stack)
         self.combo.currentIndexChanged.connect(self.stack.setCurrentIndex)
         self.previous.clicked.connect(lambda:self.cycle(-1))
@@ -41,15 +98,22 @@ class HoteloptionenPanel(QWidget):
     def add_option(self, ident=None, notify=True):
         ident=ident or self._next_ident
         self._next_ident=max(self._next_ident, ident+1)
-        page=QWidget();form=QFormLayout(page);form.setVerticalSpacing(10)
-        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        page = _HotelOptionSeite()
+        form = page.form
         exact=[f for f in self.definitions if f['key'].startswith(f'hotel{ident}.')]
         primary=[f for f in self.definitions if f['key'].startswith('hotel1.')]
         if not primary and self.definitions:
             prefix=self.definitions[0]['key'].split('.')[0]+'.'
             primary=[f for f in self.definitions if f['key'].startswith(prefix)]
+        empfehlung=QWidget(); empfehlung_row=QHBoxLayout(empfehlung)
+        empfehlung_row.setContentsMargins(0,0,0,0)
         prototypes=deepcopy(exact or primary)
+        for standard in primary:
+            if standard['key'].endswith(('.stornierbar_bis', '.empfehlung')) and not any(
+                    f['key'].split('.',1)[1] == standard['key'].split('.',1)[1] for f in prototypes):
+                index = next((i+1 for i,f in enumerate(prototypes)
+                              if f['key'].endswith('.kostenlose_stornierung')), len(prototypes))
+                prototypes.insert(index, deepcopy(standard))
         # Legacy options use photo fields from the editable prototype; deliberately
         # removed fields stay removed after saving in the form designer.
         for photo in primary:
@@ -69,23 +133,59 @@ class HoteloptionenPanel(QWidget):
                     field[mapping]={key:target(value) for key,value in field[mapping].items()}
             field['key']=re.sub(r'^hotel[0-9]+\.',f'hotel{ident}.',field['key'])
             field['label']=re.sub(r'^Option [0-9]+:\s*','',field['label'])
-            widget=self.editor._formular_feld_widget(field)
+            if field['key'].endswith('.anbieter'):
+                from ui.reise_anbieter_feld import anbieter_feld, anbieter_aktualisieren
+                widget = anbieter_feld(self.editor, field)
+                anbieter_aktualisieren(self.editor, widget, "Hotel")
+            else:
+                widget=self.editor._formular_feld_widget(field)
             if field['key'].endswith('.foto') and hasattr(widget,'setPreviewSize'):
-                widget.setPreviewSize(480,140)
                 widget.changed.connect(lambda ident=ident:self._manual_photo(ident))
             self.editor._formular_widgets[field['key']]=widget
             self.editor._formular_felder.append(field)
-            form.addRow(field['label']+(' *' if field.get('pflicht') else '')+':',widget)
+            if not field.get('sichtbar_wenn') and isinstance(widget, QCheckBox) and ('empfehl' in field['label'].casefold()
+                                                   or field['key'].endswith('.empfehlung')):
+                widget.setText(field['label'])
+                empfehlung_row.addWidget(widget)
+                row_layout=empfehlung_row
+            else:
+                row_layout = (page.foto_formular() if field['key'].endswith('.foto')
+                              and getattr(widget, 'bild_aktionen', None) is not None else form)
+                row_layout.addRow(field['label']+(' *' if field.get('pflicht') else '')+':',widget)
+            if field['key'].endswith('.preis_wert'):
+                label=QLabel("Preis pro Nacht (berechnet)")
+                wert=QLineEdit(); wert.setReadOnly(True); wert.setAccessibleName(label.text())
+                form.addRow(label,wert); form.setRowVisible(wert,False)
+                self._nightly[ident]=(form,wert)
             if field['key'].endswith('.name'):
                 signal=getattr(widget,'textChanged',None) or getattr(widget,'changed',None)
                 if signal is not None:signal.connect(self.refresh_titles)
-            if field.get('sichtbar_wenn'):
-                self.editor._bedingte_form_rows[field['key']]=(form,widget)
+            if field.get('sichtbar_wenn') and isinstance(row_layout, QFormLayout):
+                self.editor._bedingte_form_rows[field['key']]=(row_layout,widget)
         self.ids.append(ident);self.pages[ident]=page
-        self.stack.addWidget(page);self.combo.addItem(f'Option {len(self.ids)}',ident)
+        self.stack.addWidget(page);self.empfehlungen.addWidget(empfehlung)
+        self.combo.addItem(f'Option {len(self.ids)}',ident)
         self.combo.setCurrentIndex(len(self.ids)-1)
+        link_registrieren = getattr(self, "_reise_link_feld", None)
+        if link_registrieren:
+            link_registrieren(ident)
         if notify and not self._loading:self.editor._formular_geaendert()
         return ident
+
+    def refresh_prices(self, values):
+        from core.reiseoptionen import hotel_preisansicht
+
+        for ident in self.ids:
+            date_nights, _, nightly = hotel_preisansicht(values, ident)
+            naechte=self.editor._formular_widgets.get(f'hotel{ident}.naechte')
+            if isinstance(naechte,QLineEdit):
+                naechte.setPlaceholderText(f'{date_nights} (aus Reisedaten)' if date_nights else '')
+                naechte.setToolTip(f'{date_nights} Nächte aus An- und Abreise' if date_nights
+                                   else 'Ohne vollständigen Zeitraum ist die Anzahl manuell verwendbar.')
+            if ident in self._nightly:
+                form, widget=self._nightly[ident]
+                widget.setText(nightly)
+                form.setRowVisible(widget,bool(nightly))
 
     def _manual_photo(self, ident):
         # A locally selected/replaced photo no longer has the old web attribution.
@@ -110,6 +210,9 @@ class HoteloptionenPanel(QWidget):
                 del self.editor._formular_widgets[key]
                 self.editor._bedingte_form_rows.pop(key,None)
         self.editor._formular_felder[:]=[f for f in self.editor._formular_felder if not f['key'].startswith(prefix)]
+        checkbox_page=self.empfehlungen.widget(pos)
+        self.empfehlungen.removeWidget(checkbox_page); checkbox_page.deleteLater()
+        self._nightly.pop(ident,None)
         self.ids.pop(pos);self.stack.removeWidget(page);self.combo.removeItem(pos);page.deleteLater()
         self.refresh_titles();self.editor._formular_geaendert()
 

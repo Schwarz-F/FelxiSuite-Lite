@@ -119,11 +119,6 @@ class LieferungDialog(QDialog, EditablePositionsTable):
         comp.activated.connect(self._kunde_laden)
         self.e_empfaenger.activated.connect(
             lambda _i: self._kunde_laden(self.e_empfaenger.currentText()))
-        # Kein Dropdown-Pfeil (Eingabe + Completer genügen, wie im
-        # Beleg-Editor)
-        self.e_empfaenger.setStyleSheet(
-            "QComboBox::drop-down { border: none; width: 0px; }"
-            "QComboBox::down-arrow { image: none; }")
         emp_row = QHBoxLayout()
         emp_row.addWidget(self.e_empfaenger, 1)
         self.b_kunde = QPushButton("auswählen...")
@@ -643,6 +638,8 @@ class LieferungDialog(QDialog, EditablePositionsTable):
                                            datum, items, vermerk)
 
     def _anlegen(self):
+        from application.beleg_batch_service import BelegBatch
+        batch=BelegBatch(self.app.belege_records) if (self.best or self._best_wahl) is not None else None
         items = [dict(it) for it in self.items if it.get("menge", 0) > 0]
         if not items:
             return QMessageBox.information(self, "Lieferschein",
@@ -725,6 +722,14 @@ class LieferungDialog(QDialog, EditablePositionsTable):
             self, "Lieferschein speichern", f"{nummer}.pdf", "PDF (*.pdf)")
         if not path:
             return
+        # Noch nicht gebuchte Lieferungen werden nicht als fertige PDF-Datei
+        # veröffentlicht. Ein bestehender Zielpfad bleibt bei Lagerkonflikt intakt.
+        from pathlib import Path
+        import os,tempfile
+        try:
+            fd,vorab=tempfile.mkstemp(prefix=".lieferschein-",suffix=".pdf",dir=str(Path(path).resolve().parent))
+            os.close(fd)
+        except OSError as exc:return QMessageBox.warning(self,"Lieferschein",str(exc))
         firma = None
         for quelle in (self.best, self._best_wahl):
             if quelle is not None:
@@ -737,7 +742,7 @@ class LieferungDialog(QDialog, EditablePositionsTable):
             # Vorlagen-/Layout-Änderungen (Design & Vorlagen, Word-
             # Version des Belegs) wirken damit auch hier.
             lieferschein_pdf_ueber_docx(
-                self.app, path,
+                self.app, vorab,
                 firma or self.app.get_company_data(), empf, nummer,
                 datetime.now().strftime("%d.%m.%Y"), items, vermerk)
         except Exception as exc:
@@ -745,47 +750,22 @@ class LieferungDialog(QDialog, EditablePositionsTable):
             try:
                 from warenwirtschaft import build_lieferschein_pdf
                 build_lieferschein_pdf(
-                    path, firma or self.app.get_company_data(), empf,
+                    vorab, firma or self.app.get_company_data(), empf,
                     nummer, datetime.now().strftime("%d.%m.%Y"), items,
                     vermerk)
             except Exception as exc2:
+                Path(vorab).unlink(missing_ok=True)
                 return QMessageBox.critical(
                     self, "Fehler",
                     f"DOCX-Kette: {exc}\n\nFallback: {exc2}")
 
-        # Bestand am gewählten Lagerort abbuchen + Journal
-        for it in items:
-            art = next((a for a in stamm
-                        if a.get("name", "").lower()
-                        == it["name"].lower()), None)
-            if art and art.get("bestand") is not None:
-                bo = art.get("bestand_orte")
-                if not isinstance(bo, dict):
-                    bo = {hauptlager_id(): art.get("bestand", 0) or 0}
-                bo[loc_id] = max(0.0, (bo.get(loc_id, 0) or 0)
-                                 - it.get("menge", 0))
-                art["bestand_orte"] = bo
-                art["bestand"] = round(sum(bo.values()), 4)
-            journal_eintrag("Lieferschein", it["name"], -it.get("menge", 0),
-                            -it.get("menge", 0)
-                            * (art.get("ek_preis", 0) if art else 0),
-                            f"{nummer} an {empf['name']}",
-                            lagerort=loc_name)
-        save_artikel(stamm)
-
-        # Wawi-Lieferschein-Register (auch für freie Lieferscheine)
-        ls = load_lieferscheine()
-        ls.append({"id": uuid.uuid4().hex, "nummer": nummer,
-                   "datum": datetime.now().strftime("%d.%m.%Y %H:%M"),
-                   "empfaenger": empf, "items": items,
-                   "vermerk": vermerk, "lagerort": loc_name,
-                   "status": "ausgestellt",
-                   "bestellnr": (self.best or self._best_wahl
-                                 or {}).get("rechnungsnummer", ""),
-                   "pdf_pfad": path})
-        save_lieferscheine(ls)
-        self.created_wawi_ls = nummer
-
+        # Lagerbestand erneut im Schreiblock prüfen, niemals veralteten
+        # Artikelstamm oder still auf Null gekürzte Mengen speichern.
+        wawi={"id": uuid.uuid4().hex, "nummer": nummer,
+              "datum": datetime.now().strftime("%d.%m.%Y %H:%M"),"empfaenger":empf,"items":items,
+              "vermerk":vermerk,"lagerort":loc_name,"lagerort_id":loc_id,"status":"ausgestellt",
+              "bestellnr":(self.best or self._best_wahl or {}).get("rechnungsnummer",""),"pdf_pfad":path}
+        rec=None
         quelle = self.best or self._best_wahl
         if quelle is not None:
             # Beleg-Lieferschein (Auftragsverknüpfung) zusätzlich erzeugen
@@ -798,8 +778,8 @@ class LieferungDialog(QDialog, EditablePositionsTable):
                          "hinweis": vermerk}
             rec = {"id": uuid.uuid4().hex, "rechnungsnummer": nummer,
                    "typ": "Lieferschein",
-                   "firma_snapshot": company_data_to_storage(
-                       self.app.get_company_data()),
+                   "firma_snapshot": quelle.get("firma_snapshot") or company_data_to_storage(self.app.get_company_data()),
+                   "unternehmen_profil":quelle.get("unternehmen_profil"),
                    "empfaenger": dict(quelle.get("empfaenger") or {}),
                    "items": items,
                    "footer_notes": vermerk,
@@ -811,13 +791,18 @@ class LieferungDialog(QDialog, EditablePositionsTable):
                    "pdf_pfad": None, "zahlung": None,
                    "bestellnr": quelle.get("rechnungsnummer"),
                    "lieferung": lieferung}
-            self.app.belege_records.append(rec)
-            save_belege(self.app.belege_records)
-            self.app.bestellung_log(
-                quelle.get("rechnungsnummer"),
-                f"Lieferung angelegt: {lieferung['dienstleister']} "
-                f"{lieferung['tracking_nr']} -> Lieferschein {nummer}")
-            self.created_record = rec
+        from application.lieferung_buchung_service import lieferschein_buchen
+        try:
+            lieferschein_buchen(items,loc_id,wawi,belege=self.app.belege_records,record=rec,quelle=quelle,batch=batch)
+        except (ValueError,RuntimeError,OSError) as exc:
+            Path(vorab).unlink(missing_ok=True)
+            return QMessageBox.warning(self,"Lieferschein nicht gebucht",str(exc))
+        try:os.replace(vorab,path)
+        except OSError as exc:
+            QMessageBox.warning(self,"Lieferschein gebucht, PDF nicht am Ziel gespeichert",
+                                f"Die Lieferung wurde bereits gebucht – bitte nicht erneut buchen. Die fertige Datei liegt hier: {vorab}\n{exc}")
+        self.created_wawi_ls=nummer
+        if rec is not None:self.created_record=rec
 
         self.app.refresh_belege_view()
         self.accept()

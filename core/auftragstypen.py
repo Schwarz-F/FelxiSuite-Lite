@@ -77,8 +77,9 @@ def load_auftragstypen():
             # Altaufträge werden dadurch NICHT gelöscht oder umgeschrieben.
             if name in ("Reiseplanung", "Reiseauftrag"):
                 continue
-            from core.reiseoptionen import ergaenze_fotofelder
+            from core.reiseoptionen import ergaenze_fotofelder, ergaenze_hoteloptionen_v9
             ergaenze_fotofelder(cfg)
+            ergaenze_hoteloptionen_v9(cfg)
             if name in daten:
                 daten[name] = _voll({**daten[name], **cfg})
             else:

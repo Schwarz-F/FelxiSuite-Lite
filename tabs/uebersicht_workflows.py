@@ -22,6 +22,12 @@ class UebersichtWorkflows:
         recs = self._get_selected_belege(quiet=True)
         return recs[0] if recs else None
 
+    def reisevertrag_aus_planung(self):
+        from ui.reisevertrag_workflow import reisevertrag_aus_planung
+
+        auswahl = self._get_selected_belege(quiet=True)
+        return reisevertrag_aus_planung(self.app, auswahl[0] if len(auswahl) == 1 else None, self)
+
     def workflow_fortschritt(self):
         """EINFACHER Workflow-Button: leitet nach Bestätigung den
         nächsten offenen Schritt ein (dynamisch aus core.workflow):
@@ -36,11 +42,25 @@ class UebersichtWorkflows:
 
         Rückfragen (LS vs. LN, Mutterdokumentwahl) kommen aus dem
         Workflow bzw. den Positionen — keine fest codierte Liste."""
-        from core.workflow import workflow_fuer, workflow_naechster_schritt
+        if getattr(self, "_vertragszeile_auswahl", lambda: None)():
+            session = getattr(self.app, "session", None)
+            if session is None or session.darf_aktion("auftraege.workflow"):
+                return self.vertragsakte_oeffnen()
+            return
+        from core.workflow import (workflow_fuer, workflow_naechster_schritt,
+                                   auto_dokumente, aktive_auftragskinder,
+                                   quittungs_restbetrag)
         rec = self._sel_beleg()
         if not rec:
             return QMessageBox.information(
                 self, "Workflow", "Bitte einen Beleg auswählen.")
+
+        if rec.get("typ") == "Reiseplanung":
+            # Der normale Auftragseditor übernimmt die ausgewählte Planung
+            # als Reisevertragsquelle, auch wenn Angaben noch fehlen.
+            if len(self._get_selected_belege(quiet=True)) == 1 and self._vertraege_erlaubt(erstellen=True):
+                return self.neue_bestellung()
+            return self.reisevertrag_aus_planung()
 
         def _schritt_fragen(s):
             """Bestätigung des nächsten Schritts (mit Beschreibung)."""
@@ -73,11 +93,16 @@ class UebersichtWorkflows:
         s_typ = schritt["typ"]
         if not _schritt_fragen(schritt):
             return
+        aktuell = self._sel_beleg()
+        if (aktuell is not rec or not any(r is rec for r in self.app.belege_records)
+                or workflow_naechster_schritt(rec, self.app.belege_records) != schritt):
+            return QMessageBox.information(self, "Workflow",
+                "Der ausgewählte Vorgang wurde inzwischen geändert. Bitte erneut auswählen.")
 
         ergebnis = None
         if typ == "Bestellung":
             wf = workflow_fuer(rec.get("auftragsart") or "Bestellung")
-            if s_typ in wf["auto_dokumente"]:
+            if s_typ in auto_dokumente(rec.get("auftragsart") or "Bestellung"):
                 # Fehlendes Auto-Dokument nachziehen (z. B. BB manuell
                 # gelöscht)
                 import uuid as _uuid
@@ -85,6 +110,7 @@ class UebersichtWorkflows:
                 doc = {"id": _uuid.uuid4().hex,
                        "rechnungsnummer": nummer, "typ": s_typ,
                        "firma_snapshot": rec.get("firma_snapshot", {}),
+                       "unternehmen_profil": rec.get("unternehmen_profil"),
                        "empfaenger": dict(rec.get("empfaenger") or {}),
                        "items": [dict(it) for it in rec.get("items")],
                        "footer_notes": "", "bemerkung": "",
@@ -106,16 +132,21 @@ class UebersichtWorkflows:
             elif s_typ == "Rechnung":
                 ergebnis = self._workflow_rechnung_auswahl(rec, wf)
             elif s_typ == "Quittung":
-                rechnungen = [r for r in self.app.belege_records
-                              if r.get("bestellnr")
-                              == rec.get("rechnungsnummer", "")
-                              and r.get("typ") == "Rechnung"
-                              and r.get("status") != "storniert"]
-                if rechnungen:
-                    r0 = rechnungen[0]
-                    ergebnis = self._erzeuge_quittung(
-                        r0, r0.get("gesamtbetrag", 0.0)
-                        - r0.get("bezahlter_betrag", 0.0))
+                rechnungen = [r for r in aktive_auftragskinder(rec, self.app.belege_records)
+                              if quittungs_restbetrag(r, self.app.belege_records)>0]
+                r0 = rechnungen[0] if len(rechnungen)==1 else None
+                if len(rechnungen)>1:
+                    labels = [str(r["rechnungsnummer"]) for r in rechnungen]
+                    name,ok=QInputDialog.getItem(self,"Workflow — Quittung",
+                        "Für welche Zahlung soll eine Quittung erstellt werden?",
+                        labels,0,False)
+                    if ok and name in labels:r0=rechnungen[labels.index(name)]
+                if r0 is not None:
+                    betrag=quittungs_restbetrag(r0,self.app.belege_records)
+                    if betrag>0:
+                        ergebnis=self._erzeuge_quittung(r0,betrag)
+                        if ergebnis is not None:
+                            ergebnis["unternehmen_profil"]=r0.get("unternehmen_profil")
         elif typ == "Angebot" and s_typ == "Bestellung":
             ergebnis = self.bestellung_aus_angebot_for(rec)
         elif typ in ("Lieferschein", "Leistungsnachweis") \
@@ -128,9 +159,11 @@ class UebersichtWorkflows:
             self.mark_paid()
         elif typ == "Rechnung":
             if s_typ == "Quittung":
-                ergebnis = self._erzeuge_quittung(
-                    rec, rec.get("gesamtbetrag", 0.0)
-                    - rec.get("bezahlter_betrag", 0.0))
+                betrag=quittungs_restbetrag(rec,self.app.belege_records)
+                if betrag>0:
+                    ergebnis=self._erzeuge_quittung(rec,betrag)
+                    if ergebnis is not None:
+                        ergebnis["unternehmen_profil"]=rec.get("unternehmen_profil")
             elif s_typ == "Mahnung":
                 self.app.create_mahnung_for(rec)
                 ergebnis = None
@@ -145,11 +178,12 @@ class UebersichtWorkflows:
         """LS/LN-Erstellung aus dem Workflow: Bei beiden Position-Arten
         fragt ein Auswahldialog (Lieferschein ODER Leistungsnachweis),
         sonst wird der einzig sinnvolle Typ automatisch erstellt."""
-        from core.workflow import workflow_fuer, aufteilen_nach_art
+        from core.workflow import workflow_fuer, aufteilen_nach_art, aktive_auftragskinder
         teile = aufteilen_nach_art(best.get("items") or [])
         erlaubt = workflow_fuer(
             best.get("auftragsart") or "Bestellung")["rechnung_auf"]
-        verfuegbar = [t for t in teile if t in erlaubt]
+        vorhanden = {r.get("typ") for r in aktive_auftragskinder(best, self.app.belege_records)}
+        verfuegbar = [t for t in teile if t in erlaubt and t not in vorhanden]
         wunsch = None
         if len(verfuegbar) > 1:
             wunsch, ok = QInputDialog.getItem(
@@ -163,7 +197,7 @@ class UebersichtWorkflows:
 
     def _workflow_aushang(self, best, wunsch_typ=None):
         """Einen Aushang (LS oder LN) aus dem Auftrag erstellen."""
-        from core.workflow import workflow_fuer, aufteilen_nach_art
+        from core.workflow import workflow_fuer, aufteilen_nach_art, aktive_auftragskinder
         teile = aufteilen_nach_art(best.get("items") or [])
         if not teile:
             QMessageBox.information(
@@ -172,7 +206,8 @@ class UebersichtWorkflows:
             return None
         erlaubt = workflow_fuer(
             best.get("auftragsart") or "Bestellung")["rechnung_auf"]
-        verfuegbar = [t for t in teile if t in erlaubt]
+        vorhanden = {r.get("typ") for r in aktive_auftragskinder(best, self.app.belege_records)}
+        verfuegbar = [t for t in teile if t in erlaubt and t not in vorhanden]
         if not verfuegbar:
             return None
         typ = wunsch_typ if wunsch_typ in verfuegbar else \
@@ -191,6 +226,7 @@ class UebersichtWorkflows:
         neu = {"id": _uuid.uuid4().hex, "rechnungsnummer": nummer,
                "typ": typ,
                "firma_snapshot": best.get("firma_snapshot", {}),
+               "unternehmen_profil": best.get("unternehmen_profil"),
                "empfaenger": dict(best.get("empfaenger") or {}),
                "items": [dict(it) for it in pos],
                "footer_notes": "", "bemerkung": "", "freitext": "",
@@ -214,27 +250,12 @@ class UebersichtWorkflows:
         """Rechnung aus dem Workflow: Fragt bei mehreren Mutterdokumenten
         (LS und LN vorhanden), auf welchem ausgestellt wird; existiert
         schon eine Rechnung darauf, wird das nächste freie gesucht."""
-        nr = best.get("rechnungsnummer", "")
-        mutter_dok = [r for r in self.app.belege_records
-                      if r.get("bestellnr") == nr
-                      and r.get("typ") in wf["rechnung_auf"]
-                      and r.get("status") != "storniert"]
-        if not mutter_dok:
-            QMessageBox.information(
-                self, "Workflow",
-                "Kein Lieferschein/Leistungsnachweis vorhanden — erst "
-                "einen Aushang erstellen.")
-            return None
-        frei = [m for m in mutter_dok
-                if not any(r.get("rechnung_fuer")
-                           == m.get("rechnungsnummer", "")
-                           and r.get("typ") == "Rechnung"
-                           and r.get("status") != "storniert"
-                           for r in self.app.belege_records)]
+        from core.workflow import freie_rechnungsgrundlagen
+        frei = freie_rechnungsgrundlagen(best, self.app.belege_records, wf)
         if not frei:
             QMessageBox.information(
                 self, "Workflow",
-                "Auf allen Mutterdokumenten liegt bereits eine Rechnung.")
+                "Kein freies aktives Lieferschein-/Leistungsnachweis-Dokument vorhanden.")
             return None
         mutter = frei[0]
         if len(frei) > 1:

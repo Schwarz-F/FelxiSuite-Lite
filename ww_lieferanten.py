@@ -4,23 +4,23 @@ Analog zur Kundenverwaltung:
 - LieferantenPanel: Liste mit Suche + Rechtsklick, Spaltenwahl
   (Rechtsklick → 'Spalten ein-/ausblenden …', persistiert), Neu/
   Bearbeiten/Löschen.
-- LieferantenDialog: alle Stammdaten (Name, Adresse, Kontakt, USt-ID,
+- LieferantenForm: alle Stammdaten (Name, Adresse, Kontakt, USt-ID,
   Zahlungsbedingungen/Skonto, Lieferkonditionen, Notizen, Status).
 - LieferantAuswahlDialog: kompakte Auswahl für Buchungsdialoge
   (Wareneingang, Bestellung).
 
 Ablage: core.storage (lieferanten.json) mit load_/save_lieferanten.
 """
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLabel, QLineEdit, QPushButton, QComboBox,
                                QCheckBox, QGroupBox, QTreeWidget,
                                QTreeWidgetItem, QHeaderView,
                                QAbstractItemView, QMessageBox, QDialog,
-                               QPlainTextEdit, QSpinBox, QDoubleSpinBox)
+                               QPlainTextEdit, QSpinBox, QDoubleSpinBox, QSplitter)
 
 from core.storage import (load_lieferanten, save_lieferanten,
-                          next_lieferantennr_in)
+                          next_lieferantennr_in, lieferant_ist_referenz)
 from ui.sizing import editable_columns, fit_to_screen
 
 LEERE_FELDER = {
@@ -40,6 +40,19 @@ def _f(v):
         return 0.0
 
 
+def _lieferant_schluessel(record):
+    ident = str(record.get("id") or "")
+    nr = str(record.get("lieferantennr") or "")
+    return ("id", ident) if ident else (("nr", nr) if nr else None)
+
+
+def _lieferant_finden(rows, key):
+    if not key:
+        return None
+    matches = [r for r in rows if _lieferant_schluessel(r) == tuple(key)]
+    return matches[0] if len(matches) == 1 else None
+
+
 # ---------------------------------------------------------------- Panel
 class LieferantenPanel(QWidget):
     """Tab 'Lieferanten' in der Warenwirtschaft."""
@@ -48,34 +61,35 @@ class LieferantenPanel(QWidget):
                "E-Mail", "PLZ", "Ort", "USt-ID", "Zahlungsziel",
                "Skonto", "Status"]
 
-    def __init__(self, app):
+    def __init__(self, app, *, data_source=None):
         super().__init__()
         self.app = app
+        self._data_source = data_source
+        self._server_source = data_source is not None
         v = QVBoxLayout(self)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v)
+        self._suchtext = ""
+        self._neu_offen = False
+        self._loaded_version = None
+        self._server_baseline = None
 
         row = QHBoxLayout()
         row.addWidget(QLabel("Suchen:"))
         self.e_search = QLineEdit()
+        self.e_search.setProperty("glasSuchfeld", True)
+        self.e_search.setMinimumWidth(110)
+        self.e_search.setMaximumWidth(320)
         self.e_search.setPlaceholderText("Name, Ort, USt-ID …")
-        self.e_search.textChanged.connect(self.refresh)
+        self.e_search.textChanged.connect(self._suche_geaendert)
         row.addWidget(self.e_search, 1)
-        self.b_neu = QPushButton("Lieferant anlegen …")
-        self.b_neu.setProperty("class", "secondary")
-        self.b_neu.clicked.connect(self._neu)
-        row.addWidget(self.b_neu)
-        self.b_bearbeiten = QPushButton("Bearbeiten …")
-        self.b_bearbeiten.setProperty("class", "ghost")
-        self.b_bearbeiten.setEnabled(False)
-        self.b_bearbeiten.clicked.connect(self._bearbeiten)
-        row.addWidget(self.b_bearbeiten)
-        self.b_loeschen = QPushButton("Löschen")
-        self.b_loeschen.setProperty("class", "ghost")
-        self.b_loeschen.setEnabled(False)
-        self.b_loeschen.clicked.connect(self._loeschen)
-        row.addWidget(self.b_loeschen)
+        row.addStretch(1)
         v.addLayout(row)
 
+        self.setProperty("wwsListenSeite", True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.tree = QTreeWidget()
+        self.tree.setProperty("wwsListenTabelle", True)
         self.tree.setColumnCount(len(self.SPALTEN))
         self.tree.setHeaderLabels(self.SPALTEN)
         self.tree.setAlternatingRowColors(True)
@@ -86,27 +100,90 @@ class LieferantenPanel(QWidget):
         from ui.responsive_tables import dynamische_spalten
         dynamische_spalten(self.tree)
         self.tree.itemSelectionChanged.connect(self._sel_changed)
-        self.tree.itemDoubleClicked.connect(lambda *_: self._bearbeiten())
-        v.addWidget(self.tree, 1)
+        from ui.stammdaten_splitview import DetailEditMode, installiere_detailfenster, splitter_absichern, abschlussleiste
+        from ui.responsive_forms import form_scroll
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.addWidget(self.tree)
+        self.detail = QWidget()
+        rechts = QVBoxLayout(self.detail)
+        rechts.setContentsMargins(0, 0, 0, 0)
+        self.form = LieferantenForm(read_only=self._server_source)
+        rechts.addWidget(form_scroll(self.form, rahmen=False, detail=True), 1)
+        footer, self.b_speichern, self.b_loeschen = abschlussleiste(
+            self.detail, speichern=self._speichern, loeschen=self._loeschen)
+        rechts.addLayout(footer)
+        splitter.addWidget(self.detail)
+        self.splitter = splitter_absichern(splitter)
+        self.edit_mode = DetailEditMode(self.form, direkt=True, on_save=self._speichern,
+                                        on_cancel=self._sel_changed)
+        self.detail_manager = installiere_detailfenster(
+            splitter, self.tree, self.detail, titel="Lieferant bearbeiten",
+            edit_mode=self.edit_mode, can_edit=lambda: self._neu_offen or bool(self.tree.selectedItems()),
+            leer_klick_geschlossen=self._sel_changed)
+        self.detail_manager.set_detail_requested(False)
+        v.addWidget(splitter, 1)
 
         # Rechtsklick: Standardmenü (Kopieren) + Spaltenauswahl
         from ui.context_menu import (attach_standard_context_menu,
                                      attach_keyboard_navigation)
-        from ui.spalten_wahl import installiere_spaltenwahl
-        installiere_spaltenwahl(self.tree, "wws.lieferanten")
+        if not self._server_source:
+            from ui.spalten_wahl import installiere_spaltenwahl
+            installiere_spaltenwahl(self.tree, "wws.lieferanten")
         attach_standard_context_menu(
             self.tree,
-            actions=[
+            actions=([("Details anzeigen", self._bearbeiten,
+                      lambda: bool(self.tree.selectedItems())),
+                      ("Neuer Lieferant …", self._neu,
+                       lambda: self._erlaubt("lieferant.neu"))] if self._server_source else [
                 ("Bearbeiten …", self._bearbeiten,
                  lambda: bool(self.tree.selectedItems())),
                 ("Neuer Lieferant …", self._neu),
                 None,
                 ("Löschen", self._loeschen,
                  lambda: bool(self.tree.selectedItems())),
-            ])
+            ]))
         attach_keyboard_navigation(self.tree, on_open=self._bearbeiten)
 
+        if self._server_source:
+            self.b_speichern.setVisible(not self._data_source.read_only)
+            self.b_loeschen.hide()
         self.refresh()
+
+    def _suppliers(self):
+        return self._data_source.suppliers() if self._server_source else load_lieferanten()
+
+    def set_server_supplier_source(self, source):
+        if not self._server_source or source is None:
+            raise RuntimeError("Kein Server-Lieferantenbereich")
+        if source is not self._data_source:
+            self._data_source.clear()
+        self._reset_server_view()
+        self._data_source = source
+        self.b_speichern.setVisible(not source.read_only)
+        self.setEnabled(True)
+        self.refresh()
+
+    def clear_server_scope(self):
+        """Alte Firmenwerte und offene Detailansicht vor Kontextwechsel entfernen."""
+        if not self._server_source:
+            raise RuntimeError("Kein Server-Lieferantenbereich")
+        self._data_source.clear()
+        self._reset_server_view()
+
+    def _reset_server_view(self):
+        self._neu_offen = False
+        self._loaded_version = None
+        self._server_baseline = None
+        self.edit_mode.reset(bearbeitbar=False)
+        if self.detail_manager.dialog is not None:
+            self.detail_manager.dialog.reject()
+        with QSignalBlocker(self.tree), QSignalBlocker(self.e_search):
+            self.tree.clear()
+            self.e_search.clear()
+        self._suchtext = ""
+        self.form.laden(None)
+        self.detail_manager.set_detail_requested(False)
+        self.setEnabled(False)
 
     # -------------------------------------------------- Hilfsfunktionen
     def _sel_lieferant(self, quiet=False):
@@ -116,85 +193,209 @@ class LieferantenPanel(QWidget):
                 QMessageBox.information(self, "Lieferanten",
                                         "Bitte einen Lieferanten auswählen.")
             return None
-        nr = sel[0].text(0)
-        return next((l for l in load_lieferanten()
-                     if l.get("lieferantennr") == nr), None)
+        key = sel[0].data(0, Qt.UserRole)
+        return _lieferant_finden(self._suppliers(), key)
+
+    def _kontakt_datensatz(self):
+        sel=self.tree.selectedItems()
+        if len(sel) != 1:
+            return None
+        return _lieferant_finden(self._suppliers(), sel[0].data(0, Qt.UserRole))
+
+    def kontaktieren(self):
+        if self._server_source:
+            return False
+        from ui.stammdaten_kontakt import kontaktieren
+        return kontaktieren(self,self.app,self._kontakt_datensatz(),"lieferanten")
+
+    def kontaktierbar(self):
+        if self._server_source:
+            return False
+        from ui.stammdaten_kontakt import kontakt_scope
+        rec=self._kontakt_datensatz()
+        return bool(rec and kontakt_scope(self.app,rec,"lieferanten"))
+
+    def _erlaubt(self, key):
+        if self._server_source:
+            if self._data_source.read_only:
+                return False
+            if key == "lieferant.bearbeiten":
+                return True
+            if key == "lieferant.neu":
+                return self.app._shared_can_create_resource("suppliers")
+            return False  # Keine zentralen Lösch- oder Mailfunktionen.
+        session = getattr(self.app, "session", None)
+        return session is None or session.darf_aktion(key)
+
+    def _suche_geaendert(self, text):
+        if not self.edit_mode.pruefe_verlassen(self):
+            with QSignalBlocker(self.e_search):
+                self.e_search.setText(self._suchtext)
+            return
+        self._suchtext = text
+        self.refresh()
 
     def _sel_changed(self):
-        hat = bool(self.tree.selectedItems())
-        self.b_bearbeiten.setEnabled(hat)
-        self.b_loeschen.setEnabled(hat)
+        self._neu_offen = False
+        lieferant = self._sel_lieferant(quiet=True)
+        self.form.laden(lieferant)
+        if self._server_source:
+            self._loaded_version = self._data_source.revision(lieferant["lieferantennr"]) if lieferant else None
+            self._server_baseline = self.form._values() if lieferant else None
+        self.detail_manager.set_detail_requested(bool(lieferant))
+        erlaubt = bool(lieferant and not lieferant_ist_referenz(lieferant) and self._erlaubt("lieferant.bearbeiten"))
+        self.edit_mode.reset(bearbeitbar=erlaubt)
+        self.b_speichern.setEnabled(erlaubt)
+        self.b_loeschen.setEnabled(erlaubt and self._erlaubt("lieferant.loeschen"))
 
     def refresh(self, *_):
-        q = self.e_search.text().strip().lower() \
-            if hasattr(self, "e_search") else ""
+        if self.edit_mode.is_dirty():
+            return
+        q = self._suchtext.strip().casefold()
+        gewaehlt = self._sel_lieferant(quiet=True)
+        key = _lieferant_schluessel(gewaehlt or {})
+        blocker = QSignalBlocker(self.tree)
         self.tree.setSortingEnabled(False)
         self.tree.clear()
-        for l in load_lieferanten():
+        for l in self._suppliers():
             hay = " ".join(str(l.get(k, "")) for k in
                            ("name", "ort", "ust_id", "lieferantennr",
                             "ansprechpartner")).lower()
             if q and q not in hay:
                 continue
             node = QTreeWidgetItem([
-                l.get("lieferantennr", ""), l.get("name", ""),
-                l.get("ansprechpartner", ""), l.get("telefon", ""),
-                l.get("email", ""), l.get("plz", ""), l.get("ort", ""),
-                l.get("ust_id", ""),
-                f"{l.get('zahlungsziel_tage', 0):g} Tage",
+                *[str(l.get(k) or "") for k in (
+                    "lieferantennr", "name", "ansprechpartner", "telefon",
+                    "email", "plz", "ort", "ust_id")],
+                f"{_f(l.get('zahlungsziel_tage')):g} Tage",
                 f"{_f(l.get('skonto_prozent')):.2f} %".replace(".", ","),
-                l.get("status", "Aktiv")])
+                str(l.get("status") or "Aktiv")])
             if str(l.get("status", "Aktiv")).lower() != "aktiv":
                 node.setForeground(10, Qt.gray)
+            node.setData(0, Qt.UserRole, _lieferant_schluessel(l))
             self.tree.addTopLevelItem(node)
+            if key and _lieferant_schluessel(l) == key:
+                self.tree.setCurrentItem(node)
         self.tree.setSortingEnabled(True)
+        del blocker
+        if not self._neu_offen:
+            self._sel_changed()
 
     # -------------------------------------------------- Aktionen
     def _neu(self):
-        dlg = LieferantenDialog(self)
-        if dlg.exec() == QDialog.Accepted:
-            self.refresh()
+        if not self._erlaubt("lieferant.neu") or not self.edit_mode.pruefe_verlassen(self):
+            return
+        self.tree.clearSelection()
+        self._neu_offen = True
+        self._loaded_version = None
+        self._server_baseline = None
+        self.form.laden(None)
+        self.edit_mode.reset()
+        self.b_speichern.setEnabled(True)
+        self.b_loeschen.setEnabled(False)
+        self.detail_manager.set_detail_requested(True)
+        self.detail_manager.oeffnen()
+        self.form.e_name.setFocus()
 
     def _bearbeiten(self):
-        l = self._sel_lieferant()
-        if not l:
-            return
-        if l.get('quelle_firma'):
-            QMessageBox.information(self, 'Lieferanten',
-                'Dieser Lieferant ist mit einem Firmenprofil verknüpft. '
-                'Änderungen bitte unter Einstellungen → Firma & Logo vornehmen.')
-            return
-        dlg = LieferantenDialog(self, lieferant=l)
-        if dlg.exec() == QDialog.Accepted:
-            self.refresh()
+        if self.tree.selectedItems():
+            return self.detail_manager.oeffnen()
+
+    def _speichern(self):
+        if self._server_source:
+            if self._data_source.read_only or not self.app._shared_can_save_resource("suppliers"):
+                return False
+            old = self.form._alt
+            if not self._neu_offen and not old:
+                return False
+            values = self.form._values()
+            # Unveränderte Felder nicht durch GUI-Defaults, Rundungen oder
+            # fehlende optionale Werte ersetzen (Server-API ist Full Replace).
+            if not self._neu_offen:
+                if self._server_baseline is None:
+                    return False
+                values = {k:v for k,v in values.items() if self._server_baseline[k] != v}
+                if not values:
+                    return False
+            return self.app._save_shared_supplier(values, None if self._neu_offen else old["lieferantennr"],
+                                                   self._loaded_version)
+        if not self._erlaubt("lieferant.neu" if self._neu_offen else "lieferant.bearbeiten"):
+            return False
+        if not self._neu_offen and not self._sel_lieferant(quiet=True):
+            return False
+        if not self.form._speichern():
+            return False
+        key = self.form._gespeicherter_schluessel
+        if self._neu_offen:
+            self._suchtext = ""
+            with QSignalBlocker(self.e_search):
+                self.e_search.clear()
+        self._neu_offen = False
+        self.edit_mode.reset()
+        self.refresh()
+        for i in range(self.tree.topLevelItemCount()):
+            zeile = self.tree.topLevelItem(i)
+            if tuple(zeile.data(0, Qt.UserRole) or ()) == tuple(key or ()):
+                self.tree.setCurrentItem(zeile)
+                break
+        return True
+
+    def acknowledge_server_save(self, number):
+        """Erst nach bestätigtem HTTP-Write und empfangenem Snapshot aufrufen."""
+        if not self._server_source:
+            raise RuntimeError("Kein Server-Lieferantenbereich")
+        if self._neu_offen:
+            self._suchtext = ""
+            with QSignalBlocker(self.e_search):
+                self.e_search.clear()
+        self._neu_offen = False
+        self.edit_mode.reset(bearbeitbar=False)
+        self.refresh()
+        for i in range(self.tree.topLevelItemCount()):
+            node = self.tree.topLevelItem(i)
+            if node.text(0) == number:
+                self.tree.setCurrentItem(node)
+                self._sel_changed()
+                break
 
     def _loeschen(self):
+        if self._server_source:
+            return False
+        if not self.edit_mode.pruefe_verlassen(self):
+            return
         l = self._sel_lieferant()
-        if not l:
+        if not l or lieferant_ist_referenz(l) or not self._erlaubt("lieferant.loeschen"):
             return
         if QMessageBox.question(
                 self, "Löschen",
                 f"Lieferant '{l.get('name')}' löschen?") != QMessageBox.Yes:
             return
-        alle = load_lieferanten()
-        save_lieferanten([x for x in alle
-                          if not x.get('quelle_firma') and x.get("id") != l.get("id")])
+        from core.storage import transaction
+        with transaction():
+            alle = load_lieferanten()
+            aktuell = _lieferant_finden(alle, _lieferant_schluessel(l))
+            if aktuell is None or aktuell != l or lieferant_ist_referenz(aktuell):
+                QMessageBox.warning(self, "Lieferant", "Datensatz wurde geändert. Bitte neu auswählen.")
+                return
+            save_lieferanten([x for x in alle if x is not aktuell])
         self.refresh()
 
 
 # ---------------------------------------------------------------- Dialog
-class LieferantenDialog(QDialog):
+class LieferantenForm(QWidget):
     """Stammdaten-Dialog (neu/bearbeiten)."""
 
-    def __init__(self, parent=None, lieferant=None):
+    def __init__(self, parent=None, lieferant=None, *, read_only=False):
         super().__init__(parent)
-        self.setWindowTitle("Lieferant bearbeiten" if lieferant
-                            else "Neuer Lieferant")
-        fit_to_screen(self, 560, 640, min_w=520, min_h=520)
+        self._read_only_source = read_only
         self._alt = lieferant
         v = QVBoxLayout(self)
         gb = QGroupBox("Stammdaten")
         f = QFormLayout(gb)
+        f.setHorizontalSpacing(12)
+        from ui.responsive_forms import DETAIL_FELDABSTAND, detail_gruppentrenner
+        f.setVerticalSpacing(DETAIL_FELDABSTAND)
+        f.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
         self.e_name = QLineEdit((lieferant or {}).get("name", ""))
         self.e_ansprech = QLineEdit((lieferant or {}).get("ansprechpartner", ""))
@@ -203,6 +404,7 @@ class LieferantenDialog(QDialog):
         self.e_strasse = QLineEdit((lieferant or {}).get("strasse", ""))
         f.addRow("Straße:", self.e_strasse)
         prow = QHBoxLayout()
+        prow.setSpacing(8)
         self.e_plz = QLineEdit((lieferant or {}).get("plz", ""))
         self.e_plz.setFixedWidth(90)
         self.e_ort = QLineEdit((lieferant or {}).get("ort", ""))
@@ -211,6 +413,7 @@ class LieferantenDialog(QDialog):
         f.addRow("PLZ / Ort:", prow)
         self.e_land = QLineEdit((lieferant or {}).get("land", "Deutschland"))
         f.addRow("Land:", self.e_land)
+        detail_gruppentrenner(f)
         self.e_telefon = QLineEdit((lieferant or {}).get("telefon", ""))
         self.e_email = QLineEdit((lieferant or {}).get("email", ""))
         f.addRow("Telefon:", self.e_telefon)
@@ -224,29 +427,26 @@ class LieferantenDialog(QDialog):
 
         gb2 = QGroupBox("Zahlungs- & Lieferkonditionen")
         f2 = QFormLayout(gb2)
-        zrow = QHBoxLayout()
+        f2.setHorizontalSpacing(12)
+        f2.setVerticalSpacing(DETAIL_FELDABSTAND)
+        f2.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.sp_ziel = QSpinBox()
         self.sp_ziel.setRange(0, 180)
         self.sp_ziel.setSuffix(" Tage")
         self.sp_ziel.setValue(int((lieferant or {}).get("zahlungsziel_tage", 14)))
-        zrow.addWidget(QLabel("Zahlungsziel:"))
-        zrow.addWidget(self.sp_ziel)
-        zrow.addSpacing(16)
         self.d_skonto = QDoubleSpinBox()
         self.d_skonto.setRange(0, 30)
         self.d_skonto.setDecimals(2)
         self.d_skonto.setSuffix(" %")
         self.d_skonto.setValue(_f((lieferant or {}).get("skonto_prozent")))
-        zrow.addWidget(QLabel("Skonto:"))
-        zrow.addWidget(self.d_skonto)
         self.sp_skonto_tage = QSpinBox()
         self.sp_skonto_tage.setRange(0, 180)
         self.sp_skonto_tage.setSuffix(" Tage")
         self.sp_skonto_tage.setValue(
             int((lieferant or {}).get("skonto_tage", 0)))
-        zrow.addWidget(self.sp_skonto_tage)
-        zrow.addStretch()
-        f2.addRow(zrow)
+        f2.addRow("Zahlungsziel:", self.sp_ziel)
+        f2.addRow("Skonto:", self.d_skonto)
+        f2.addRow("Skontofrist:", self.sp_skonto_tage)
         self.e_konditionen = QLineEdit((lieferant or {}).get("lieferkonditionen", ""))
         self.e_konditionen.setPlaceholderText(
             "z. B. frei Haus, Mindestbestellwert 100 €, Lieferzeit 3 Tage")
@@ -254,36 +454,78 @@ class LieferantenDialog(QDialog):
         self.t_notizen = QPlainTextEdit((lieferant or {}).get("notizen", ""))
         self.t_notizen.setFixedHeight(64)
         f2.addRow("Notizen:", self.t_notizen)
-        srow = QHBoxLayout()
         self.cb_status = QComboBox()
         self.cb_status.addItems(["Aktiv", "Inaktiv"])
         self.cb_status.setCurrentText(
             (lieferant or {}).get("status", "Aktiv"))
-        srow.addWidget(QLabel("Status:"))
-        srow.addWidget(self.cb_status)
-        srow.addStretch()
-        f2.addRow(srow)
+        detail_gruppentrenner(f2)
+        f2.addRow("Status:", self.cb_status)
         v.addWidget(gb2)
+        if self._read_only_source:
+            self.sp_ziel.setRange(0, 3650)
+            self.sp_skonto_tage.setRange(0, 3650)
+            self.d_skonto.setRange(0, 100)
+            self.laden(lieferant)
 
-        brow = QHBoxLayout()
-        brow.addStretch()
-        abbr = QPushButton("Abbrechen")
-        abbr.setProperty("class", "secondary")
-        abbr.clicked.connect(self.reject)
-        ok = QPushButton("Speichern")
-        ok.clicked.connect(self._speichern)
-        brow.addWidget(abbr)
-        brow.addWidget(ok)
-        v.addLayout(brow)
+    def laden(self, lieferant):
+        self._alt = lieferant
+        d = {**LEERE_FELDER, **(lieferant or {})}
+        for feld, key in ((self.e_name, "name"), (self.e_ansprech, "ansprechpartner"),
+                          (self.e_strasse, "strasse"), (self.e_plz, "plz"),
+                          (self.e_ort, "ort"), (self.e_land, "land"),
+                          (self.e_telefon, "telefon"), (self.e_email, "email"),
+                          (self.e_web, "web"), (self.e_ust, "ust_id"),
+                          (self.e_konditionen, "lieferkonditionen")):
+            feld.setText(str(d[key] or ""))
+        self.sp_ziel.setValue(int(_f(d["zahlungsziel_tage"])))
+        self.d_skonto.setValue(_f(d["skonto_prozent"]))
+        self.sp_skonto_tage.setValue(int(_f(d["skonto_tage"])))
+        self.t_notizen.setPlainText(str(d["notizen"] or ""))
+        status = str(d["status"] or "Aktiv")
+        if self._read_only_source:
+            with QSignalBlocker(self.cb_status):
+                self.cb_status.clear()
+                self.cb_status.addItems(["Aktiv", "Inaktiv"])
+                if status not in ("Aktiv", "Inaktiv"):
+                    self.cb_status.addItem(status)
+        self.cb_status.setCurrentText(status)
 
     def _speichern(self):
+        if self._read_only_source:
+            return False
+        if lieferant_ist_referenz(self._alt or {}):
+            return False
         name = self.e_name.text().strip()
         if not name:
-            return QMessageBox.information(self, "Lieferant",
-                                           "Bitte einen Namen eingeben.")
-        alle = load_lieferanten()
-        daten = {
-            "name": name,
+            QMessageBox.information(self, "Lieferant", "Bitte einen Namen eingeben.")
+            return False
+        daten = self._values()
+        from core.storage import transaction
+        with transaction():
+            alle = load_lieferanten()
+            if self._alt:
+                rec = _lieferant_finden(alle, _lieferant_schluessel(self._alt))
+                if rec is None or rec != self._alt or lieferant_ist_referenz(rec):
+                    QMessageBox.warning(self, "Lieferant",
+                                        "Datensatz nicht mehr gefunden.")
+                    return False
+                rec.update(daten)
+                nr = rec.get("lieferantennr")
+                key = _lieferant_schluessel(rec)
+            else:
+                nr = next_lieferantennr_in(alle)
+                import uuid
+                daten.update({"id": uuid.uuid4().hex, "lieferantennr": nr})
+                alle.append(daten)
+                key = _lieferant_schluessel(daten)
+            save_lieferanten(alle)
+        self._gespeicherter_schluessel = key
+        self._nr = nr
+        return True
+
+    def _values(self):
+        return {
+            "name": self.e_name.text().strip(),
             "ansprechpartner": self.e_ansprech.text().strip(),
             "strasse": self.e_strasse.text().strip(),
             "plz": self.e_plz.text().strip(),
@@ -300,22 +542,6 @@ class LieferantenDialog(QDialog):
             "notizen": self.t_notizen.toPlainText().strip(),
             "status": self.cb_status.currentText(),
         }
-        if self._alt:
-            rec = next((x for x in alle if x.get("id") == self._alt["id"]), None)
-            if rec is None:
-                QMessageBox.warning(self, "Lieferant",
-                                    "Datensatz nicht mehr gefunden.")
-                return
-            rec.update(daten)
-            nr = rec.get("lieferantennr")
-        else:
-            nr = next_lieferantennr_in(alle)
-            import uuid
-            daten.update({"id": uuid.uuid4().hex, "lieferantennr": nr})
-            alle.append(daten)
-        save_lieferanten(alle)
-        self._nr = nr
-        self.accept()
 
 
 # ---------------------------------------------------------------- Auswahl
@@ -365,10 +591,12 @@ class LieferantAuswahlDialog(QDialog):
         for l in load_lieferanten():
             if str(l.get("status", "Aktiv")).lower() != "aktiv":
                 continue
-            self.tree.addTopLevelItem(QTreeWidgetItem([
-                l.get("lieferantennr", ""), l.get("name", ""),
-                l.get("ort", ""), l.get("telefon", ""),
-                f"{l.get('zahlungsziel_tage', 0):g} Tage"]))
+            item = QTreeWidgetItem([
+                str(l.get("lieferantennr") or ""), str(l.get("name") or ""),
+                str(l.get("ort") or ""), str(l.get("telefon") or ""),
+                f"{_f(l.get('zahlungsziel_tage')):g} Tage"])
+            item.setData(0, Qt.UserRole, _lieferant_schluessel(l))
+            self.tree.addTopLevelItem(item)
         self.tree.setSortingEnabled(True)
 
     def _filter(self, text):
@@ -383,7 +611,8 @@ class LieferantAuswahlDialog(QDialog):
         if not sel:
             return QMessageBox.information(self, "Lieferant",
                                            "Bitte einen Lieferanten wählen.")
-        nr = sel[0].text(0)
-        self.gewaehlt = next((l for l in load_lieferanten()
-                              if l.get("lieferantennr") == nr), None)
+        self.gewaehlt = _lieferant_finden(load_lieferanten(), sel[0].data(0, Qt.UserRole))
+        if self.gewaehlt is None or str(self.gewaehlt.get("status", "Aktiv")).lower() != "aktiv":
+            self.gewaehlt = None
+            return QMessageBox.warning(self, "Lieferant", "Lieferant ist nicht mehr verfügbar.")
         self.accept()

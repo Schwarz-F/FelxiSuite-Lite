@@ -32,6 +32,7 @@ class AuftragWorkflowEditor(QWidget):
         cfg = workflow_fuer(name)
         candidates = sorted(n for n, c in load_doktypen().items()
                             if c.get("aktiv", True) and not c.get("intern")
+                            and c.get("art") != "vertrag"
                             and n not in {"Bestellung", "Kassenbon", "Storno", "Abbruch"})
         for i, n in enumerate(candidates):
             cb = QCheckBox(n)

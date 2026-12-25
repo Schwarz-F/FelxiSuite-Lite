@@ -7,6 +7,170 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QMessageBox
 
 
+def original_pdf_rendern(editor, record):
+    """Render the actual document builder, excluding any edited PDF override."""
+    import os
+    import tempfile
+    from documents.dispatcher import reportlab_fuer
+    fd, output = tempfile.mkstemp(prefix="sortware-original-", suffix=".pdf")
+    os.close(fd)
+    try:
+        record = dict(record)
+        record.pop("reportlab_dokument_spec", None)
+        record.pop("reportlab_original_pdf", None)
+        reportlab_fuer(editor.app, record, output)
+        with open(output, "rb") as handle:
+            return handle.read()
+    finally:
+        try:
+            os.unlink(output)
+        except OSError:
+            pass
+
+
+def _legacy_source_recover(source, old_bound, saved):
+    """Align historical DOCX UUIDs only if the stored content is provably identical."""
+    import copy
+    import re
+    mapping = {}
+    uuid = re.compile(r"^[0-9a-f]{32}")
+    def pairs(old, new):
+        if len(old) != len(new):
+            return False
+        for a,b in zip(old,new):
+            if a.get("type") != b.get("type"):
+                return False
+            aid,bid = str(a.get("id","")),str(b.get("id",""))
+            am,bm = uuid.match(aid),uuid.match(bid)
+            if am and bm and aid[32:] == bid[32:]:
+                previous = mapping.setdefault(am.group(), bm.group())
+                if previous != bm.group():
+                    return False
+            elif aid != bid:
+                return False
+            if not pairs(a.get("children") or [], b.get("children") or []):
+                return False
+        return True
+    def zones(spec):
+        return [spec.get("story") or []] + [
+            (spec.get("decorations") or {}).get(k) or [] for k in ("all","first","later")]
+    if not all(pairs(a,b) for a,b in zip(zones(old_bound),zones(saved))):
+        return None
+    if len(set(mapping.values())) != len(mapping):
+        return None
+    def transform(value):
+        if isinstance(value, dict):
+            return {k: transform(v) for k,v in value.items()}
+        if isinstance(value,list):
+            return [transform(v) for v in value]
+        if isinstance(value,str):
+            match = uuid.match(value)
+            if match and match.group() in mapping:
+                return mapping[match.group()] + value[32:]
+        return value
+    def same_content(a,b):
+        for aa,bb in zip(a,b):
+            pa,pb=aa.get("props") or {},bb.get("props") or {}
+            for key in ("text","title","subtitle","caption","data","items","labels",
+                        "categories","company_text","recipient_text","sender_text","details_text"):
+                if pa.get(key) != pb.get(key):
+                    return False
+            if not same_content(aa.get("children") or [],bb.get("children") or []):
+                return False
+        return True
+    remapped=transform(old_bound)
+    if not all(same_content(a,b) for a,b in zip(zones(remapped),zones(saved))):
+        return None
+    return transform(copy.deepcopy(source))
+
+
+def _aktueller_quellstand(source, record):
+    if source and source.get('_sortware_reiseplanung') and not source.get('_sortware_reiseplanung_template'):
+        from pdfs.reisevergleich import reiseplanung_spec
+        return reiseplanung_spec(record)
+    return source
+
+
+
+def _legacy_travel_stock_hash(spec):
+    """Recognize only audited Word stock layouts, not user-named copies."""
+    from hashlib import sha256
+    from integrations.reportlab_designer.standard_layout import TEMPLATES
+    if not spec or not spec.get('word_import') or spec.get('_sortware_reiseplanung'):
+        return False
+    try:
+        current_hash = sha256((TEMPLATES/'reiseplanung.docx').read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return spec.get('word_source_sha256') in {
+        current_hash,
+        '886499bc360cd70eac7d828ecd29774319cb71fecb09fadefa717a4faa9c58c0',
+        '33b5b6e1dd133e0a8e3f8b668ee1383463b64cf927bca64cd991b643e3c4371f',
+        '1f536d0975ca6c11da79620292a02556b6e394b62217a33def44341e5b6444be',
+    }
+
+
+def _normalisiere_word_ids(spec):
+    """Canonicalize generated UUIDs and their references, compare all else exactly."""
+    import re
+    uuid = re.compile(r'^[0-9a-f]{32}')
+    mapping = {}
+    def visit(nodes):
+        for n in nodes or []:
+            if match := uuid.match(str(n.get('id',''))):
+                mapping.setdefault(match.group(), f'word-node-{len(mapping)}')
+            visit(n.get('children'))
+    visit(spec.get('story'))
+    for key in ('all','first','later'):
+        visit(spec.get('decorations',{}).get(key))
+    def transform(value):
+        if isinstance(value,dict):return {k: transform(v) for k,v in value.items()}
+        if isinstance(value,list):return [transform(v) for v in value]
+        if isinstance(value,str):
+            match=uuid.match(value)
+            if match and match.group() in mapping:
+                return mapping[match.group()]+value[32:]
+        return value
+    return transform(spec)
+
+
+def _legacy_travel_untouched(source, saved, app, old_record):
+    """Only migrate silently when both the stock source AND full snapshot match.
+
+    Previous renderer/converter versions or data/profile changes can make the
+    proof impossible. In that case the caller asks instead of losing edits.
+    """
+    if not source or not old_record or not _legacy_travel_stock_hash(source):
+        return False
+    from integrations.reportlab_designer.standard_layout import TEMPLATES, kompakter_systemstil
+    from integrations.reportlab_designer.vendor.document_header import beleginfos_in_dokument, prepare_instance
+    from integrations.reportlab_designer.vendor.sortware_bindings import bind_spec
+    from integrations.reportlab_designer.document_output import _girocode_im_layout
+    from integrations.reportlab_designer.beleg_context import context_fuer_beleg
+    from services.docx_reportlab_import import docx_als_spec
+    from documents.dispatcher import meta_fuer
+    from documents.layouts import KNOWN_VORLAGEN
+    try:
+        # Reproduce the one removed travel-only step exclusively for the
+        # provenance comparison. This obsolete source is NEVER displayed.
+        expected = docx_als_spec(TEMPLATES/'reiseplanung.docx',
+                                 'Word-Gegenstück - '+KNOWN_VORLAGEN['reiseplanung'])
+        if expected['story'] and expected['story'][0]['type']=='table':
+            del expected['story'][0]
+        expected=kompakter_systemstil(expected,'reiseplanung')
+        expected=_girocode_im_layout(expected,'')
+        if _normalisiere_word_ids(source)!=_normalisiere_word_ids(expected):
+            return False
+        ctx=context_fuer_beleg(app,old_record)
+        qr=(ctx.get('images') or {}).get('zahlung.qr','')
+        regenerated=_girocode_im_layout(beleginfos_in_dokument(bind_spec(source,ctx),gebunden=True),qr)
+        meta,_=meta_fuer(app,old_record)
+        regenerated=prepare_instance(regenerated,old_record.get('ausgabe'),referenz=meta['referenz'])
+        return regenerated==saved
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError):
+        return False
+
+
 class DokumentDesignerMixin:
     def _im_reportlab_dokument_editor(self):
         """Befüllte Belegkopie aus ALLEN aktuellen Formularwerten erstellen.
@@ -21,7 +185,8 @@ class DokumentDesignerMixin:
                 'Der Dokumenteditor ist nur für reguläre ReportLab-Belege verfügbar.')
         try:
             from integrations.reportlab_designer.document_output import (
-                quellvorlage, _girocode_im_layout, _leistungsdatum_im_kopf)
+                quellvorlage, _girocode_im_layout)
+            from integrations.reportlab_designer.vendor.document_header import beleginfos_in_dokument
             from integrations.reportlab_designer.vendor.sortware_bindings import bind_spec
             from integrations.reportlab_designer.beleg_context import (
                 context_fuer_beleg, ungebundene_felder_auffuellen,
@@ -41,11 +206,8 @@ class DokumentDesignerMixin:
             context = context_fuer_beleg(self.app, record,
                                          meta=meta, items=_items_fuer_a4(record))
             qr_data = (context.get('images') or {}).get('zahlung.qr', '')
-            leistungsinfo = meta.get('leistungsinfo', '') if self.typ == 'Rechnung' else ''
-
             def druckfelder_aktualisieren(spec):
-                spec = _leistungsdatum_im_kopf(spec, leistungsinfo)
-                return _girocode_im_layout(spec, qr_data)
+                return _girocode_im_layout(beleginfos_in_dokument(spec, gebunden=True), qr_data)
 
             if self._reportlab_dokument_session:
                 snapshot = self._reportlab_dokument_session
@@ -56,8 +218,11 @@ class DokumentDesignerMixin:
                 source = self._reportlab_dokument_quellvorlage
                 last = self._reportlab_dokument_letzter_bind
                 if source and last:
+                    source = _aktueller_quellstand(source, record)
+                    self._reportlab_dokument_quellvorlage = source
                     current_bound = druckfelder_aktualisieren(bind_spec(source, context))
-                    updated = aktualisiere_auto_felder(stand['spec'], last, current_bound)
+                    from services.designer_merge import merge_document_layout
+                    updated = merge_document_layout(stand['spec'], last, current_bound)
                     updated = druckfelder_aktualisieren(updated)
                     if updated != stand['spec']:
                         speichern(snapshot, updated, stand['revision'])
@@ -69,6 +234,32 @@ class DokumentDesignerMixin:
                         speichern(snapshot, updated, stand['revision'])
             else:
                 base = self._reportlab_dokument_spec
+                migrated_legacy = False
+                if base and self.typ == 'Reiseplanung' and _legacy_travel_stock_hash(
+                        self._reportlab_dokument_quellvorlage or base):
+                    # Respect the now configured custom template. Only the
+                    # current standard travel layout can replace a legacy stock
+                    # snapshot, and only in this unsaved working copy.
+                    current_source = quellvorlage(
+                        Path(data_dir()) / 'vorlagen' / 'reportlab_designer',
+                        self.typ, str((context.get('firma') or {}).get('name') or '').strip(),
+                        record, layout)
+                    if current_source and current_source.get('_sortware_reiseplanung') and not current_source.get('_sortware_reiseplanung_template'):
+                        safe = _legacy_travel_untouched(self._reportlab_dokument_quellvorlage,
+                                                        base, self.app, self.rec)
+                        if not safe:
+                            safe = QMessageBox.question(self, 'Reiseplanung aktualisieren',
+                                'Diese Reiseplanung verwendet noch ein altes Word-basiertes Layout. '
+                                'Es lässt sich nicht sicher ausschließen, dass es individuell bearbeitet wurde.\n\n'
+                                'Möchtest du die aktuelle Standardvorlage aus den vorhandenen Reisedaten neu aufbauen? '
+                                'Individuelle Änderungen am alten Dokumentlayout gehen dabei in der Arbeitskopie verloren. '
+                                'Der gespeicherte Beleg bleibt bis zum normalen Speichern unverändert.',
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+                        if safe:
+                            self._reportlab_dokument_quellvorlage = current_source
+                            self._reportlab_dokument_letzter_bind = druckfelder_aktualisieren(bind_spec(current_source, context))
+                            base = self._reportlab_dokument_letzter_bind
+                            migrated_legacy = True
                 if not base:
                     # Ein bereits als Original-PDF bearbeiteter Beleg bleibt
                     # auch dann ORIGINAL, wenn inzwischen jemand global
@@ -79,11 +270,6 @@ class DokumentDesignerMixin:
                         Path(data_dir()) / 'vorlagen' / 'reportlab_designer',
                         self.typ, str((context.get('firma') or {}).get('name') or '').strip(),
                         record, layout)
-                    if source is None and self.typ == "Reiseplanung":
-                        # Reiseplanung hat zusätzlich zum PDF-Vergleich einen
-                        # strukturierten Editor für Hoteloptionen.
-                        from integrations.reportlab_designer.system_templates import systemvorlage
-                        source = systemvorlage(layout)
                     if source is None:
                         return self._im_reportlab_original_editor(record)
                     # The same side-by-side QR columns must exist in the
@@ -92,21 +278,68 @@ class DokumentDesignerMixin:
                     self._reportlab_dokument_quellvorlage = source
                     base = druckfelder_aktualisieren(bind_spec(source, context))
                     self._reportlab_dokument_letzter_bind = base
+                elif not self._reportlab_dokument_quellvorlage:
+                    # Older structured snapshots did not store their source.
+                    # Recover only a true stable-ID source, not a random
+                    # re-import of a Word template with unrelated node IDs.
+                    candidate = quellvorlage(
+                        Path(data_dir()) / 'vorlagen' / 'reportlab_designer',
+                        self.typ, str((context.get('firma') or {}).get('name') or '').strip(),
+                        record, layout)
+                    if candidate:
+                        self._legacy_rebuild_candidate = candidate
+                        previous = druckfelder_aktualisieren(bind_spec(candidate,
+                            context_fuer_beleg(self.app, self.rec or record)))
+                        old_ids = {n.get('id') for n in base.get('story', [])}
+                        previous_ids = {n.get('id') for n in previous.get('story', [])}
+                        if candidate.get('word_import'):
+                            candidate = _legacy_source_recover(candidate, previous, base)
+                        elif not {i for i in old_ids & previous_ids if i}:
+                            candidate = None
+                        if candidate is not None:
+                            self._reportlab_dokument_quellvorlage = candidate
+                            self._legacy_rebuild_candidate = None
+                            self._reportlab_dokument_letzter_bind = previous
+                if not migrated_legacy and self._reportlab_dokument_spec and base and self._reportlab_dokument_quellvorlage:
+                    # Reopening a saved editable document retains its exact
+                    # unbound source and stable node IDs, including DOCX repeat
+                    # rows. Only auto-bound values are updated.
+                    source = self._reportlab_dokument_quellvorlage
+                    previous = druckfelder_aktualisieren(bind_spec(_aktueller_quellstand(source, self.rec or record),
+                        context_fuer_beleg(self.app, self.rec or record)))
+                    source = _aktueller_quellstand(source, record)
+                    self._reportlab_dokument_quellvorlage = source
+                    bound = druckfelder_aktualisieren(bind_spec(source, context))
+                    from services.designer_merge import merge_document_layout
+                    base = merge_document_layout(base, previous, bound)
+                    self._reportlab_dokument_letzter_bind = bound
                 from integrations.reportlab_designer.vendor.document_header import prepare_instance
                 base = druckfelder_aktualisieren(base)
                 base = prepare_instance(base, record.get("ausgabe"), referenz=meta["referenz"])
                 snapshot = neu(data_dir(), base,
                     name=f"{self.typ} {record.get('rechnungsnummer','')}")
                 self._reportlab_dokument_session = snapshot
+                if migrated_legacy:
+                    # Assign copies, never mutate self.rec (the persisted record).
+                    # Normal document Save now adopts the coherent new layout;
+                    # cancel/discard keeps the original stored document intact.
+                    self._reportlab_dokument_spec = base
+                    self._dirty = True
             from integrations.reportlab_designer.vendor.document_session import host_configure
             if hasattr(self, 'form_tabs'):
-                host_configure(snapshot,record.get('rechnungsnummer',''),
-                    [self.form_tabs.tabText(i) for i in range(self.form_tabs.count())], embedded=True)
+                from ui.designer_document_fields import configure_document_host
+                configure_document_host(self,snapshot,laden(snapshot)['spec'])
             self._reportlab_dokument_revision = int(laden(snapshot)['revision'])
             self._reportlab_editor_prozess = dokument_starten(snapshot)
             if self._reportlab_editor_prozess is not None and hasattr(self, "_designer_right_host"):
                 from ui.embedded_designer import install_designer
-                install_designer(self, snapshot)
+                try:
+                    install_designer(self, snapshot)
+                except Exception:
+                    if self._reportlab_editor_prozess.poll() is None:
+                        self._reportlab_editor_prozess.terminate()
+                    self._reportlab_editor_prozess = None
+                    raise
             # Opening an editor is read-only for the document. Adopt a new
             # instance only after an explicitly saved, newer revision.
             # An unsuccessful launch or Cancel must leave the PDF untouched.
@@ -141,26 +374,18 @@ class DokumentDesignerMixin:
             else:
                 # Tatsächlich vorhandenen PDF-Builder rendern, nicht
                 # irgendeine von der Bibliothek gelieferte Ersatzvorlage.
-                from documents.dispatcher import reportlab_fuer
-                fd, output = tempfile.mkstemp(prefix='sortware-original-', suffix='.pdf')
-                os.close(fd)
-                try:
-                    record = dict(record)
-                    record.pop('reportlab_dokument_spec', None)
-                    record.pop('reportlab_original_pdf', None)
-                    reportlab_fuer(self.app, record, output)
-                    with open(output, 'rb') as handle:
-                        raw_pdf = handle.read()
-                finally:
-                    try:
-                        os.unlink(output)
-                    except OSError:
-                        pass
+                raw_pdf = original_pdf_rendern(self, record)
             session = neu(data_dir(), raw_pdf,
                 name=f"{self.typ} {record.get('rechnungsnummer', '')}")
             self._reportlab_original_session = session
         self._reportlab_original_revision = int(laden(session)['revision'])
-        self._reportlab_editor_prozess = original_dokument_starten(session)
+        if hasattr(self, "_designer_right_host") and hasattr(self, "form_tabs"):
+            from integrations.reportlab_designer.launcher import EingebetteterDesignerHandle
+            from ui.embedded_designer import install_original_designer
+            self._reportlab_editor_prozess = EingebetteterDesignerHandle()
+            install_original_designer(self, session)
+        else:
+            self._reportlab_editor_prozess = original_dokument_starten(session)
         # Weder Spec noch Vorschau werden beim bloßen Öffnen ersetzt.
         # Erst explizit gespeicherte PDF-Änderungen übernehmen.
         if not hasattr(self, '_reportlab_dokument_timer'):
@@ -172,6 +397,9 @@ class DokumentDesignerMixin:
 
     def _reportlab_dokument_pruefen(self):
         """Übernimmt nur vollständig atomar gespeicherte Revisionen."""
+        from ui.designer_host_security import designer_access_allowed
+        if not designer_access_allowed(self):
+            return
         process = getattr(self, '_reportlab_editor_prozess', None)
         if process is not None and process.poll() is not None:
             self._reportlab_editor_prozess = None
@@ -187,6 +415,9 @@ class DokumentDesignerMixin:
             action = host_consume(session)
             if action:
                 self._sortware_editor_aktion(action)
+                if self.isVisible():
+                    from ui.embedded_designer import refresh_designer
+                    refresh_designer(self)
         native = getattr(self, '_reportlab_original_session', None)
         if native:
             try:
@@ -223,6 +454,9 @@ class DokumentDesignerMixin:
 
     def _sortware_editor_aktion(self, action):
         """Use the actual Sortware form and save workflow, including all plugins."""
+        if action.startswith('document-field:') and getattr(self,'_embedded_designer',False):
+            from ui.designer_document_fields import open_document_field
+            return open_document_field(self,action.split(':',1)[1])
         if action == 'cancel':
             self.reject()
             return
@@ -244,7 +478,10 @@ class DokumentDesignerMixin:
             current=laden(path)
             source=self._reportlab_dokument_quellvorlage
             if source:
-                bound=bind_spec(source,context_fuer_beleg(self.app,self._pseudo_record()))
+                record=self._pseudo_record()
+                source=_aktueller_quellstand(source,record)
+                self._reportlab_dokument_quellvorlage=source
+                bound=bind_spec(source,context_fuer_beleg(self.app,record))
                 from services.designer_merge import merge_document_layout
                 merged=merge_document_layout(current['spec'],self._reportlab_dokument_letzter_bind,bound)
                 host_update(path,merged,current['revision'])
@@ -259,6 +496,9 @@ class DokumentDesignerMixin:
                             node['props']['_output']=deepcopy(self._pseudo_record().get('ausgabe') or {})
                 merged=prepare_headers(merged)
                 if merged!=current['spec']:host_update(path,merged,current['revision'])
+            if hasattr(self, "form_tabs"):
+                from ui.designer_document_fields import configure_document_host
+                configure_document_host(self,path,laden(path)["spec"])
             return
         if action.startswith('tab:') and getattr(self,'_embedded_designer',False):
             from ui.embedded_designer import open_data_dialog

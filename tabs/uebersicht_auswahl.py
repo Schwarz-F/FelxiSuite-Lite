@@ -82,13 +82,14 @@ class UebersichtAuswahl:
 
 
     def _schedule_update_buttons(self):
-        timer = getattr(self, '_auswahl_update_timer', None)
+        timer = getattr(self, '_selection_update_timer', None)
         if timer is None:
             self._update_buttons()
             return
         timer.start()
 
     def _update_buttons(self):
+        getattr(self, "_vertragsdetail_aktualisieren", lambda: None)()
         aktuelle_zeile = self.tree.currentItem()
         selection_model = self.tree.selectionModel()
         selected_count = (self.tree.selectedItemCount()
@@ -145,18 +146,27 @@ class UebersichtAuswahl:
     def _effektive_rechnungen(self, recs):
         """Für die Rechnungs-Tools: die Rechnung/Anforderung selbst, bzw.
         bei einem Auftrag dessen aktive Rechnung als Unterdokument."""
+        # Alle ausgewählten Aufträge gemeinsam auflösen. Die letzte aktive
+        # Rechnung je Nummer ist weiterhin dieselbe wie in der Belegliste.
+        nummern = {r.get("rechnungsnummer", "") for r in recs
+                   if r.get("typ") == "Bestellung"}
+        rechnung_je_auftrag = {}
+        if nummern:
+            for x in self.app.belege_records:
+                nr = x.get("bestellnr")
+                if (nr in nummern and x.get("typ") in ("Rechnung", "Anforderung")
+                        and x.get("status") != "storniert" and not x.get("entwurf")):
+                    rechnung_je_auftrag[nr] = x
+        from core.sammelrechnung import ist_sammelbeleg,historische_sammelbindung
+        def zahlbar(r):return not (ist_sammelbeleg(r) or historische_sammelbindung(r,self.app.belege_records))
         out = []
         for r in recs:
+            if not zahlbar(r):continue
             if r.get("typ") in ("Rechnung", "Anforderung", "Reisekostenabrechnung") or ist_finanzbeleg(r):
                 out.append(r)
             elif r.get("typ") == "Bestellung":
-                nr = r.get("rechnungsnummer", "")
-                subs = [x for x in self.app.belege_records
-                        if x.get("bestellnr") == nr
-                        and x.get("typ") in ("Rechnung", "Anforderung")
-                        and x.get("status") not in ("storniert",)
-                        and not x.get("entwurf")]
-                if subs:
-                    out.append(subs[-1])       # jüngste Rechnung
+                rechnung = rechnung_je_auftrag.get(r.get("rechnungsnummer", ""))
+                if rechnung is not None and zahlbar(rechnung):
+                    out.append(rechnung)
         return out
 

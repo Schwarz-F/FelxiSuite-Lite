@@ -126,7 +126,7 @@ def zusatzleistungen(values):
         titel = str(get('titel') or '').strip()
         anbieter = str(get('anbieter') or '').strip()
         link = str(get('link') or '').strip()
-        preis_raw = str(get('preis_wert') or '').strip()
+        preis_raw = str(get('preis_wert')).strip() if get('preis_wert') is not None else ''
         if not any((titel, anbieter, link, preis_raw, get('beginn'), get('ende'),
                     get('von'), get('nach'), get('details'), get('notiz'))):
             continue

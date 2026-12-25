@@ -4,14 +4,14 @@ Der Plan ist die Qt-unabhängige Fachschicht für QAbstractItemModel und
 QTreeView. Die Bedienlogik (Kontextmenüs, Spalten und Ribbon) bleibt
 über stabile Beleg-IDs an die Modellansicht angebunden.
 
-Wichtig: Die Reihenfolge und Zuordnung entsprechen dem bisherigen Qt-Aufbau.
-Bei gleichen Belegnummern hat bislang der letzte sichtbare Datensatz Vorrang;
-diese Legacy-Regel wird nicht stillschweigend geändert.
+Die Reihenfolge entspricht dem bisherigen Qt-Aufbau. Referenzen werden
+mandantengenau aufgelöst; mehrdeutige Altbestände bleiben auf Wurzelebene.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
+from core.beleg_hierarchie import firmenindex, firmenschluessel, gleiche_firma
 
 
 @dataclass(frozen=True)
@@ -74,12 +74,22 @@ def baum_planen(
                and r.get("typ") not in ("Storno", "Abbruch", "Angebot")
                and not (r.get("typ") == "Quittung" and r.get("quittung_fuer"))]
 
-    best_nach_nummer: dict[str, Mapping[str, Any]] = {}
-    normal_nach_nummer: dict[str, Mapping[str, Any]] = {}
-    for record in bestellungen:
-        best_nach_nummer[record.get("rechnungsnummer", "")] = record
-    for record in normale:
-        normal_nach_nummer[record.get("rechnungsnummer", "")] = record
+    index = firmenindex()
+    def nach_nummer(records):
+        result = {}
+        for record in records:
+            nummer = record.get("rechnungsnummer")
+            if nummer:
+                key = (nummer, firmenschluessel(record, index))
+                result[key] = record if key not in result else None
+        return result
+
+    best_nach_nummer = nach_nummer(bestellungen)
+    normal_nach_nummer = nach_nummer(normale)
+
+    def zuordnen(index_map, record, nummer):
+        return index_map.get((nummer, firmenschluessel(record, index))) if nummer else None
+
     normal_objekte = {id(record) for record in normale}
 
     eintraege: list[BaumEintrag] = []
@@ -95,13 +105,12 @@ def baum_planen(
     for record in bestellungen:
         aufnehmen(record)
     for record in angebote:
-        parent = best_nach_nummer.get(record.get("bestellung_fuer") or "") \
-            if record.get("bestellung_fuer") else None
+        parent = zuordnen(best_nach_nummer,record,record.get("bestellung_fuer"))
         aufnehmen(record, parent)
     for record in normale:
         referenz = record.get("rechnung_fuer") or ""
-        parent = (normal_nach_nummer.get(referenz) if referenz else None) \
-            or best_nach_nummer.get(record.get("bestellnr") or "")
+        parent = zuordnen(normal_nach_nummer,record,referenz) \
+            or zuordnen(best_nach_nummer,record,record.get("bestellnr"))
         if parent is record or ist_intern(record.get("typ", "")):
             parent = None
         aufnehmen(record, parent)
@@ -110,31 +119,39 @@ def baum_planen(
     for korrektur, rechnung in korrekturen:
         # Bei unvollständigen alten Daten wurde bisher ein KeyError ausgelöst;
         # statt falsch zuzuordnen wird der Sonderbeleg als Top-Level gezeigt.
-        parent = rechnung if id(rechnung) in normal_objekte else None
+        parent = rechnung if id(rechnung) in normal_objekte and gleiche_firma(korrektur,rechnung,index) else None
         aufnehmen(korrektur, parent, gruppieren=False)
         if suche_aktiv and parent is not None:
             expandieren.append(rechnung.get("id"))
 
     for record in bonspiegel:
-        parent = normal_nach_nummer.get(record.get("bon_fuer", ""))
+        parent = zuordnen(normal_nach_nummer,record,record.get("bon_fuer"))
         aufnehmen(record, parent, gruppieren=False)
     for record in stornos:
-        parent = normal_nach_nummer.get(record.get("storno_fuer", "")) \
-            or best_nach_nummer.get(record.get("bestellnr") or "")
+        parent = zuordnen(normal_nach_nummer,record,record.get("storno_fuer")) \
+            or zuordnen(best_nach_nummer,record,record.get("bestellnr"))
         aufnehmen(record, parent)
     for record in quittungen:
-        parent = normal_nach_nummer.get(record.get("quittung_fuer", ""))
+        parent = zuordnen(normal_nach_nummer,record,record.get("quittung_fuer"))
         aufnehmen(record, parent, gruppieren=False)
     for record in abbrueche:
-        parent = best_nach_nummer.get(record.get("bestellnr") or "")
+        parent = zuordnen(best_nach_nummer,record,record.get("bestellnr"))
         aufnehmen(record, parent, gruppieren=False)
 
     # Wawi liefert seine eigene Liste; sie wird in umgekehrter Reihenfolge
     # an existierende Aufträge gehängt. Fehlende Aufträge nicht erfinden.
     if bestellungen:
+        global_best = {}
+        for r in bestellungen:
+            nummer = r.get("rechnungsnummer")
+            if nummer:
+                global_best[nummer] = r if nummer not in global_best else None
         for lieferschein in reversed(wawi_lieferscheine):
             nummer = (lieferschein.get("bestellnr") or "").strip()
-            parent = best_nach_nummer.get(nummer) if nummer else None
+            if lieferschein.get("unternehmen_profil") or lieferschein.get("firma_snapshot"):
+                parent = zuordnen(best_nach_nummer,lieferschein,nummer)
+            else:
+                parent = global_best.get(nummer) if nummer else None
             if parent is not None:
                 aufnehmen(lieferschein, parent, gruppieren=False, art="wawi")
 

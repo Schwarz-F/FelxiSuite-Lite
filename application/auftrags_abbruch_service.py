@@ -14,6 +14,7 @@ from uuid import uuid4
 from application.berechtigungen import FachlicheBerechtigung
 from application.beleg_batch_service import BelegKonflikt
 from core.auftrag_folgeregeln import abbruch_aktion
+from core.beleg_hierarchie import firmenschluessel, firmenindex
 
 
 @dataclass
@@ -47,14 +48,17 @@ def bereite_auftragsabbruch_vor(
     vorhanden = batch.eintraege()
     reserviert = {str(r.get('rechnungsnummer') or '') for r in vorhanden}
     vorhandene_objekte = {id(r) for r in vorhanden}
-    vorhandene_stornos = {str(r.get('storno_fuer')) for r in vorhanden
-                          if r.get('storno_fuer')}
-    vorhandene_abbrueche = {str(r.get('bestellnr')) for r in vorhanden
+    index = firmenindex()
+    def bezug(r, feld):
+        return (firmenschluessel(r, index), str(r.get(feld) or ''))
+
+    vorhandene_stornos = {bezug(r, 'storno_fuer') for r in vorhanden if r.get('storno_fuer')}
+    vorhandene_abbrueche = {bezug(r, 'bestellnr') for r in vorhanden
                            if r.get('typ') == 'Abbruch' and r.get('bestellnr')}
     kinder = defaultdict(list)
     for record in vorhanden:
         if record.get('typ') != 'Bestellung' and record.get('bestellnr'):
-            kinder[record.get('bestellnr')].append(record)
+            kinder[bezug(record, 'bestellnr')].append(record)
     storniert = set()
 
     def ist_bestand(record):
@@ -67,11 +71,11 @@ def bereite_auftragsabbruch_vor(
 
     def dokument_stornieren(original, auftrag_nr=None):
         nr = str(original.get('rechnungsnummer') or '')
-        if not nr or nr in storniert or not ist_bestand(original):
+        if not nr or bezug(original, 'rechnungsnummer') in storniert or not ist_bestand(original):
             raise BelegKonflikt('Stornobeleg fehlt, ist doppelt oder nicht im Bestand')
         if original.get('status') in ('storniert', 'abgebrochen'):
             raise BelegKonflikt(f'{nr} ist bereits abgeschlossen')
-        if nr in vorhandene_stornos:
+        if bezug(original, 'rechnungsnummer') in vorhandene_stornos:
             raise BelegKonflikt(f'Für {nr} liegt bereits ein Stornonachweis vor')
         if not stornierbar(original.get('typ', '')):
             raise BelegKonflikt(f'{nr} ist nach Dokumenttypregeln nicht stornierbar')
@@ -87,9 +91,9 @@ def bereite_auftragsabbruch_vor(
         result.stornos.append((original, nachweis))
         if lager_relevant(original):
             result.lager_rueckgaben.append(original)
-        storniert.add(nr)
+        storniert.add(bezug(original, 'rechnungsnummer'))
         if auftrag_nr:
-            batch.verlauf(auftrag_nr, f"{original.get('typ')} {nr} bei Abbruch: stornieren")
+            batch.verlauf(auftrag_nr, f"{original.get('typ')} {nr} bei Abbruch: stornieren", bezug=original)
 
     # Die explizit ausgewählten Einzelbelege, deren Elternauftrag gerade
     # abgebrochen wird, nicht zusätzlich doppelt stornieren.
@@ -99,7 +103,7 @@ def bereite_auftragsabbruch_vor(
         raise BelegKonflikt('Doppelte oder fehlende Auftragsnummern')
     if len({id(r) for r in bestellungen}) != len(bestellungen):
         raise BelegKonflikt('Doppelter Auftrag in der Auswahl')
-    auftrag_set = set(auftragsnummern)
+    auftrag_set = {bezug(r, 'rechnungsnummer') for r in bestellungen}
 
     for bestellung, nr in zip(bestellungen, auftragsnummern):
         if (not ist_bestand(bestellung) or bestellung.get('typ') != 'Bestellung'
@@ -108,21 +112,21 @@ def bereite_auftragsabbruch_vor(
         grund = str(gruende.get(nr) or '').strip()
         if not grund:
             raise ValueError(f'Für Auftrag {nr} ist ein Abbruchgrund erforderlich')
-        if nr in vorhandene_abbrueche:
+        if bezug(bestellung, 'rechnungsnummer') in vorhandene_abbrueche:
             raise BelegKonflikt(f'Für Auftrag {nr} existiert bereits ein Abbruch')
         nummer_reservieren(f'AB-{nr}')
         bearbeitet = batch.bearbeiten(bestellung)
         bearbeitet['status'] = 'abgebrochen'
         bearbeitet['abbruch_grund'] = grund
-        batch.verlauf(nr, f'ABGEBROCHEN: {grund}')
+        batch.verlauf(nr, f'ABGEBROCHEN: {grund}', bezug=bestellung)
         # Kinder aus dem ursprünglichen Bestand betrachten: neu erzeugte
         # Stornodatensätze/Abbruchberichte sollen kein weiteres Kind auslösen.
-        for dokument in kinder.get(nr, ()):
+        for dokument in kinder.get(bezug(bestellung, 'rechnungsnummer'), ()):
             aktion = abbruch_aktion(dokument, unterdokumente_modus, stornierbar)
             if aktion == 'loeschen':
                 batch.entfernen(dokument)
                 result.geloeschte_entwuerfe.append(dokument)
-                batch.verlauf(nr, f"{dokument.get('typ')} {dokument.get('rechnungsnummer')} bei Abbruch: loeschen")
+                batch.verlauf(nr, f"{dokument.get('typ')} {dokument.get('rechnungsnummer')} bei Abbruch: loeschen", bezug=bestellung)
             elif aktion == 'stornieren':
                 dokument_stornieren(dokument, auftrag_nr=nr)
         # Abbruchbericht erbt den endgültigen Verlauf, nicht eine Liste mit
@@ -130,6 +134,7 @@ def bereite_auftragsabbruch_vor(
         bericht = {
             'id': id_fn(), 'rechnungsnummer': f'AB-{nr}', 'typ': 'Abbruch',
             'firma_snapshot': deepcopy(bestellung.get('firma_snapshot', {})),
+            'unternehmen_profil': bestellung.get('unternehmen_profil'),
             'empfaenger': deepcopy(bestellung.get('empfaenger', {})),
             'items': [], 'footer_notes': '',
             'datum': zeitpunkt.strftime('%d.%m.%Y'),
@@ -144,11 +149,11 @@ def bereite_auftragsabbruch_vor(
         result.abbrueche.append(bericht)
 
     for original in einzelbelege:
-        if original.get('bestellnr') in auftrag_set:
+        if bezug(original, 'bestellnr') in auftrag_set:
             continue
         dokument_stornieren(original)
         if original.get('bestellnr'):
             batch.verlauf(
                 original['bestellnr'],
-                f"{original.get('typ')} {original.get('rechnungsnummer')} storniert")
+                f"{original.get('typ')} {original.get('rechnungsnummer')} storniert", bezug=original)
     return result

@@ -17,17 +17,24 @@ from ui.preview_scaling import PreviewScaleCache, pdf_seiten_im_speicher_erlaubt
 
 class VorschauDialog(QDialog):
     def exec(self):
+        if self._festes_pdf is not None:
+            # Contract PDFs retain the modal workflow of the contract archive.
+            return super().exec()
         from ui.browser_shell import browser_exec
         embedded = browser_exec(self)
         return super().exec() if embedded is None else embedded
 
-    def __init__(self, app, rec, parent=None):
+    def __init__(self, app, rec, parent=None, *, festes_pdf=None, pdf_aktionen=None, titel=None):
+        """A fixed PDF uses the same viewer without order-specific rendering/actions."""
         super().__init__(parent)
         self.app = app
         self.rec = rec
         self.bearbeiten_gewuenscht = False
         from core.beleg_vorschau_optionen import vorschau_optionen
-        self._ansichten = vorschau_optionen(rec)
+        self._festes_pdf = festes_pdf
+        self._pdf_aktionen = pdf_aktionen or {}
+        self._ansichten = ({"standard": "pdf", "pdf": True, "bon": False}
+                           if festes_pdf is not None else vorschau_optionen(rec))
         self._modus = self._ansichten["standard"]
         self._pdf_originale = []
         self._scale_cache = PreviewScaleCache(max_entries=6)
@@ -37,7 +44,7 @@ class VorschauDialog(QDialog):
             max_eintraege=3, max_bytes=8_000_000)
         self._letzte_pdf_breite = None
         self._letzte_bon_breite = None
-        self.setWindowTitle(f"{rec.get('typ', '')} "
+        self.setWindowTitle(titel or f"{rec.get('typ', '')} "
                             f"{rec.get('rechnungsnummer', '')} – Vorschau")
         fit_to_screen(self, 760, 860, min_w=620, min_h=520)
         self.setModal(True)
@@ -45,12 +52,19 @@ class VorschauDialog(QDialog):
 
         brow = QHBoxLayout()
         b_edit = QPushButton("Bearbeiten")
+        self._b_edit = b_edit
         b_edit.clicked.connect(self._bearbeiten)
+        if festes_pdf is not None and not self._pdf_aktionen.get("bearbeiten"):
+            b_edit.setEnabled(False)
+            b_edit.setToolTip("Nur ein bearbeitbarer Vertragsentwurf kann hier geändert werden.")
         if rec.get("status") in ("storniert", "abgebrochen") \
                 or rec.get("typ") in ("Storno", "Abbruch"):
             b_edit.setEnabled(False)
             b_edit.setToolTip("Stornierte/abgebrochene Belege sind "
                               "nicht bearbeitbar.")
+        from core.sammelrechnung import ist_sammelbeleg
+        if ist_sammelbeleg(rec):
+            b_edit.setEnabled(False);b_edit.setToolTip("Sammelbeleg – bitte Originalbelege bearbeiten.")
         b_print = QPushButton("Drucken")
         b_print.setProperty("class", "secondary")
         b_print.clicked.connect(self._aktuelle_ansicht_drucken)
@@ -61,9 +75,25 @@ class VorschauDialog(QDialog):
         self._b_bon = b_bon
         b_pdf = QPushButton("PDF exportieren")
         b_pdf.setProperty("class", "secondary")
-        b_pdf.clicked.connect(lambda: app.export_record_pdf(self.rec))
+        self._b_pdf = b_pdf
+        if festes_pdf is not None:
+            b_print.setEnabled(bool(self._pdf_aktionen.get("drucken")))
+            b_pdf.setEnabled(bool(self._pdf_aktionen.get("exportieren")))
+            b_pdf.clicked.connect(lambda: self._pdf_aktionen.get("exportieren", lambda: None)())
+        else:
+            from core.doktypen import doktyp
+            if rec.get("bon_only") or doktyp(rec.get("typ", "")).get("bon_only"):
+                b_pdf.hide()
+            b_pdf.clicked.connect(lambda: app.export_record_pdf(self.rec))
         for b in (b_edit, b_print, b_bon, b_pdf):
             brow.addWidget(b)
+        if rec.get("id") and festes_pdf is None:
+            from services import aerion_mail as mail,akten_mailanlagen
+            if akten_mailanlagen.ziel(app,mail.scope(app),"beleg",rec["id"]) is not None:
+                from ui.aerion_layout import mail_icon_button
+                from ui.akten_mailanlagen import oeffnen
+                brow.addWidget(mail_icon_button("paperclip","Interne Mailanlagen",self,
+                    lambda:oeffnen(app,"beleg",rec["id"],self)))
         quelle = rec.get("import_quelle") or {}
         if quelle.get("datei"):
             from pathlib import Path
@@ -97,9 +127,17 @@ class VorschauDialog(QDialog):
             b_fertig.clicked.connect(self._fertigstellen)
             self._best = best
             brow.addWidget(b_fertig)
-        b_close = QPushButton("Schließen")
+        self._b_feste_ausgabe = None
+        if festes_pdf is not None and self._pdf_aktionen.get("ausgabe"):
+            self._b_feste_ausgabe = QPushButton("Geprüfte PDF-Fassung ausgeben")
+            self._b_feste_ausgabe.setAutoDefault(False)
+            self._b_feste_ausgabe.clicked.connect(self.accept)
+            brow.addWidget(self._b_feste_ausgabe)
+        b_close = QPushButton("Abbrechen" if self._b_feste_ausgabe else "Schließen")
         b_close.setProperty("class", "danger")
-        b_close.clicked.connect(self.accept)
+        b_close.clicked.connect(self.reject if self._b_feste_ausgabe else self.accept)
+        if self._b_feste_ausgabe:
+            b_close.setDefault(True)
         brow.addWidget(b_close)
         lay.addLayout(brow)
 
@@ -129,6 +167,8 @@ class VorschauDialog(QDialog):
         self._render()
 
     def _aktuelle_ansicht_drucken(self):
+        if self._festes_pdf is not None:
+            return self._pdf_aktionen.get("drucken", lambda: None)()
         if self._modus == "bon":
             return self.app.print_bon_for_record(self.rec)
         # Die allgemeine print_record-Weiche routet POS-Quittungen an
@@ -196,6 +236,17 @@ class VorschauDialog(QDialog):
         self._ansicht_leeren()
         self._b_print.setText("Bon drucken" if self._modus == "bon" else "PDF drucken")
         self._b_bon.setVisible(self._modus != "bon" and self._ansichten.get("bon", False))
+        if self._festes_pdf is not None:
+            pics, fehler = render_seiten(self._festes_pdf, breite=680)
+            if fehler or not pics:
+                self.pages.addWidget(QLabel(fehler or "Keine PDF-Seiten verfügbar."))
+                self._seite_waehlen(0)
+                if self._b_feste_ausgabe:
+                    self._b_feste_ausgabe.setEnabled(False)
+                return
+            self._pdf_bilder_anzeigen(pics)
+            self.scroll.viewport().installEventFilter(self)
+            return
         if self._modus == "bon":
             from services.vorschau_rendering import bon_png_fuer_record
             try:
@@ -287,7 +338,7 @@ class VorschauDialog(QDialog):
             self._pdf_originale.append(qpm)
         self._pdf_vorschau_anpassen()
         from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, self._pdf_vorschau_anpassen)
+        QTimer.singleShot(0, self, self._pdf_vorschau_anpassen)
         self._seite_waehlen(0)
 
     def _seite_waehlen(self, n):
@@ -300,12 +351,19 @@ class VorschauDialog(QDialog):
             self.scroll.ensureWidgetVisible(self._page_widgets[self._page_num], 0, 0)
 
     def done(self, result):
+        self.scroll.viewport().removeEventFilter(self)
         self._gemerkte_pdf_seiten = None
         self._bon_vorschau_cache.clear()
         self._ansicht_leeren()
         super().done(result)
 
     def _bearbeiten(self):
+        if self._festes_pdf is not None:
+            if self._pdf_aktionen.get("bearbeiten"):
+                self.bearbeiten_gewuenscht = True
+                self.reject()
+            return
+
         def vor_editor():
             self.bearbeiten_gewuenscht = True
             self.accept()
@@ -313,21 +371,42 @@ class VorschauDialog(QDialog):
         beleg_bearbeiten(self.app, self.rec, self.parent(), vor_editor=vor_editor)
 
 
-def beleg_bearbeiten(app, record, parent, *, vor_editor=None):
+def beleg_bearbeiten(app, record, parent, *, vor_editor=None, editor_vorbereiten=None):
     from core.doktypen import doktyp
-    cfg = doktyp(record.get("typ", ""))
-    entwurf = record.get("entwurf") or record.get("status") == "entwurf"
-    mit_storno = (record.get("typ") != "Rechnung"
-                  and cfg.get("bearbeiten_storno_pflicht") and not entwurf)
-    text = ("Beim Speichern wird das Original storniert und ein Beleg mit neuer Nummer erstellt."
-            if mit_storno else "Änderungen werden unter der bisherigen Dokumentnummer gespeichert.")
-    if (record.get("typ") == "Rechnung" or cfg.get("aenderungsdokument_erstellen")) and not entwurf:
-        text += "\nZusätzlich wird ein Änderungsdokument erstellt."
-    if QMessageBox.question(parent, "Bearbeiten", text + "\nFortfahren?",
-                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+    from core.sammelrechnung import ist_sammelbeleg
+    if ist_sammelbeleg(record):
+        QMessageBox.information(parent,"Sammelbeleg","Sammelbelege sind keine eigenständig bearbeitbaren Rechnungen. Bitte die Originalbelege verwenden.")
+        return False
+    typ = record.get("typ", "")
+    cfg = doktyp(typ)
+    bestellnr = record.get("bestellnr")
+    auftragsentwurf = bool(bestellnr and any(
+        beleg.get("typ") == "Bestellung" and beleg.get("rechnungsnummer") == bestellnr
+        and beleg.get("entwurf")
+        for beleg in getattr(app, "belege_records", ())
+    ))
+    entwurf = bool(record.get("entwurf") or record.get("status") == "entwurf" or auftragsentwurf)
+    folgen = []
+    if not entwurf:
+        if typ != "Rechnung" and cfg.get("bearbeiten_storno_pflicht"):
+            folgen.append("Beim Speichern wird das Original storniert und ein Beleg mit neuer Nummer erstellt.")
+        if typ == "Rechnung" or cfg.get("aenderungsdokument_erstellen"):
+            folgen.append("Beim Speichern wird zusätzlich ein Änderungsdokument erstellt.")
+    if folgen and QMessageBox.question(
+            parent, "Bearbeiten", "\n".join(folgen) + "\nFortfahren?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
         return False
     if vor_editor:
         vor_editor()
     from ui.dokument_editor import DokumentEditor
-    DokumentEditor(app, record.get("typ"), rec=record, parent=parent).exec()
+    editor = DokumentEditor(app, record.get("typ"), rec=record, parent=parent)
+    if editor_vorbereiten is not None:
+        try: bereit = editor_vorbereiten(editor)
+        except Exception:
+            editor.deleteLater()
+            raise
+        if not bereit:
+            editor.deleteLater()
+            return False
+    editor.exec()
     return True

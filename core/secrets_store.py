@@ -37,7 +37,11 @@ def _account(name):
 
 
 def _bekannt(name):
-    return name in SECRET_NAMES or re.fullmatch(r'(?:reise_imap|github_write)_[0-9a-f]{64}', name) is not None
+    return (name in SECRET_NAMES
+            or re.fullmatch(r'(?:reise_imap|github_write|github_issue)_[0-9a-f]{64}', name) is not None
+            or re.fullmatch(r'token_scope_(?:github_(?:read|write|issue)_token|sumup_(?:api|affiliate)_key)', name) is not None
+            or re.fullmatch(r'token_shared_github_(?:write|issue)_token', name) is not None
+            or re.fullmatch(r'token_personal_(?:github_read_token|sumup_(?:api|affiliate)_key)_[0-9a-f]{64}', name) is not None)
 
 
 def _backend():
@@ -59,11 +63,9 @@ def set_secret(name, value):
     keyring = _backend()
     if value:
         keyring.set_password(_SERVICE, account, str(value))
-    else:
-        try:
-            keyring.delete_password(_SERVICE, account)
-        except Exception:
-            pass
+    elif keyring.get_password(_SERVICE, account) is not None:
+        # Eine verweigerte Löschung darf nicht als Erfolg gemeldet werden.
+        keyring.delete_password(_SERVICE, account)
     # Cache erst nach dem erfolgreichen Schreiben invalidieren.
     with _CACHE_LOCK:
         _CACHE.pop(account, None)
@@ -73,7 +75,7 @@ def get_secret(name):
     if not _bekannt(name):
         raise ValueError("Unbekannter Geheimnisname")
     env_key = "SORTWARE_" + name.upper()
-    if os.environ.get(env_key):
+    if not name.startswith(("github_issue_", "token_")) and os.environ.get(env_key):
         return os.environ[env_key]
     account = _account(name)
     with _CACHE_LOCK:

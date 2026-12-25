@@ -56,16 +56,11 @@ class ReportLabBibliothekDialog(QDialog):
         if not eingebettet:
             self.resize(1020, 650)
         self._tasks = []
+        self._beobachtete_bibliotheken = set()
         self._bibliothek = Bibliothek(library_dir())
 
         root = QVBoxLayout(self)
-        intro = QLabel("Eigene und übernommene ReportLab-Vorlagen gestalten und wiederbearbeiten. "
-                       "Jeder Speichervorgang erzeugt eine wiederherstellbare Version. "
-                       "Systemvorlagen werden nicht verändert. Jede Word-Vorlage erhält automatisch ein "
-                       "ReportLab-Gegenstück mit ihren Absätzen, Tabellen und Formatierungen.")
-        intro.setWordWrap(True)
-        if not eingebettet:
-            root.addWidget(intro)
+        from ui.bedienhinweise import als_kurzinfo
         row = QHBoxLayout()
         if not eingebettet:
             row.addWidget(QLabel("Globale ReportLab-Vorlagen:"))
@@ -103,6 +98,8 @@ class ReportLabBibliothekDialog(QDialog):
         self.btn_import = QPushButton("JSON-Vorlage importieren")
         self.btn_import.clicked.connect(self.importieren)
         self.btn_open = QPushButton("Im Designer bearbeiten")
+        als_kurzinfo(self.btn_open, "Beim Speichern wird eine wiederherstellbare Version angelegt. "
+                     "Systemvorlagen werden nicht überschrieben.")
         self.btn_open.clicked.connect(self.bearbeiten)
         self.btn_copy = QPushButton("Duplizieren")
         self.btn_copy.clicked.connect(self.duplizieren)
@@ -146,6 +143,87 @@ class ReportLabBibliothekDialog(QDialog):
         self._watch.timeout.connect(self._check_processes)
         self.refresh()
 
+    def _darf_vertragsvorlagen(self):
+        session = getattr(self.app, "session", None)
+        pruefen = getattr(session, "darf", None)
+        return bool(pruefen("akt_vertraege_vorlage")) if callable(pruefen) else session is None
+
+    def _firmenvorlagen(self):
+        from services import vertragsakte
+        from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
+
+        name = _firmen_name(self.app)
+        profil = next((p for p in _storage.load_profiles() if p.get("profil_name") == name), None)
+        if profil is None or not self._darf_vertragsvorlagen():
+            return None, []
+        lib = vertragsakte.firmenbibliothek(profil)
+        return lib, [m for m in lib.liste() if m.get("dokumenttyp") in VERTRAGSTYPEN]
+
+    def sichtbare_eintraege(self):
+        """Die zentrale Liste zeigt nur die Firmenvarianten des aktiven Profils."""
+        from integrations.reportlab_designer.contract_templates import (
+            VERTRAGSTYPEN, ist_unbearbeiteter_altstandard,
+        )
+
+        firma, varianten = self._firmenvorlagen()
+        firmenname = _firmen_name(self.app)
+        entries = self._bibliothek.liste()
+        aktive = {}
+        if firma is not None:
+            firma_mappings = firma.zuordnungen()
+            for item in varianten:
+                typ = item["dokumenttyp"]
+                item["firmenvariante"] = True
+                item["anzeigename"] = f'{item["name"]} · {firmenname}'
+                pref = firma_mappings.get(typ + "\n")
+                item["altstandard"] = (pref != item["id"]
+                                       and ist_unbearbeiteter_altstandard(firma.hole(item["id"])))
+                if not item["altstandard"] and (typ not in aktive or pref == item["id"]):
+                    aktive[typ] = item["id"]
+        for item in varianten:
+            item["status"] = (("Alter Standard · eigene Firma hat Vorrang"
+                               if item["dokumenttyp"] in aktive else "Alter Standard · zentraler Standard aktiv")
+                              if item["altstandard"] else "Aktive Firmenvorlage" if aktive.get(item["dokumenttyp"]) == item["id"]
+                              else "Firmenvorlage")
+        global_mapping = self._bibliothek.zuordnungen()
+        global_aktiv = {item["dokumenttyp"]: item["id"] for item in entries
+                        if item.get("dokumenttyp") in VERTRAGSTYPEN and not item.get("unternehmen")
+                        and global_mapping.get(item["dokumenttyp"] + "\n") == item["id"]}
+        for item in entries:
+            typ = item.get("dokumenttyp")
+            if typ not in VERTRAGSTYPEN:
+                continue
+            if typ in global_aktiv and global_aktiv[typ] != item["id"] and item.get("builtin_key"):
+                item["status"] = "Mitgelieferter Standard · zentrale Zuordnung hat Vorrang"
+            elif item.get("builtin_key") or global_aktiv.get(typ) == item["id"]:
+                item["status"] = ("Zentraler Standard · Firmenvorlage hat Vorrang"
+                                  if typ in aktive else "Zentraler Vertragsstandard")
+        return entries + varianten
+
+    def bibliothek_fuer(self, ident):
+        if not ident:
+            return self._bibliothek
+        # Aktives Unternehmen erneut prüfen, auch wenn seit der Auswahl
+        # das Firmenprofil gewechselt wurde.
+        firma, varianten = self._firmenvorlagen()
+        if firma is not None and any(m["id"] == ident for m in varianten):
+            return firma
+        return self._bibliothek
+
+    def vorlage_aktivierbar(self, ident):
+        from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
+        if not ident:
+            return False
+        lib = self.bibliothek_fuer(ident)
+        try:
+            typ = lib.hole(ident)["meta"].get("dokumenttyp")
+        except (OSError, ValueError):
+            return False
+        return typ not in VERTRAGSTYPEN or self._darf_vertragsvorlagen()
+
+    def vorlage_bearbeitbar(self, ident):
+        return self.vorlage_aktivierbar(ident)
+
     def refresh(self, *_):
         # Sortware kann zwischen separaten Datenverzeichnissen wechseln;
         # ein altes Dialogobjekt darf nie weiter in der vorherigen Ablage speichern.
@@ -156,10 +234,12 @@ class ReportLabBibliothekDialog(QDialog):
         try:
             from integrations.reportlab_designer.system_templates import alle_systemvorlagen_sichern
             alle_systemvorlagen_sichern(self._bibliothek)
-            entries = self._bibliothek.liste()
+            from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
+            entries = self.sichtbare_eintraege()
             self.table.setRowCount(len(entries))
             for row, m in enumerate(entries):
-                fields = [m.get("name", ""), m.get("dokumenttyp", ""),
+                typ = m.get("dokumenttyp", "")
+                fields = [m.get("anzeigename", m.get("name", "")), VERTRAGSTYPEN.get(typ, typ),
                           f"v{m.get('revision', 1)}",
                           m.get("status", "Entwurf"), m.get("geaendert", "")]
                 for col, value in enumerate(fields):
@@ -171,7 +251,7 @@ class ReportLabBibliothekDialog(QDialog):
             if entries and not self.auswahl():
                 self.table.setCurrentCell(0, 0)
                 self.table.selectRow(0)
-            self.count.setText(f"{len(entries)} globale Vorlagen · Benutzerablage")
+            self.count.setText(f"{len(entries)} Vorlagen · Benutzerablage")
             errors = getattr(self._bibliothek, "konvertierungsfehler", {})
             if errors:
                 self.count.setText(self.count.text() + f" · {len(errors)} nicht konvertierbar")
@@ -181,7 +261,7 @@ class ReportLabBibliothekDialog(QDialog):
             QMessageBox.warning(self, "Vorlagenbibliothek", str(exc))
 
     def _auswahl_aktualisieren(self):
-        selected = bool(self.auswahl())
+        selected = bool(self.auswahl()) and self.vorlage_bearbeitbar(self.auswahl())
         for name in ("btn_open", "btn_copy", "btn_restore", "btn_archive",
                      "btn_activate", "btn_default"):
             btn = getattr(self, name, None)
@@ -191,7 +271,7 @@ class ReportLabBibliothekDialog(QDialog):
             action.setEnabled(button.isEnabled())
         if selected:
             try:
-                notes = self._bibliothek.hole(self.auswahl())["spec"].get("conversion_notes", [])
+                notes = self.bibliothek_fuer(self.auswahl()).hole(self.auswahl())["spec"].get("conversion_notes", [])
                 notes = list(notes) + [f"{key}: {reason}" for key, reason in
                          getattr(self._bibliothek, "konvertierungsfehler", {}).items()]
                 self.count.setToolTip("\n".join(notes))
@@ -215,23 +295,29 @@ class ReportLabBibliothekDialog(QDialog):
     def _starten(self, ident):
         try:
             from integrations.reportlab_designer.field_catalog import exportieren
-            exportieren(self._bibliothek.root)
+            if not self.vorlage_bearbeitbar(ident):
+                raise VorlagenFehler("Keine Berechtigung für diese Vorlage.")
+            lib = self.bibliothek_fuer(ident)
+            exportieren(lib.root)
             from integrations.reportlab_designer.launcher import starten
-            proc = starten(ident, self._bibliothek.root)
+            proc = starten(ident, lib.root)
             self._tasks.append(proc)
+            self._beobachtete_bibliotheken.add(lib.root)
             self._watch.start()
         except (OSError, VorlagenFehler) as exc:
             QMessageBox.warning(self, "Designer starten", str(exc))
 
     def _check_processes(self):
         aktive = [proc for proc in self._tasks if proc.poll() is None]
-        catalog = self._bibliothek.root / "katalog.json"
-        aktualisiert = catalog.stat().st_mtime_ns if catalog.exists() else None
+        catalogs = [p / "katalog.json" for p in sorted(
+            self._beobachtete_bibliotheken | {self._bibliothek.root})]
+        aktualisiert = tuple(c.stat().st_mtime_ns if c.exists() else None for c in catalogs)
         if len(aktive) != len(self._tasks) or aktualisiert != getattr(self, "_last_catalog_stamp", None):
             self.refresh()
         self._last_catalog_stamp = aktualisiert
         self._tasks = aktive
         if not aktive:
+            self._beobachtete_bibliotheken.clear()
             self._watch.stop()
 
     def neu(self):
@@ -303,13 +389,16 @@ class ReportLabBibliothekDialog(QDialog):
         ident = self.auswahl()
         if not ident:
             return
-        original = self._bibliothek.hole(ident)["meta"]
+        if not self.vorlage_bearbeitbar(ident):
+            return
+        lib = self.bibliothek_fuer(ident)
+        original = lib.hole(ident)["meta"]
         name, ok = QInputDialog.getText(self, "Vorlage duplizieren", "Name:",
                                         text=original["name"] + " – Kopie")
         if not ok or not name.strip():
             return
         try:
-            meta = self._bibliothek.duplizieren(ident, name)
+            meta = lib.duplizieren(ident, name)
         except (VorlagenFehler, OSError) as exc:
             return QMessageBox.warning(self, "Duplizieren", str(exc))
         self.refresh()
@@ -320,7 +409,10 @@ class ReportLabBibliothekDialog(QDialog):
         ident = self.auswahl()
         if not ident:
             return
-        meta = self._bibliothek.hole(ident)["meta"]
+        if not self.vorlage_bearbeitbar(ident):
+            return
+        lib = self.bibliothek_fuer(ident)
+        meta = lib.hole(ident)["meta"]
         if meta["revision"] <= 1:
             return QMessageBox.information(self, "Version", "Es gibt noch keine ältere Version.")
         values = [f"v{n}" for n in range(meta["revision"] - 1, 0, -1)]
@@ -329,7 +421,7 @@ class ReportLabBibliothekDialog(QDialog):
         if not ok:
             return
         try:
-            self._bibliothek.wiederherstellen(ident, int(version[1:]))
+            lib.wiederherstellen(ident, int(version[1:]))
         except (VorlagenFehler, OSError) as exc:
             return QMessageBox.warning(self, "Wiederherstellen", str(exc))
         self.refresh()
@@ -338,9 +430,15 @@ class ReportLabBibliothekDialog(QDialog):
         ident = self.auswahl()
         if not ident:
             raise VorlagenFehler("Bitte zuerst eine ReportLab-Vorlage auswählen.")
-        meta = self._bibliothek.hole(ident)["meta"]
+        if not self.vorlage_aktivierbar(ident):
+            raise VorlagenFehler("Keine Berechtigung für diese Vorlage.")
+        lib = self.bibliothek_fuer(ident)
+        meta = lib.hole(ident)["meta"]
+        from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
+        if meta.get("dokumenttyp") in VERTRAGSTYPEN:
+            return ident, meta["dokumenttyp"], "" if lib.root == self._bibliothek.root else _firmen_name(self.app)
         from core.doktypen import load_doktypen
-        types = sorted({str(key) for key in load_doktypen() if str(key).strip()})
+        types = sorted({str(key) for key in load_doktypen() if str(key).strip() and key not in VERTRAGSTYPEN})
         default = str(meta.get("dokumenttyp") or "").strip()
         if default and default not in types:
             types.insert(0, default)
@@ -358,13 +456,17 @@ class ReportLabBibliothekDialog(QDialog):
     def aktivieren(self):
         try:
             ident, typ, firma = self._zuordnungs_parameter()
+            from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
+            name = VERTRAGSTYPEN.get(typ, typ)
+            bereich = f"für {firma}" if firma else "als Standard für Unternehmen ohne eigene Vorlage"
+            if typ not in VERTRAGSTYPEN:
+                bereich = "für alle Unternehmen"
             if QMessageBox.question(
                     self, "Designer-Vorlage aktivieren",
-                    f"Die Vorlage wird künftig für ReportLab-Dokumente vom Typ „{typ}“"
-                    " für alle Unternehmen verwendet. Fortfahren?"
+                    f'Die Vorlage wird künftig für „{name}“ {bereich} verwendet. Fortfahren?'
                     ) != QMessageBox.Yes:
                 return
-            self._bibliothek.zuordnen(ident, typ, firma)
+            self.bibliothek_fuer(ident).zuordnen(ident, typ)
             self.refresh()
             QMessageBox.information(self, "ReportLab", "Vorlage aktiviert. Die bisherige Standardvorlage bleibt erhalten.")
         except (VorlagenFehler, ValueError, OSError) as exc:
@@ -372,22 +474,24 @@ class ReportLabBibliothekDialog(QDialog):
 
     def standard_wiederherstellen(self):
         try:
-            _ident, typ, firma = self._zuordnungs_parameter()
-            self._bibliothek.zuordnen(None, typ, firma)
+            ident, typ, firma = self._zuordnungs_parameter()
+            self.bibliothek_fuer(ident).zuordnen(None, typ)
             self.refresh()
-            QMessageBox.information(self, "ReportLab", "Für diesen Dokumenttyp gilt wieder die Standardvorlage.")
+            text = ("Die ausdrückliche Zuordnung wurde entfernt; bestehende Firmenvorlagen bleiben erhalten."
+                    if firma else "Für Unternehmen ohne eigene Vorlage gilt wieder die Standardvorlage.")
+            QMessageBox.information(self, "ReportLab", text)
         except (VorlagenFehler, ValueError, OSError) as exc:
             QMessageBox.warning(self, "ReportLab", str(exc))
 
     def archivieren(self):
         ident = self.auswahl()
-        if not ident:
+        if not ident or not self.vorlage_bearbeitbar(ident):
             return
         if QMessageBox.question(self, "Vorlage archivieren",
                                 "Vorlage aus der aktiven Liste entfernen? Alle Versionen bleiben erhalten.") != QMessageBox.Yes:
             return
         try:
-            self._bibliothek.archivieren(ident)
+            self.bibliothek_fuer(ident).archivieren(ident)
         except (VorlagenFehler, OSError) as exc:
             return QMessageBox.warning(self, "Archivieren", str(exc))
         self.refresh()

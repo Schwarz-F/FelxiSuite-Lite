@@ -56,11 +56,17 @@ class SumUpFehler(Exception):
 def load_konfig(*, include_secrets=True):
     """Lädt die Reader-Liste und bei Bedarf die SumUp-Zugangsdaten."""
     from settings import load_settings
-    s = load_settings(include_secrets=include_secrets)
+    from core import token_zugriff
+    s = load_settings(include_secrets=False)
+    session = token_zugriff.active_session()
+
+    def token(kind):
+        return token_zugriff.get_token(kind, session).strip() if include_secrets else ''
+
     return {
-        "api_key": (s.get("sumup_api_key") or "").strip(),
+        "api_key": token("sumup_api_key"),
         "merchant_code": (s.get("sumup_merchant_code") or "").strip(),
-        "affiliate_key": (s.get("sumup_affiliate_key") or "").strip(),
+        "affiliate_key": token("sumup_affiliate_key"),
         "readers": list(s.get("sumup_readers") or []),
     }
 
@@ -72,7 +78,7 @@ def konfig_fehler(konfig=None):
         ("API-Key", "api_key"), ("Merchant-Code", "merchant_code"))
         if not k.get(key)]
     if fehlt:
-        return ("SumUp nicht konfiguriert (Einstellungen > SumUp): "
+        return ("SumUp nicht konfiguriert (Einstellungen > Zugangsdaten / SumUp-Terminals): "
                 + ", ".join(fehlt))
     return None
 

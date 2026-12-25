@@ -28,6 +28,8 @@ class BelegBatch:
 
     def __init__(self, belege):
         self._belege = belege
+        from core.normalized_store import _digest
+        self._basis_digest = _digest(belege)
         self._staged = list(belege)
         self._updates = {}  # id(original) -> (original, bearbeitete Kopie)
         # Identitaetsindex: bei vielen parallel bearbeiteten Belegen muss
@@ -152,14 +154,19 @@ class BelegBatch:
             return record
         return None
 
-    def verlauf(self, nummer, text, *, zeit=None):
+    def verlauf(self, nummer, text, *, zeit=None, bezug=None):
         self._offen()
         if not nummer:
             return False
-        record = next((r for r in self._staged if r.get('typ') == 'Bestellung'
-                       and r.get('rechnungsnummer') == nummer), None)
-        if record is None:
+        kandidaten = [r for r in self._staged if r.get('typ') == 'Bestellung'
+                      and r.get('rechnungsnummer') == nummer]
+        if bezug is not None:
+            from core.beleg_hierarchie import gleiche_firma, firmenindex
+            index = firmenindex()
+            kandidaten = [r for r in kandidaten if gleiche_firma(r, bezug, index)]
+        if len(kandidaten) != 1:
             return False
+        record = kandidaten[0]
         # Neu erzeugte Belege dürfen direkt bearbeitet werden; bei vorhandenen
         # Belegen wird eine private Kopie erstellt.
         if id(record) in self._original_ids:
@@ -177,34 +184,38 @@ class BelegBatch:
         ursprüngliche UI-Liste und ihre Bestandsobjekte unangetastet.
         """
         self._offen()
-        with storage.transaction():
-            if pruefe_bestand:
-                # Der Vergleich erfolgt NACH der SQLite-Schreibsperre. Ein
-                # inzwischen gespeicherter fremder Datensatz darf nicht durch
-                # eine veraltete Qt-Ansicht wieder ueberschrieben werden.
-                from core.normalized_store import _digest
-                if _digest(storage.load_belege()) != _digest(self._belege):
-                    raise BelegKonflikt(
-                        'Der Belegbestand wurde zwischenzeitlich geaendert. '
-                        'Bitte die Uebersicht aktualisieren und erneut versuchen.')
-            stand = self._staged
-            if not self._entfernungen and len(stand) >= len(self._belege):
-                positionen = []
-                for pos, original in enumerate(self._belege):
-                    if stand[pos] is original:
-                        continue
-                    update = self._updates.get(id(original))
-                    if update is None or stand[pos] is not update[1]:
-                        break
-                    positionen.append(pos)
-                else:
-                    stand = storage.BelegAenderungen(stand, self._belege, positionen)
-            storage.save_belege(stand)
-            # Optional: z.B. Lager-Rueckbuchung im selben SQLite-Commit.
-            # Jede Exception rollt beide Speicherbereiche zurueck, bevor
-            # die urspruenglichen UI-Belegobjekte veroeffentlicht werden.
-            if vor_commit is not None:
-                vor_commit()
+        from core.normalized_store import _digest
+        from core.record_operations import DatensatzKonflikt
+        try:
+            with storage.transaction():
+                stand = self._staged
+                # Ein unberührter Delta-Bestand wird im SQL-Schreiblock
+                # bereits Zeile für Zeile geprüft. Löschung, direkte
+                # Änderungen oder sonstiger Fallback prüfen die initiale
+                # Basis, nicht eine später veränderte UI-Liste.
+                basis_unveraendert = _digest(self._belege) == self._basis_digest
+                if not self._entfernungen and basis_unveraendert and len(stand) >= len(self._belege):
+                    positionen = []
+                    for pos, original in enumerate(self._belege):
+                        if stand[pos] is original:
+                            continue
+                        update = self._updates.get(id(original))
+                        if update is None or stand[pos] is not update[1]:
+                            break
+                        positionen.append(pos)
+                    else:
+                        stand = storage.BelegAenderungen(stand, self._belege, positionen,
+                                                        self._basis_digest)
+                if pruefe_bestand or not isinstance(stand, storage.BelegAenderungen):
+                    if _digest(storage.load_belege(firmenmigration=False)) != self._basis_digest:
+                        raise BelegKonflikt(
+                            'Der Belegbestand wurde zwischenzeitlich geaendert. '
+                            'Bitte die Uebersicht aktualisieren und erneut versuchen.')
+                storage.save_belege(stand)
+                if vor_commit is not None:
+                    vor_commit()
+        except DatensatzKonflikt as exc:
+            raise BelegKonflikt(str(exc)) from exc
         for original, neu in self._updates.values():
             # Kein quadratischer Scan durch alle staged-Belege pro Update.
             index = self._indices.get(id(neu))

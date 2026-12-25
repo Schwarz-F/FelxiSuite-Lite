@@ -199,6 +199,7 @@ ICON_AKZENT = {
     "swap": "#3b82f6", "box_in": "#34d399", "box_out": "#f87171",
     "tag": "#38bdf8", "cart": "#ef4444", "card": "#38bdf8",
     "split": "#38bdf8", "group": "#60a5fa", "list": "#60a5fa",
+    "sort_newest": "#60a5fa", "sort_oldest": "#60a5fa", "paperclip": "#38bdf8",
     "history": "#22d3ee", "edit": "#f59e0b", "eye": "#94a3b8",
     "file_text": "#60a5fa", "x_circle": "#ef4444", "refresh": "#38bdf8",
     "clock_off": "#94a3b8", "sliders": "#94a3b8", "credit_card": "#38bdf8",
@@ -306,7 +307,10 @@ def saved_subpage_for(modul_titel, untertitel_liste):
 def merke_unterseite(modul_titel, untertitel):
     """Unterseiten-Wahl eines Moduls persistieren."""
     d = _ui_state()
-    d.setdefault("unterseiten", {})[modul_titel] = untertitel
+    unterseiten = d.setdefault("unterseiten", {})
+    if unterseiten.get(modul_titel) == untertitel:
+        return
+    unterseiten[modul_titel] = untertitel
     _save_ui_state(d)
 
 
@@ -446,7 +450,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        from ui.tab_style import NAV_ABSTAND_INHALT, NAV_RAND, NAV_ZEILENABSTAND
+        root.setSpacing(NAV_ABSTAND_INHALT)
 
         # ---------------- Sidebar ----------------
         self.sidebar = QFrame()
@@ -478,6 +483,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         brand_col.setSpacing(0)
         self.brand_name = QLabel("FelxiSuite Lite")
         self.brand_name.setObjectName("brandName")
+        from ui.fenster_titelaktionen import marke_verbinden
+        marke_verbinden(self.brand_mark, self.brand_name)
         self.brand_sub = QLabel("")
         self.brand_sub.setObjectName("brandSub")
         brand_col.addWidget(self.brand_name)
@@ -507,14 +514,14 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         nav_host = QWidget()
         nav_host.setObjectName("navHost")
         self.nav_lay = QVBoxLayout(nav_host)
-        self.nav_lay.setContentsMargins(8, 10, 8, 10)
-        self.nav_lay.setSpacing(1)
+        self.nav_lay.setContentsMargins(*([NAV_RAND] * 4))
+        self.nav_lay.setSpacing(NAV_ZEILENABSTAND)
         self.nav_lay.addStretch(1)
         sub_host = QWidget()
         sub_host.setObjectName("subNavHost")
         self.sub_lay = QVBoxLayout(sub_host)
-        self.sub_lay.setContentsMargins(8, 6, 8, 10)
-        self.sub_lay.setSpacing(1)
+        self.sub_lay.setContentsMargins(*([NAV_RAND] * 4))
+        self.sub_lay.setSpacing(NAV_ZEILENABSTAND)
         self.sub_lay.addStretch(1)
         self.nav_switch = QStackedWidget()
         self.nav_switch.setMinimumWidth(0)
@@ -652,8 +659,19 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         self.b_sperren.setAccessibleName("Anwendung sperren")
         self.b_sperren.setMinimumHeight(32)
         self.b_sperren.clicked.connect(lambda _checked=False: self.sperren_requested.emit())
+        from ui.ticket_bell import GLOCKE_SVG, TicketGlocke
+        self.ticket_bell = TicketGlocke(svg_icon(GLOCKE_SVG, "#ffffff", 18), self.topbar)
+        th.addWidget(self.ticket_bell)
         th.addWidget(self.b_sperren)
         th.addWidget(self.user_btn)
+        self.btn_file = QPushButton("Datei")
+        self.btn_file.setObjectName("FileTab")
+        self.btn_file.setProperty("class", "secondary")
+        self.menu_file = QMenu(self.btn_file)
+        from ui.ticket_bell import ticket_menu_einrichten
+        self.menu_tickets = ticket_menu_einrichten(self.menu_file, self.ticket_bell)
+        self.btn_file.setMenu(self.menu_file)
+        th.insertWidget(0, self.btn_file)
         mv.addWidget(self.topbar)
         from ui.compact_commands import CompactCommandRibbon
         self.command_ribbon = CompactCommandRibbon(self)
@@ -664,7 +682,13 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         self._command_state = None
 
         self.stack = QStackedWidget()
-        mv.addWidget(self.stack, 1)
+        arbeitsbereich = QWidget()
+        arbeitslayout = QHBoxLayout(arbeitsbereich)
+        arbeitslayout.setContentsMargins(0, 0, 0, 0)
+        arbeitslayout.setSpacing(6)
+        arbeitslayout.addWidget(self.stack, 1)
+        arbeitslayout.addWidget(self.ticket_bell.antwortbereich)
+        mv.addWidget(arbeitsbereich, 1)
         root.addWidget(main, 1)
         self._fit_topbar()
 
@@ -1072,7 +1096,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
                     slot = actions.get(key)
                     if key in seen or not callable(slot):
                         continue
-                    visible = actions.get(spec.get('sichtbar_key'))
+                    from ui.ribbon import aktionssichtbarkeit
+                    visible = aktionssichtbarkeit(spec, actions)
                     if callable(visible) and not visible():
                         continue
                     seen.add(key)
@@ -1117,6 +1142,10 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         if hasattr(self, '_commands_timer'):
             self._commands_timer.start(0)
 
+    def _hat_kassen_command_ribbon(self):
+        return (0 <= self._current < len(self._pages)
+                and self._pages[self._current]['title'] == 'Kassenverwaltung')
+
     def _refresh_commands(self):
         window = self.window()
         if getattr(window, 'tabs', self) is not self:
@@ -1128,7 +1157,14 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         titles = [page['title']]
         if page.get('sub'):
             sub = page['sub']
-            titles.insert(0, sub['items'][sub['current']]['title'])
+            unterseite = sub['items'][sub['current']]['title']
+            if self._hat_kassen_command_ribbon():
+                from ui.kv_ribbon import kassenverwaltung_abschnitt
+                abschnitt = kassenverwaltung_abschnitt(unterseite)
+                if abschnitt:
+                    titles.insert(0, abschnitt)
+            else:
+                titles.insert(0, unterseite)
         self.command_ribbon.configure(titles, actions)
         state = self.command_ribbon.has_commands
         context = (tuple(titles), self.command_ribbon._signature)

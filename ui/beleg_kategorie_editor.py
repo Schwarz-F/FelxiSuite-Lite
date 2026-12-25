@@ -1,6 +1,6 @@
 """Kategorie-Auswahl im Allgemein-Register von Dokument- und Auftragsarten."""
 from PySide6.QtCore import QSignalBlocker
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QComboBox, QPushButton, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QWidget, QHBoxLayout, QComboBox, QInputDialog, QMessageBox
 from core.beleg_kategorien import konfiguration, kategorie, anlegen, zuordnen
 
 class BelegKategorieEditor(QWidget):
@@ -10,11 +10,12 @@ class BelegKategorieEditor(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         self.auswahl = QComboBox(self)
-        self.auswahl.setMinimumWidth(160)
+        self.auswahl.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.auswahl.setMinimumContentsLength(10)
         row.addWidget(self.auswahl, 1)
-        self.neu = QPushButton("+ Kategorie", self)
-        self.neu.setToolTip("Neue Kategorie für Dokumente und Aufträge erstellen")
-        self.neu.clicked.connect(self._neu)
+        from ui.registry_form_layout import registry_symbolknopf
+        self.neu = registry_symbolknopf(
+            self, "plus", "Neue Kategorie für Dokumente und Aufträge erstellen", self._neu)
         row.addWidget(self.neu)
         self.laden("", "dokument")
 

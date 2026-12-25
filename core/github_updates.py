@@ -1,4 +1,5 @@
-"""Private GitHub releases; source packages only, no user data."""
+"""GitHub releases and source commits; no user data."""
+import base64
 import hashlib
 import json
 import os
@@ -6,15 +7,30 @@ import re
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'Schwarz-F/FelxiSuite-Lite'
 API = 'https://api.github.com/repos/' + REPO
-VERSION = '0.3.1'
-DIRS = set('application assets bon compatibility core documents domain integrations pdfs pos repositories services tabs ui wws'.split())
+VERSION = '0.3.2'
+DIRS = set('application assets bon compatibility core documents domain integrations pdfs pos repositories services tabs ui wws server'.split())
+# Fixed entry points and platform artifacts, never arbitrary executable or data files.
+RELEASE_TOOLS = frozenset({
+    'tools/install_signed_update.py','tools/build_aerion_engine.py','tools/server_pilot_demo.py',
+    'tools/server_domain_coverage.py','tools/server_inventory.py','tools/release_preflight.py',
+    'tools/start_macos.command','tools/check_macos.py','tools/macos_smoke.py','tools/macos_glass_smoke.py',
+    'scripts/migrate-local-to-server.bat','scripts/migrate-local-to-server.ps1',
+    'scripts/server-devtest.ps1','scripts/server-devtest-backup.py','scripts/server-pilot-demo.ps1',
+    'scripts/server-pilot-client.ps1','server/Dockerfile','server/.dockerignore',
+    'integrations/aerion_engine/go.mod','integrations/aerion_engine/go.sum',
+    'integrations/aerion_engine/LICENSE','integrations/aerion_engine/sortware-mail.exe',
+    'integrations/aerion_engine/sortware-mail-darwin-arm64',
+    'integrations/aerion_engine/sortware-mail-darwin-amd64',
+})
+
 TEXTFORMATE = {'.py', '.md', '.txt', '.json', '.xml', '.svg', '.html', '.css',
-               '.js', '.sql', '.qss', '.yml', '.yaml'}
+               '.js', '.sql', '.qss', '.yml', '.yaml', '.go', '.mod', '.sum', '.ps1', '.bat', '.command', '.dockerignore'}
 PATCH_DOKUMENTATION = {
     'README.md': 'core/release_payload/README.md',
     'requirements-browser.txt': 'core/release_payload/requirements-browser.txt',
@@ -83,8 +99,12 @@ def latest(token, beta=False):
     return max(valid,key=lambda x:x[0])[1] if valid else None
 
 def allowed(p):
-    if not p.parts or any(x.startswith('.') or x == '__pycache__' for x in p.parts):
+    if p.as_posix() in RELEASE_TOOLS:
+        return True
+    if not p.parts or any(x.startswith('.') or x in {'__pycache__','tests'} for x in p.parts):
         return False
+    if p.parts[:2]==('integrations','aerion_engine') and p.suffix.lower()=='.go':
+        return True
     return (p.as_posix() == BOOTSTRAP_WERKZEUG
             or (len(p.parts)==1 and (p.suffix=='.py' or p.name in {'requirements.txt','README.md','requirements-browser.txt'}))
             or (p.parts[0] in DIRS and p.suffix.lower() in {'.py','.png','.ico','.svg','.jpg','.jpeg','.json','.html','.css','.js','.ttf','.otf','.docx','.md','.txt','.sql','.qss','.xml','.pdf','.woff','.woff2','.gif','.webp','.yaml','.yml'}))
@@ -105,20 +125,50 @@ def _inhalt_pruefen(name, text):
             raise ValueError(f'Veröffentlichungsprüfung: {grund} in {name}, Zeile {zeile}')
 
 
+def _quelldateien(*, bootstrap=True):
+    inhalte = [p for p in ROOT.iterdir() if p.is_file()]
+    inhalte.extend(ROOT/name for name in RELEASE_TOOLS if name!=BOOTSTRAP_WERKZEUG or bootstrap)
+    for teil in DIRS:
+        inhalte.extend((ROOT / teil).rglob('*'))
+    return sorted(set(p for p in inhalte if p.is_file() and not p.is_symlink()
+                        and p.resolve().is_relative_to(ROOT.resolve())
+                        and publish_allowed(p.relative_to(ROOT))))
+
+
+def _pflichtdateien_pruefen(candidates):
+    """Fail closed on missing runtime assets instead of silently publishing partial modules."""
+    names = {path.relative_to(ROOT).as_posix() for path in candidates}
+    required = set()
+    server = ROOT / "server"
+    if (server / "app.py").is_file():
+        required.update({"server/schema.sql", "server/Dockerfile", "server/.dockerignore"})
+        required.update(p.relative_to(ROOT).as_posix() for p in server.glob("*.sql") if p.is_file())
+    aerion = ROOT / "integrations" / "aerion_engine"
+    if (aerion / "cmd" / "sortware-mail" / "main.go").is_file():
+        required.update({
+            "integrations/aerion_engine/go.mod", "integrations/aerion_engine/go.sum",
+            "integrations/aerion_engine/LICENSE", "integrations/aerion_engine/sortware-mail.exe",
+            "integrations/aerion_engine/sortware-mail-darwin-arm64",
+            "integrations/aerion_engine/sortware-mail-darwin-amd64",
+            "tools/start_macos.command", "tools/build_aerion_engine.py",
+        })
+        required.update(p.relative_to(ROOT).as_posix() for p in aerion.rglob("*.go")
+                        if p.is_file() and not p.name.endswith("_test.go"))
+    missing = sorted(required - names)
+    if missing:
+        raise ValueError("Release unvollständig – folgende erforderliche Laufzeitdateien fehlen "
+                         "oder haben keine aktuelle Freigabe: " + ", ".join(missing))
+
+
 def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_patch=False,
             signierschluessel=None):
     version(tag)
     from core.release_readme import render
+    from core import update_retirement as retirement
     tag = tag.lstrip('v')
     _inhalt_pruefen('Patch Notes', notes)
-    inhalte = [p for p in ROOT.iterdir() if p.is_file()]
-    if not altinstaller_patch:
-        inhalte.append(ROOT / BOOTSTRAP_WERKZEUG)
-    for teil in DIRS:
-        inhalte.extend((ROOT / teil).rglob('*'))
-    candidates = sorted(p for p in inhalte if p.is_file() and not p.is_symlink()
-                        and p.resolve().is_relative_to(ROOT.resolve())
-                        and publish_allowed(p.relative_to(ROOT)))
+    candidates = _quelldateien(bootstrap=not altinstaller_patch)
+    _pflichtdateien_pruefen(candidates)
     target = Path(target)
     files = {}
     with tempfile.TemporaryDirectory(prefix='.felxi-package-', dir=target.parent) as temp:
@@ -128,7 +178,7 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
                 rel = p.relative_to(ROOT).as_posix()
                 progress('Paket erstellen', i, len(candidates), rel)
                 daten = p.read_bytes()
-                if p.suffix.lower() in TEXTFORMATE:
+                if p.suffix.lower() in TEXTFORMATE or p.name in {'Dockerfile','LICENSE','.dockerignore'}:
                     inhalt = daten.decode('utf-8-sig')
                     if rel == 'README.md':
                         inhalt = render(inhalt, tag)
@@ -141,10 +191,20 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
                 if pfad in files:
                     raise ValueError(f'Doppelter Paketpfad: {pfad}')
                 files[pfad] = hashlib.sha256(daten).hexdigest()
-                archiv.writestr(zipfile.ZipInfo(pfad), daten, compress_type=zipfile.ZIP_DEFLATED)
+                info = zipfile.ZipInfo(pfad)
+                info.create_system = 3  # portable Unix mode, also in Windows-built archives
+                info.external_attr = (0o100755 if pfad in retirement.EXECUTABLES else 0o100644) << 16
+                archiv.writestr(info, daten, compress_type=zipfile.ZIP_DEFLATED)
             manifest = dict(
                 product='FelxiSuite-Lite', version=tag, minimum_version='0.2.9',
                 files=files, notes=notes)
+            retired = retirement.catalog(ROOT, files, allowed=allowed)
+            if retired:
+                if retirement.CATALOG not in files:
+                    raise ValueError("Altdatei-Katalog fehlt in der geprüften Paketdateiliste.")
+                if signierschluessel is None:
+                    raise ValueError("Datei-Löschliste erfordert eine Herausgebersignatur.")
+                manifest["retired"] = retired
             if signierschluessel is not None:
                 from core.update_signatur import manifest_signieren
                 manifest = manifest_signieren(manifest, signierschluessel)
@@ -156,6 +216,167 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         os.replace(paket, target)
     return digest
+
+def _git_blob_sha(daten):
+    # Git includes a type/length header in its blob object ID.
+    h = hashlib.sha1(f'blob {len(daten)}\0'.encode('ascii'), usedforsecurity=False)
+    h.update(daten)
+    return h.hexdigest()
+
+
+_GIT_RETIREMENT_CATALOG = "core/retired_program_files.json"
+
+
+def _git_retirement_catalog(data):
+    """Only explicit, literal, previously distributed program file paths."""
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Doppelter Pfad im Löschkatalog")
+            result[key] = value
+        return result
+
+    from core import update_retirement as retirement
+    catalog = json.loads(data, object_pairs_hook=unique_pairs)
+    try:
+        # Share the stricter updater path and file-type rules; never turn
+        # an editable asset or a protected directory into a Git tombstone.
+        retirement.validate(catalog, {}, allowed=allowed)
+    except ValueError as exc:
+        raise ValueError(f"Unzulässiger GitHub-Löschpfad oder Hash: {exc}") from exc
+    return catalog
+
+
+def _git_retirement_entries(c, remote, outgoing, catalog, progress, *, keep_local=False):
+    """Construct Git Data API tombstones, only for exact unchanged old blobs.
+
+    Absence from the new source is necessary but never sufficient. Fetch and
+    verify only the catalog's known candidate blobs, preserving remote-only,
+    edited, hidden, protected, symlink, submodule and directory entries.
+    """
+    live_names = {name.casefold() for name in outgoing}
+    entries = []
+    for name, hashes in sorted(catalog.items()):
+        if name.casefold() in live_names:
+            continue
+        if keep_local and os.path.lexists(ROOT / name):
+            continue
+        entry = remote.get(name, {})
+        sha = entry.get("sha")
+        if (entry.get("type") != "blob" or entry.get("mode") not in {"100644", "100755"}
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha)):
+            continue
+        # A conflicting remote parent is never considered a regular file.
+        from pathlib import PurePosixPath
+        if any(remote.get(parent.as_posix(), {}).get("type", "tree") != "tree"
+               for parent in PurePosixPath(name).parents if parent.parts):
+            continue
+        progress("Ehemalige Quelldatei prüfen", 0, 0, name)
+        blob = checked(c.get(API + "/git/blobs/" + sha)).json()
+        if blob.get("sha") != sha or blob.get("encoding") != "base64":
+            raise ValueError("GitHub-Blob-Prüfsumme stimmt nicht")
+        try:
+            content = base64.b64decode("".join(blob["content"].split()), validate=True)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("Ungültiger GitHub-Blob") from exc
+        if _git_blob_sha(content) != sha or blob.get("size", len(content)) != len(content):
+            raise ValueError("GitHub-Blob-Prüfsumme stimmt nicht")
+        if hashlib.sha256(content).hexdigest() not in hashes:
+            progress("Geänderte ehemalige Quelldatei bleibt erhalten", 0, 0, name)
+            continue
+        entries.append(dict(path=name, mode=entry["mode"], type="blob", sha=None))
+    return entries
+
+
+def push_source_changes(token, progress=lambda *a: None):
+    """Update approved files on the default branch without a release or tag."""
+    if not token:
+        raise ValueError('Persönlicher GitHub-Schreibtoken fehlt')
+    from core import update_retirement as retirement
+    progress('GitHub-Quellstand abfragen', 0, 0, '')
+    with client(token) as c:
+        branch = checked(c.get(API)).json()['default_branch']
+        branch_path = quote(branch, safe='/')
+        head_response = c.get(API + '/git/ref/heads/' + branch_path)
+        if head_response.status_code in (404, 409):
+            raise RuntimeError('Der Standardbranch fehlt oder ist nicht zugänglich. '
+                               'Bitte Repository und Schreibtoken prüfen.')
+        head = checked(head_response).json()['object']['sha']
+        parent = checked(c.get(API + '/git/commits/' + head)).json()
+        base_tree = parent['tree']['sha']
+        tree = checked(c.get(API + '/git/trees/' + base_tree,
+                             params={'recursive': '1'})).json()
+        if tree.get('truncated'):
+            raise RuntimeError('GitHub hat nur einen Teil des Dateibaums geliefert. '
+                               'Der Quellcode wurde nicht übertragen.')
+        remote = {e['path']: e for e in tree['tree']}
+        candidates = _quelldateien()
+        _pflichtdateien_pruefen(candidates)
+        changes = []
+        # Validate all outgoing files before writing any GitHub objects.
+        for i, p in enumerate(candidates, 1):
+            rel = p.relative_to(ROOT)
+            name = rel.as_posix()
+            progress('Lokale Quelldateien prüfen', i, len(candidates), name)
+            existing = remote.get(name, {})
+            mode = existing.get('mode', '100644')
+            if (mode not in {'100644', '100755'} or existing.get('type', 'blob') != 'blob'
+                    or any(remote.get(parent.as_posix(), {}).get('type', 'tree') != 'tree'
+                           for parent in rel.parents if parent.parts)):
+                raise ValueError(f'Kein regulärer Dateipfad auf GitHub: {name}')
+            daten = p.read_bytes()
+            existing_blob = _git_blob_sha(daten) == existing.get('sha')
+            target_mode = '100755' if name in retirement.EXECUTABLES else mode
+            if existing_blob and target_mode == mode:
+                continue
+            if p.suffix.lower() in TEXTFORMATE:
+                _inhalt_pruefen(name, daten.decode('utf-8-sig'))
+            changes.append((name, target_mode, daten, existing_blob))
+        catalog_path = ROOT / _GIT_RETIREMENT_CATALOG
+        catalog = _git_retirement_catalog(catalog_path.read_bytes()) if catalog_path.is_file() else {}
+        removals = _git_retirement_entries(c, remote,
+                                           {p.relative_to(ROOT).as_posix() for p in candidates},
+                                           catalog, progress, keep_local=True)
+        result = {'branch': branch, 'commit': head, 'files': len(changes) + len(removals)}
+        if removals:
+            result['deleted'] = len(removals)
+        if not changes and not removals:
+            return result
+        entries = []
+        for i, (name, mode, daten, existing_blob) in enumerate(changes, 1):
+            sha = _git_blob_sha(daten)
+            if existing_blob:
+                progress('Dateimodus aktualisieren', i, len(changes), name)
+            else:
+                progress('Geänderte Quelldateien hochladen', i, len(changes), name)
+                blob = checked(c.post(API + '/git/blobs', json={
+                    'content': base64.b64encode(daten).decode('ascii'), 'encoding': 'base64',
+                })).json()
+                if blob['sha'] != sha:
+                    raise ValueError("GitHub-Blob-Prüfsumme stimmt nicht")
+            entries.append(dict(path=name, mode=mode, type='blob', sha=sha))
+        entries.extend(removals)
+        progress('Git-Commit erstellen', 0, 0, branch)
+        tree_sha = checked(c.post(API + '/git/trees', json={
+            'base_tree': base_tree, 'tree': entries,
+        })).json()['sha']
+        commit = checked(c.post(API + '/git/commits', json={
+            'message': f'FelxiSuite Lite {VERSION}: Quellcode aktualisieren',
+            'tree': tree_sha, 'parents': [head],
+        })).json()['sha']
+        progress('Standardbranch aktualisieren', 0, 0, branch)
+        response = c.patch(API + '/git/refs/heads/' + branch_path,
+                           json={'sha': commit, 'force': False})
+        if response.status_code in (409, 422):
+            raise RuntimeError('GitHub hat die Branch-Aktualisierung abgelehnt. '
+                               'Bitte auf neue Commits oder Branch-Schutz prüfen. '
+                               'Es wurde kein bestehender Commit überschrieben.')
+        result['commit'] = checked(response).json()['object']['sha']
+        if result['commit'] != commit:
+            raise RuntimeError('GitHub hat den neuen Branch-Stand nicht bestätigt.')
+        return result
+
 
 def publish(token, tag, notes, target, draft=False, progress=lambda *a: None, *,
             signierschluessel=None):
@@ -176,6 +397,7 @@ def _publish(token, tag, notes, target, patch, draft, progress, *, signierschlue
     progress("GitHub verbinden",0,0,"")
     with client(token) as c:
         repo=checked(c.get(API)).json()
+        if str(repo.get('full_name','')).casefold()!=REPO.casefold():raise RuntimeError('Release-Repository stimmt nicht')
         branch=repo['default_branch']
         tag_name = 'v' + tag.lstrip('v')
         release = _release_mit_tag(c, tag_name)
@@ -183,6 +405,10 @@ def _publish(token, tag, notes, target, patch, draft, progress, *, signierschlue
             release = _release_entwurf(c, branch, tag_name, tag, notes, target, progress)
         elif release.get('body') != notes:
             raise RuntimeError(f"Release {release['id']} hat andere Patch Notes.")
+        else:
+            # Patch Notes alone cannot identify a previous draft's source.
+            # Even without assets, never append packages to the wrong commit.
+            _release_resume_snapshot_verifizieren(c, release, target, progress)
         return _release_fertigstellen(c, release, branch, target, patch, digest, draft, progress)
 
 
@@ -197,6 +423,51 @@ def _release_mit_tag(client, tag):
         seite += 1
 
 
+def _git_release_retirements(archive, names):
+    """Use only the exact archived, filtered manifest's retirement rules."""
+    from core import update_retirement as retirement
+    catalog = _git_retirement_catalog(archive.read(_GIT_RETIREMENT_CATALOG)) if _GIT_RETIREMENT_CATALOG in names else {}
+    manifest = json.loads(archive.read("felxisuite-update.json")) if "felxisuite-update.json" in names else {}
+    retired = retirement.validate(manifest.get("retired", {}), names, allowed=allowed)
+    if any(catalog.get(name) != hashes for name, hashes in retired.items()):
+        raise ValueError("Release-Löschliste stimmt nicht mit dem archivierten Katalog überein")
+    return retired
+
+
+def _release_resume_snapshot_verifizieren(c, release, target, progress):
+    """Require the existing release's immutable Git snapshot before uploading."""
+    from core import update_retirement as retirement
+    commit = release.get("target_commitish")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise RuntimeError("Das vorhandene Release verweist nicht auf einen eindeutigen Commit.")
+    progress("Vorhandenen Release-Quellstand prüfen", 0, 0, "")
+    obj = checked(c.get(API + "/git/commits/" + commit)).json()
+    tree_sha = obj.get("tree", {}).get("sha")
+    if obj.get("sha") != commit or not isinstance(tree_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", tree_sha):
+        raise RuntimeError("GitHub hat den Zielcommit nicht eindeutig bestätigt.")
+    tree = checked(c.get(API + "/git/trees/" + tree_sha, params={"recursive": "1"})).json()
+    if tree.get("truncated") or tree.get("sha") != tree_sha:
+        raise RuntimeError("GitHub hat den Release-Dateibaum nicht vollständig bestätigt.")
+    remote = {entry["path"]: entry for entry in tree["tree"]}
+    if len(remote) != len(tree["tree"]):
+        raise RuntimeError("GitHub hat doppelte Release-Dateipfade geliefert.")
+    with zipfile.ZipFile(target) as archive:
+        names = archive.namelist()
+        if len(set(name.casefold() for name in names)) != len(names):
+            raise ValueError("Doppelte Quelldateien im Release")
+        for name in names:
+            blob = remote.get(name, {})
+            valid_modes = {"100755"} if name in retirement.EXECUTABLES else {"100644", "100755"}
+            if (blob.get("type") != "blob" or blob.get("mode") not in valid_modes
+                    or blob.get("sha") != _git_blob_sha(archive.read(name))):
+                raise RuntimeError(f"Vorhandener Release-Commit passt nicht zum Quellpaket: {name}. "
+                                   "Bitte dieselben ursprünglichen Pakete verwenden.")
+        retired = _git_release_retirements(archive, names)
+        if _git_retirement_entries(c, remote, names, retired, progress):
+            raise RuntimeError("Vorhandener Release-Commit enthält zu löschende historische Programmdateien. "
+                               "Bitte einen passenden Quellstand verwenden.")
+
+
 def _release_entwurf(c, branch, tag_name, tag, notes, target, progress):
     head=c.get(API+'/branches/'+branch)
     if head.status_code in (404,409):
@@ -205,13 +476,43 @@ def _release_entwurf(c, branch, tag_name, tag, notes, target, progress):
     # Commit the validated source snapshot via GitHub Git Data API.
     head=checked(c.get(API+'/git/ref/heads/'+branch)).json()['object']['sha']
     parent=checked(c.get(API+'/git/commits/'+head)).json()
-    import base64
     tree=[]
+    remote_tree=checked(c.get(API+'/git/trees/'+parent['tree']['sha'],params={'recursive':'1'})).json()
+    if remote_tree.get('truncated'):raise RuntimeError('Unvollständiger GitHub-Dateibaum')
+    existing={entry['path']:entry for entry in remote_tree['tree']}
     with zipfile.ZipFile(target) as archive:
-        for i,name in enumerate(archive.namelist(),1):
-            progress("Quelldateien hochladen",i-1,len(archive.namelist()),name)
-            blob=checked(c.post(API+'/git/blobs',json={'content':base64.b64encode(archive.read(name)).decode(),'encoding':'base64'})).json()
-            tree.append(dict(path=name,mode='100644',type='blob',sha=blob['sha']))
+        from pathlib import PurePosixPath
+        names=archive.namelist()
+        if len(set(name.casefold() for name in names)) != len(names):
+            raise ValueError("Doppelte Quelldateien im Release")
+        # Validate remote destination paths before writing any blob.
+        for name in names:
+            rel=PurePosixPath(name)
+            old=existing.get(name,{})
+            if (not rel.parts or rel.is_absolute() or rel.as_posix()!=name or ".." in rel.parts
+                    or (name!="felxisuite-update.json" and not allowed(rel))
+                    or old.get('mode','100644') not in {'100644','100755'}
+                    or old.get('type','blob')!='blob'
+                    or any(existing.get(p.as_posix(),{}).get('type','tree')!='tree'
+                           for p in rel.parents if p.parts)):
+                raise ValueError(f'Kein regulärer Dateipfad auf GitHub: {name}')
+        # The exact release ZIP contains its own signed, filtered retirement
+        # snapshot. Never use newer or unfiltered working-tree rules to delete.
+        from core import update_retirement as retirement
+        retired = _git_release_retirements(archive, names)
+        removals = _git_retirement_entries(c, existing, names, retired, progress)
+        for i,name in enumerate(names,1):
+            data=archive.read(name);expected=_git_blob_sha(data)
+            if existing.get(name,{}).get('sha')==expected:
+                sha=expected
+            else:
+                progress("Quelldateien hochladen",i-1,len(names),name)
+                blob=checked(c.post(API+'/git/blobs',json={'content':base64.b64encode(data).decode(),'encoding':'base64'})).json()
+                sha=blob['sha']
+                if sha!=expected:raise RuntimeError('GitHub-Blob-Prüfsumme stimmt nicht')
+            mode='100755' if name in retirement.EXECUTABLES else existing.get(name,{}).get('mode','100644')
+            tree.append(dict(path=name,mode=mode,type='blob',sha=sha))
+        tree.extend(removals)
     progress('Git-Commit erstellen',0,0,'')
     tree_sha=checked(c.post(API+'/git/trees',json={'base_tree':parent['tree']['sha'],'tree':tree})).json()['sha']
     commit=checked(c.post(API+'/git/commits',json={'message':'FelxiSuite '+tag,'tree':tree_sha,'parents':[head]})).json()['sha']
@@ -220,6 +521,17 @@ def _release_entwurf(c, branch, tag_name, tag, notes, target, progress):
         'tag_name': tag_name, 'name': tag, 'target_commitish': commit,
         'body': notes, 'draft': True, 'prerelease': '-' in tag,
     })).json()
+
+
+# GitHub shows the label to people, but existing updaters still match name.
+_UPDATE_ZIP = 'FelxiSuite-source.zip'
+_UPDATE_SHA256 = 'FelxiSuite-source.sha256'
+_SOURCE_ZIP = 'FelxiSuite-Quellcode.zip'
+_RELEASE_ASSET_LABEL = {
+    _UPDATE_ZIP: 'FelxiSuite-Update.zip',
+    _UPDATE_SHA256: 'FelxiSuite-Update.sha256',
+    _SOURCE_ZIP: _SOURCE_ZIP,
+}
 
 
 def _release_fertigstellen(c, release, branch, target, patch, digest, draft, progress):
@@ -231,31 +543,51 @@ def _release_fertigstellen(c, release, branch, target, patch, digest, draft, pro
         quell_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
     checksum = digest.encode('ascii')
     soll = {
-        'FelxiSuite-source.zip': (patch, digest),
-        'FelxiSuite-Quellcode.zip': (Path(target), quell_hash),
-        'FelxiSuite-source.sha256': (None, hashlib.sha256(checksum).hexdigest()),
+        _UPDATE_ZIP: (patch, digest),
+        _SOURCE_ZIP: (Path(target), quell_hash),
+        _UPDATE_SHA256: (None, hashlib.sha256(checksum).hexdigest()),
     }
     try:
         vorhandene = {asset['name']: asset for asset in release.get('assets', [])}
         for name, (datei, hashwert) in soll.items():
+            label = _RELEASE_ASSET_LABEL[name]
             asset = vorhandene.get(name)
             if asset is not None:
                 if release['draft'] and asset.get('state') == 'starter':
                     checked(c.delete(API + '/releases/assets/' + str(int(asset['id']))))
                 elif asset.get('digest') == 'sha256:' + hashwert:
+                    # At a retry, only adjust a draft's display name, never its link.
+                    if (release['draft'] and asset.get('id') is not None
+                            and (asset.get('label') or name) != label):
+                        endpoint = API + '/releases/assets/' + str(int(asset['id']))
+                        checked(c.patch(endpoint, json={'label': label}))
                     continue
                 else:
                     raise ValueError(f"{name} im vorhandenen Release weicht vom lokalen Paket ab.")
             if not release['draft']:
                 raise ValueError(f"{name} fehlt im veröffentlichten Release.")
             if datei is None:
-                checked(c.post(url, params={'name': name}, content=checksum,
+                checked(c.post(url, params={'name': name, 'label': label}, content=checksum,
                                headers={'Content-Type': 'text/plain'}))
             else:
-                _zip_hochladen(c, url, name, datei, progress)
+                _zip_hochladen(c, url, name, datei, progress, label=label)
         if draft:
             return release
 
+        # Do not publish until GitHub confirms the exact uploaded bytes.
+        # A partial upload or changed draft must stay a draft for safe recovery.
+        confirmed = checked(c.get(release_api)).json()
+        if (confirmed.get('id') != release.get('id')
+                or confirmed.get('tag_name') != release.get('tag_name')
+                or confirmed.get('target_commitish') != release.get('target_commitish')):
+            raise ValueError("Release wurde während des Uploads verändert.")
+        remote_assets = {a['name']: a for a in confirmed.get('assets', [])}
+        if (set(remote_assets) != set(soll)
+                or any(remote_assets[name].get('state') != 'uploaded'
+                       or remote_assets[name].get('digest') != 'sha256:' + hashwert
+                       for name, (_, hashwert) in soll.items())):
+            raise ValueError("GitHub hat nicht alle drei Release-Dateien mit den erwarteten Prüfsummen bestätigt.")
+        release = confirmed
         progress('Veröffentlichung abschließen', 0, 0, '')
         commit = release['target_commitish']
         if not re.fullmatch(r'[0-9a-f]{40}', commit):
@@ -276,7 +608,7 @@ def _release_fertigstellen(c, release, branch, target, patch, digest, draft, pro
                            f"Bitte mit derselben Version und denselben Paketinhalten erneut ausführen. {exc}") from exc
 
 
-def _zip_hochladen(client, url, name, datei, progress):
+def _zip_hochladen(client, url, name, datei, progress, *, label):
     size = datei.stat().st_size
     with datei.open('rb') as stream:
         def chunks():
@@ -284,8 +616,8 @@ def _zip_hochladen(client, url, name, datei, progress):
             for chunk in iter(lambda: stream.read(65536), b''):
                 yield chunk
                 sent += len(chunk)
-                progress('Release-Datei übertragen', sent, size, name)
-        checked(client.post(url, params={'name': name}, content=chunks(),
+                progress('Release-Datei übertragen', sent, size, label)
+        checked(client.post(url, params={'name': name, 'label': label}, content=chunks(),
                             headers={'Content-Type': 'application/zip',
                                      'Content-Length': str(size)}))
 
@@ -294,10 +626,10 @@ def download(token, release, target, progress=lambda *a: None):
     assets={a['name']:a for a in release['assets']}
     target=Path(target)
     with client(token) as c:
-        a=assets['FelxiSuite-source.sha256']
+        a=assets[_UPDATE_SHA256]
         digest=checked(c.get(API+'/releases/assets/'+str(int(a['id'])),headers={'Accept':'application/octet-stream'})).text.strip()
         if not re.fullmatch(r'[0-9a-fA-F]{64}',digest): raise ValueError('Ungültige SHA-256')
-        a=assets['FelxiSuite-source.zip']; h=hashlib.sha256(); size=0
+        a=assets[_UPDATE_ZIP]; h=hashlib.sha256(); size=0
         fd,tmp=tempfile.mkstemp(dir=target.parent,prefix='.felxi-download-')
         try:
             with os.fdopen(fd,'wb') as out, c.stream('GET',API+'/releases/assets/'+str(int(a['id'])),headers={'Accept':'application/octet-stream'}) as response:
@@ -305,7 +637,7 @@ def download(token, release, target, progress=lambda *a: None):
                 for chunk in response.iter_bytes():
                     size+=len(chunk)
                     if size>MAX_PAKET: raise ValueError('Update zu groß')
-                    h.update(chunk); out.write(chunk); progress('Update herunterladen',size,a.get('size',0),'FelxiSuite-source.zip')
+                    h.update(chunk); out.write(chunk); progress('Update herunterladen',size,a.get('size',0),_RELEASE_ASSET_LABEL[_UPDATE_ZIP])
             if h.hexdigest()!=digest.lower(): raise ValueError('SHA-256 stimmt nicht überein')
             manifest = inspect(tmp)
             if version(manifest['version']) != version(release['tag_name']):

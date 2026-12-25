@@ -1,0 +1,76 @@
+# FelxiSuite Lite 0.3.2 · 17.12.2026
+
+- Startbildschirm: „FelxiSuite Lite“ bleibt der Titel. „Sortware Arbeitsumgebung“ ist der Untertitel.
+- Bondruck: Modus, Vorlage, Speichern und Löschen stehen auf einer Zeile. Die Positionen stehen wieder über der Personalisierung; Kopf- und Fußzeilen zeigen weiterhin drei Zeilen.
+- Einstellungen: Der reine Verlinkungsreiter „Anpassbarkeit“ und seine ungenutzte Linkübersicht wurden entfernt. Die eigentlichen Editoren sowie Import und Export bleiben erhalten.
+- Anpassungen übertragen: Der Hinweis unter dem Import-/Exportbereich bleibt im dunklen Design lesbar und bricht bei wenig Platz um.
+- Kundenliste: Der Klammerzähler am Rand (zum Beispiel „[1]“) ist entfernt. Suche und Filter bleiben unverändert.
+- Tastatur: Eingabefelder für Tastenkombinationen stehen mittig in der Tabellenzeile, mit einer einheitlichen Höhe und ohne doppelten Rahmen.
+- ReportLab: Bearbeiter, Datum, Kundennummer, Referenz, Fälligkeit und weitere Beleginfos stehen einmal im editierbaren Dokumentinhalt statt im wiederholten Briefkopf. Firmenlogo und Adressen bleiben im Briefkopf. „Bearbeiter im Dokument“ springt zum Feld oder fügt es ein.
+- GitHub-Uploads zeigen klare Bezeichnungen für Quellcode, Update und Prüfsumme. Bestehende Downloadnamen bleiben für ältere Updater kompatibel.
+- Bei älteren Rechnungs- und Abo-Vorlagen stehen die kompakten Beleginfos jetzt direkt unter dem Titel. Abo-Daten tauchen in der normalen Rechnungsvorschau nicht mehr auf; bei älteren Layouts wird der fehlende Bearbeiter einmalig ergänzt.
+- Dashboard: Plus, Bearbeiten und Blätterpfeile werden unten rechts als gleichmäßig ausgerichtete Symbole angezeigt, auch mit größerer Windows-Skalierung.
+- Kompakt-Rechnung: Die Beleginformationen stehen wieder rechts auf Höhe der Anschrift, mit Bearbeiter als letzter Zeile. Der Block bleibt separat editierbar und kann im Designer in den Textfluss verschoben werden.
+- Bei falscher Anmeldung erscheint nur eine Warnung pro Versuch. Return, Ziffernblock-Enter und Mausklick bleiben möglich.
+- Ausgabetypen enthalten keine Belegfelder wie Bearbeiter oder Kundennummer mehr. Eigene feste Kopftexte bleiben als Zusatztext erhalten; Belegfelder werden in der Dokumentvorlage bearbeitet.
+- Die Auftrags- und Belegliste hat abgerundete Ecken, auch bei sichtbarer Bildlaufleiste.
+- ReportLab: Die rechte Position der Beleginfos neben der Anschrift gilt jetzt auch für Quittung, Angebot, Lieferschein und die weiteren Standardvorlagen. Explizit gewählter Textfluss bleibt erhalten.
+- Releaseverwaltung: „Nur Quellcode zu GitHub hochladen“ überträgt neue und geänderte freigegebene Quelldateien als Commit auf den Standardbranch. Kein Release, kein Tag und kein Signierschlüssel nötig.
+- „Fehler melden“ erstellt private GitHub-Tickets direkt mit einem persönlichen, separaten Fehler-Token. Kein eigener Server nötig. Ohne Token lässt sich der bereinigte Bericht kopieren.
+- Einstellungen → Zugangsdaten bündelt GitHub- und SumUp-Token. Jeder Token ist persönlich oder im Datenprofil gemeinsam nutzbar. Änderungen erfordern das Gruppenrecht „Zugangsdaten verwalten“. Vorhandene Tokens werden nicht automatisch freigegeben.
+- Fehlerdialog: Bis zu drei Screenshots auswählen, lokal prüfen und als Bild kopieren. Das private Ticket lässt sich nach dem Senden direkt öffnen; Bilder werden erst beim Einfügen in GitHub übertragen.
+- Fehlerdialog: Genauere, bereinigte Diagnose mit Architektur, relevanten Programmaktionen, Fehlerkategorie und Fundstelle im Code. Keine Rohlogs oder Eingabewerte.
+- Glocke neben „Sperren“: Neue Antworten auf eigene private Tickets sehen und direkt in FelxiSuite antworten. Beim Sperren werden Vorschauen und ungesendete Entwürfe ausgeblendet bzw. verworfen.
+- Die neutrale Glocke öffnet eine angedockte Ticketleiste rechts, ohne Karten oder Aktionsknöpfe zu überdecken. GitHub-Kommentare und Tickettexte werden als umbrechende Absätze statt Codeblöcke angezeigt.
+- Die Ticketleiste zeigt Antworten über die ganze Breite in mehreren Zeilen. Beim Öffnen wird sofort nach neuen Antworten gesucht, auch bei geschlossenen Tickets.
+- Im Meldedialog lässt sich oben zwischen „Fehlermeldung“ und „Funktionswunsch“ wählen. Funktionswünsche werden als eigene private Tickets ohne Fehlerverlauf erfasst.
+- Ticketleiste: Offene und geschlossene eigene Tickets sind gekennzeichnet. Bei geschlossenen Tickets bleiben die Antworten lesbar; neue Antworten sind in FelxiSuite gesperrt. Eigene Tickets lassen sich über die Glocke und unter „Datei“ schließen.
+- Meldedialog: Neben Screenshots lassen sich weitere Dateien wie PDF, Text und Office-Dokumente vormerken und im privaten GitHub-Ticket manuell anhängen.
+- Datei → Tickets enthält „Ticket erstellen“ und „Eigenes Ticket schließen“. Die Ticketleiste zeigt Status und Aktionen auch auf schmaler Breite ohne abgeschnittene Beschriftungen.
+- Einzelne Benachrichtigungen lassen sich aus der Glocke entfernen, ohne das private Ticket zu ändern. Eine neue Antwort blendet den Eintrag wieder ein.
+
+- Datei → Tickets: Das ursprüngliche Jotform ist wieder als separater Legacy-Eintrag erreichbar. Private GitHub-Tickets bleiben der Standard; das Formular wird nicht vorausgefüllt und sendet nichts automatisch.
+- Reiseverträge: Das Antwortpostfach erklärt die leere Angebotsliste und unterscheidet keine neuen Antworten, nicht zugeordnete Nachrichten und Abruffehler. Automatische Zeilenumbrüche in der unveränderten Annahmeerklärung verhindern die Zuordnung nicht mehr.
+
+- Im Antwortpostfach zeigt „Rückmeldungen“ unverbindliche Zusagen, Absagen und Änderungswünsche aus dem konfigurierten Firmenpostfach getrennt von Vertragsannahmen. Die Zuordnung prüft Reiseplanungsnummer und Absender; es wird kein Vertrag angelegt.
+
+- Rückmeldungen zu älteren Reiseplanungen können bei fehlender Empfängeradresse manuell anhand der exakten Nummer im Mailbetreff angezeigt werden. Die App kennzeichnet den Absender als ungeprüft und legt keinen Vertrag an.
+
+
+- Serverbetrieb (Pilot): Das normale Auftragsribbon bietet zentrale Anlagen und eine Lesevorschau für intern bestätigte Aufträge aus dem zum Bestätigungszeitpunkt eingefrorenen Stand. Keine offizielle Rechnung oder Ausgabe. Die Auswahl bleibt bei einem Liveabgleich in derselben Firmensitzung erhalten. Die neuen Server-Capabilities benötigen eine separate Serveraktualisierung.
+
+
+- Server-Pilot: „Neues Dokument“ bereitet Bestellbestätigung, Lieferschein und Leistungsnachweis aus intern bestätigten Aufträgen als zentrale Entwürfe vor. Positionen werden explizit als Ware oder Dienstleistung zugeordnet; Kindentwürfe erscheinen unter dem Elternauftrag und erhalten eine unverbindliche PDF-Vorschau. Keine verbindliche Ausgabe, keine Rechnung oder Lagerbuchung. Neue Capability erfordert separate Serveraktualisierung und Pilotfreigabe.
+
+
+- Server-Pilot: Folgebelegentwürfe können im normalen DokumentEditor angelegt und über „Bearbeiten“ mit typabhängigen Belegdaten vervollständigt werden. Die Daten erscheinen in der aktualisierten Entwurfsvorschau; konkurrierende Änderungen und das ursprüngliche Auftragsdatum/der eingefrorene Stand werden geschützt. Keine verbindliche Ausgabe oder Rechnung. Neue Server-Capability erfordert separate Serveraktualisierung.
+
+
+## 25.12.2026 – Aerion-Port für macOS (0.3.2, lokal)
+
+- Der bestehende Aerion-Go-Transport ist tatsächlich für macOS arm64 (Apple Silicon) und amd64 (Intel/Rosetta) cross-kompiliert; dieselbe native Sortware-Mailoberfläche und derselbe IPC-Vertrag werden beibehalten. Die Mac-Binaries sind separate Mach-O-Dateien, kein Wails/Webview und keine zusätzliche Anwendung.
+- Automatische Architekturwahl anhand des Python-Prozesses, überprüfter Mach-O-Header, Wiederherstellung des Besitzer-Ausführungsbits nach ZIP-Entpacken; der Windows-EXE-Pfad bleibt erhalten. Falsche Architektur oder fehlender Transport werden ohne Fallback auf eine fremde ausführbare Datei gemeldet.
+- Native macOS-Schlüsselbundanbindung über den vorhandenen Go-Keyring (security per stdin, nicht per Passwort-argv); die 4096-Byte-Kommandogrenze wird vor dem Start geprüft, Schreiboperationen werden zurückgelesen. OAuth/Offline-Cache nutzen wie bisher AES-GCM mit einem profilspezifischen Schlüssel im Betriebssystem-Schlüsselbund. Zugangsdaten müssen nach einem Plattformwechsel neu autorisiert werden.
+- tools/build_aerion_engine.py --target macos --test baut beide Architekturen auf Windows (CGO aus); --target host baut auf dem jeweiligen Zielrechner. tools/start_macos.command und tools/check_macos.py verwenden den eingebauten Mailkern, die Mac-Smoke-CI ist lokal vorbereitet.
+- Prüfung auf Windows: Go 1.26.0, fünf Go-Tests inkl. simulierter TLS-IMAP/SMTP-Server, PGP/S/MIME und Schlüsselbundgrenze bestanden; 42 isolierte Python-/Qt-/Mailtests bestanden. Format/Architektur beider Mac-Binärdateien geprüft. Native Ausführung, echter macOS-Schlüsselbund, OAuth-Browser, macOS-GUI und Signierung/Notarisierung sind noch nicht auf einem Mac abgenommen.
+- Kein Release, kein Upload, kein Zugriff auf echte Konten und keine Migration. Der zuvor begonnene Upload wurde auf Wunsch abgebrochen; GitHub bestätigte kein 0.3.2-Release und kein Tag.
+
+
+## 25.12.2026 – Updater und Releaseverwaltung: signierte Altdatei-Bereinigung (0.3.2)
+
+- Signierter, kumulativer Altdateikatalog mit 15 ausdrücklich bekannten historischen Programmpfaden und 19 SHA-256-Varianten. Die Pfade stammen aus mit dem offiziellen Herausgeberschlüssel verifizierten Archiven 0.3.1/0.3.2; eine zusätzliche Variante des bereits freigegebenen Browser-Assets wurde aus dem checksum-geprüften historischen lokalen Beta-Paket übernommen. Kein Löschen allein aufgrund des Fehlens in einem neuen Archiv.
+- Die Ed25519-Signatur erfasst die Löschliste. Der aktuelle Bootstrap prüft Pfade, Kollisionen, exakte Fingerprints, reguläre Dateien, Umleitungen und Datenprofilgrenzen; der Worker bindet den Installationsplan an das signierte Manifest. Nur exakte, unveränderte Altdateien werden vor der Löschung gesichert, nach der Sicherung revalidiert und bei fehlgeschlagenem Start wiederhergestellt. Bearbeitete/unbekannte Dateien, eigene Vorlagen, Profile und Verzeichnisstrukturen bleiben unangetastet.
+- GitHub-Quellcode-Upload und Release-Commit gleichen nur exakt bekannte unveränderte Alt-Blobs ab; keine Force-Pushes, kein Entfernen fremder Dateien oder Workflows. Vorhandene Release-Entwürfe müssen exakt zum Quellarchiv passen; die drei Upload-Assets müssen durch GitHub mit den erwarteten SHA-256-Digests bestätigt sein, bevor das Release öffentlich wird. Die UI weist auf die Löschlogik hin.
+- Native Mac-Artefakte und Startskript erhalten die korrekten Ausführungsbits im ZIP, im Git-Baum und beim Update. Server-/Aerion-Laufzeitdateien werden nicht mehr stillschweigend ausgelassen: fehlende oder nicht freigegebene benötigte Dateien stoppen den Releasevorgang. Der aktuell noch unfertige Vorlagenregister-Schritt (server/document_designs.sql) wird entsprechend ausdrücklich als Release-Blocker erkannt.
+- Isolierte Prüfung: 58 gezielte Regressionstests bestanden (inkl. signierter/manipulierter Löschliste, Pfad-/Profilgrenzen, Rollback, GitHub-Mockabgleich, Entwurfskonsistenz, Asset-Digests, Mac-Formate). Die echten Testupdates aus 0.3.1 und 0.3.0-beta.6 auf 0.3.2 haben mit temporärem Testschlüssel, fiktivem Profil und unveröffentlichtem stabilen Quellsnapshot Hauptfenster und Login erfolgreich gestartet. In 0.3.1 wurden 15 bekannte Altdateien entfernt, in Beta 6 14; die absichtlich veränderte Altdatei blieb ebenso erhalten wie die unbekannte Datei und die Profildaten. Signatur-/Manifestprüfung mit dem neuen Installer bestand zusätzlich für 0.2.9 und Beta 2; ein vollständiger Starttest genau dieser beiden älteren Basisversionen sowie echte macOS-Abnahme stehen noch aus.
+- Alte Installer kennen die neuen Laufzeitpfade und die Löschlogik nicht. Für den Umstieg den aktuell separat vertrauenswürdig bereitgestellten Installer aus dem vollständigen Quellpaket verwenden, nicht alte Update-Worker oder die Signatur-/Pfadprüfung umgehen. Kein produktives Profil, kein Upload, kein Release, kein Tag und keine Versionsänderung.
+
+
+## 25.12.2026 – Zentrale Vorlagen und Briefköpfe (Serverpilot 0.3.2)
+
+- Der ursprüngliche Sortware-Einstellungsbereich enthält jetzt Vorlagen & Briefköpfe als native Unterseite des gleichen Arbeitsbereichs; kein zweites Server-UI. Ribbon-Aktionen Neu, Importieren, Im Dokumenteditor bearbeiten, Zuordnen und Aktualisieren. Native ReportLab-Designerfenster sind modelless und verwenden die eigenen Designer-Komponenten, ohne Zugriff auf lokale Firmen-, Daten- oder Vorlagenprofile. Neuer oder importierter Entwurf wird erst mit explizitem Speichern zentral angelegt.
+- Firmen-/mandantengebundene, append-only PostgreSQL-Revisionen für portable Dokumentvorlagen, Briefköpfe/Ausgabetypen und Dokumenttyp-Zuordnungen. RLS, Rollenrechte, exakt verifizierte SHA-256-Spezifikation, erwartete Revision, Idempotenz, Wiederholung identischer unbestätigter Schreiboperationen; ältere zugeordnete Revisionen bleiben unverändert. Neuere Vorlagenfassungen wechseln eine Zuordnung nicht automatisch.
+- Gemeinsamer nativer ReportLab-Renderer für Vorschau der unterstützten zentralen Bestellbestätigungs-, Lieferschein- und Leistungsnachweisentwürfe; die zugeordnete Vorlage und der Briefkopf werden exakt gegen die serverseitige Revisionsbindung geprüft, echte Server-Snapshotdaten werden erst im Desktop-Client gebunden. Jede Seite ist unverbindlich markiert, keine offizielle Ausgabe und kein lokaler Datenfallback. Nichtfinanzielle Entwürfe erhalten keine Finanzwerte. Dokumentvariablen stehen im Inhalt, nicht im Briefkopf. Rechnungszuordnung und Nummernformat sind vorbereitende Einstellungen; verbindliche Nummernvergabe, Rechnungs-/Zahlungs-/TSE-Ausgabe und vollständige Produktionsserverfreigabe bleiben getrennt.
+- Der portable Pilot erlaubt A4-Hochformat, einen Inhaltsbereich, geprüfte Absatz-/Tabellen-/Bild-/Seitenumbruch- und Dekoelemente, sichere eingebettete PNG-/JPEG-Bilder und die eingebauten Schriftarten. Nichtportabler Code, lokale Dateipfade, URLs, beliebige Ausdrücke und nicht unterstützte lokale Spezialbausteine werden abgewiesen. Vorhandene portable JSON-Vorlagen können manuell ausgewählt, geöffnet und erst nach Bestätigung gespeichert werden; kein automatischer Import/Migration privater Bibliotheken.
+- Separater opt-in-Schalter SORTWARE_ENABLE_DOCUMENT_DESIGN_PILOT=1; Standard bleibt aus. Für die isolierte Demo ist -EnableDocumentDesignPilot vorgesehen, gegebenenfalls zusammen mit -EnableInternalOrderPilot -EnableFollowupDraftPilot. Kein Live-Serverneustart und keine echten Daten migriert.
+- 44 gezielte isolierte PostgreSQL-/HTTP-/Qt-Regressionsprüfungen einschließlich realer Registry, Rollen-/RLS-Prüfung, native UI, Vorlage/Briefkopf-Echtvorschau, verifizierter Mandantentrennung und Folgebelegworkflow bestanden. Weitere 20 native Windows-125-%-Tests einschließlich bereits vorhandener Designer- und Demo-Regressionsfälle bestanden. Die neue SQL-Datei und die dazugehörigen Runtime-Dateien sind geprüft für die Release-Dateiliste freigegeben. Der zuvor erkannte Blocker des unfertigen Vorlagenregisters ist damit für den beschriebenen Pilotumfang beseitigt.

@@ -46,12 +46,17 @@ def _f(text, default=0.0):
 
 
 class ArtikelverwaltungTab(QWidget):
-    def __init__(self, app, *, initial_refresh=True):
+    def __init__(self, app, *, initial_refresh=True, data_source=None):
         super().__init__()
         # Verhindert, dass die horizontale Qt-Minimalbreite vor dem
         # Umschalten auf den vertikalen Splitter die Zielbreite erzwingt.
         self.setMinimumSize(1, 1)
         self.app = app
+        self._data_source = data_source
+        self._server_source = data_source is not None
+        self._original_number = None
+        self._remote_draft = False
+        self._remote_baseline = None
         self._original_name = None
         self._original_fingerprint = None
         self._aufbau()
@@ -59,11 +64,13 @@ class ArtikelverwaltungTab(QWidget):
         # Kontextmenü (Rechtsklick): Standard + Spaltenauswahl
         from ui.context_menu import (attach_standard_context_menu,
                                      attach_keyboard_navigation)
-        from ui.spalten_wahl import installiere_spaltenwahl
-        installiere_spaltenwahl(self.tree, "aw.artikel")
+        if not self._server_source:
+            from ui.spalten_wahl import installiere_spaltenwahl
+            installiere_spaltenwahl(self.tree, "aw.artikel")
         attach_standard_context_menu(
             self.tree,
-            actions=[
+            actions=([("Details einblenden", self.load_selected,
+                       lambda: bool(self.tree.selectedItems()))] if self._server_source else [
                 ("Details einblenden", self.load_selected,
                  lambda: bool(self.tree.selectedItems())),
                 ("Artikel-Verlauf anzeigen", self.verlauf_einblenden,
@@ -80,10 +87,10 @@ class ArtikelverwaltungTab(QWidget):
                  lambda: bool(self._artikel_name_formular())),
                 ("Artikel löschen", self.delete_artikel,
                  lambda: bool(self.tree.selectedItems())),
-            ])
+            ]))
         attach_keyboard_navigation(self.tree,
                                    on_open=self.load_selected,
-                                   on_delete=self.delete_artikel)
+                                   on_delete=None if self._server_source else self.delete_artikel)
 
         app.refresh_artikelverwaltung = self.refresh
         # Hauptfenster: Stammdatenliste erst beim Öffnen der Warenwirtschaft.
@@ -105,7 +112,8 @@ class ArtikelverwaltungTab(QWidget):
     # ---------------------------------------------------------------- UI
     def _aufbau(self):
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 12, 14, 12)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(outer, oben=12, unten=12)
         outer.setSpacing(12)
 
         # Aktionszeile (im Ribbon-Modus ausgeblendet – Band übernimmt)
@@ -127,6 +135,7 @@ class ArtikelverwaltungTab(QWidget):
         srow = QHBoxLayout()
         srow.addWidget(QLabel("Suchen:"))
         self.e_search = QLineEdit()
+        self.e_search.setProperty("glasSuchfeld", True)
         self.e_search.setPlaceholderText(
             "Bezeichnung, Art.-Nr., EAN, Kategorie …")
         self.e_search.textChanged.connect(self.refresh)
@@ -161,7 +170,6 @@ class ArtikelverwaltungTab(QWidget):
         self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         # Nur die responsive Spaltenberechnung verwenden, kein spaeterer
         # resizeColumnToContents aus editable_columns beim Einblenden.
-        self.tree.itemDoubleClicked.connect(lambda *_: self.load_selected())
         self.tree.itemSelectionChanged.connect(self._auswahl_geaendert)
         # Klick in die leere Fläche -> Detailpanel zuklappen
         self.tree.viewport().installEventFilter(self)
@@ -169,7 +177,7 @@ class ArtikelverwaltungTab(QWidget):
 
         self.panel = QWidget()
         pv = QVBoxLayout(self.panel)
-        pv.setContentsMargins(6, 2, 8, 8)
+        pv.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
         # Qt berechnet die Mindestbreite des QTabWidget aus ALLEN
         # Formularseiten. Mit Windows-Schriftmetriken kann diese weit
@@ -189,31 +197,29 @@ class ArtikelverwaltungTab(QWidget):
         from ui.stammdaten_eigenschaften import EigenschaftenBereich
         self._build_tab_historie()
         self._build_tab_inventur()
-        self.eigenschaften = EigenschaftenBereich("artikel", self)
+        if self._server_source:
+            self.eigenschaften = EigenschaftenBereich("artikel", self,
+                configuration_loader=lambda _ziel: {"tabs": ["Stammdaten"], "felder": []})
+        else:
+            self.eigenschaften = EigenschaftenBereich("artikel", self)
         self.eigenschaften.einbetten(self.tabs, "Stammdaten")
         from ui.stammdaten_splitview import splitter_absichern, DetailEditMode
         self.detail_edit_mode=DetailEditMode(self.tabs, direkt=True,
             on_save=self.save_artikel,on_cancel=self.load_selected,
             zusatzwerte=lambda page: self._neues_foto if page.isAncestorOf(self.lbl_foto) else None)
         self.detail_edit_mode.in_tab_leiste(self.tabs)
-        self.detail_edit_mode.button.clicked.connect(self._aktualisiere_bearbeitungsaktionen)
-        self.detail_edit_mode.cancel_button.clicked.connect(self._aktualisiere_bearbeitungsaktionen)
         pv.addWidget(self.tabs, 1)
 
-        prow = QHBoxLayout()
-        prow.addStretch()
-        self.b_del = QPushButton("Löschen")
-        self.b_del.setProperty("class", "danger")
-        self.b_del.setProperty("_dyn", True)
-        self.b_del.clicked.connect(self.delete_artikel)
-        prow.addWidget(self.b_del)
-        self.b_save = QPushButton("Speichern")
+        from ui.stammdaten_splitview import abschlussleiste
+        prow, self.b_save, self.b_del = abschlussleiste(
+            self.panel, speichern=self.save_artikel, loeschen=self.delete_artikel)
         self.b_save.setProperty("_dyn", True)
-        self.b_save.clicked.connect(self.save_artikel)
-        prow.addWidget(self.b_save)
+        self.b_del.setProperty("_dyn", True)
         # Aktionen erst anbieten, wenn ein Artikel neu angelegt oder
         # tatsächlich aus der Liste geladen ist.
         self.e_name.textChanged.connect(self._aktualisiere_bearbeitungsaktionen)
+        if self._server_source:
+            self.e_artikelnr.textChanged.connect(self._aktualisiere_bearbeitungsaktionen)
         # Einheitliche Abschlussaktionen unten rechts in der Split-View.
         pv.addLayout(prow)
         self.splitter.addWidget(self.panel)
@@ -228,11 +234,32 @@ class ArtikelverwaltungTab(QWidget):
 
         self._neues_foto = None
         self._aktualisiere_bearbeitungsaktionen()
+        if self._server_source:
+            self.b_neu.setVisible(not self._data_source.read_only)
+            self.modus_combo.setEnabled(False)
+            for col in (2, 3, 5):
+                self.tree.setColumnHidden(col, True)
+            for index in range(self.tabs.count()):
+                if self.tabs.tabText(index) in ("Lieferanten", "Historie", "Inventur"):
+                    self.tabs.setTabVisible(index, False)
+            self._remote_editing(False)
+            self.b_foto.setEnabled(False)
+            self.b_foto_weg.setEnabled(False)
+            self.b_ki.setEnabled(False)
 
     def _aktualisiere_bearbeitungsaktionen(self, *_):
         offen = bool(self.panel.isVisible())
         hat_name = bool(self.e_name.text().strip())
         gespeichert = bool(self._original_name)
+        if self._server_source:
+            self.b_save.setVisible(offen and not self._data_source.read_only)
+            self.b_save.setEnabled(bool(offen and hat_name and self.detail_edit_mode.editing
+                and self.e_artikelnr.text().strip() and not self._data_source.read_only))
+            self.b_del.hide()
+            fn = getattr(self.app, "_ribbon_buttons_aktualisieren", None)
+            if callable(fn):
+                fn()
+            return
         self.b_save.setVisible(offen)
         self.b_save.setEnabled(offen and hat_name and self.detail_edit_mode.editing)
         self.b_del.setVisible(offen and gespeichert)
@@ -259,11 +286,11 @@ class ArtikelverwaltungTab(QWidget):
         Rückgabe: (Seiten-Widget, Formular-Layout 'grid'|'form')."""
         page = QWidget()
         aussen = QVBoxLayout(page)
-        aussen.setContentsMargins(4, 2, 4, 0)
+        aussen.setContentsMargins(0, 0, 0, 0)
         aussen.setSpacing(0)
         scroll_inhalt = QWidget()
         sv = QVBoxLayout(scroll_inhalt)
-        sv.setContentsMargins(2, 0, 2, 0)
+        sv.setContentsMargins(0, 0, 0, 0)
         sv.setSpacing(0)
         formular = QWidget()
         if bauart == "grid":
@@ -274,7 +301,7 @@ class ArtikelverwaltungTab(QWidget):
         sv.addWidget(formular)
         sv.addStretch(1)
         from ui.responsive_forms import form_scroll
-        aussen.addWidget(form_scroll(scroll_inhalt), 1)
+        aussen.addWidget(form_scroll(scroll_inhalt, rahmen=False, detail=True), 1)
         return page, f
 
     def _build_tab_stammdaten(self):
@@ -284,14 +311,16 @@ class ArtikelverwaltungTab(QWidget):
         self.lbl_foto.setFixedSize(96, 96)
         self.lbl_foto.setAlignment(Qt.AlignCenter)
         self.lbl_foto.setStyleSheet(
-            "border: 1px solid #3a3a3a; border-radius: 6px;"
-            " background: #23272f; color: #8a8a8a; font-size: 11px;")
+            "border: 1px solid palette(mid); border-radius: 6px;"
+            " background: palette(base); color: palette(placeholder-text); font-size: 11px;")
         set_placeholder(self.lbl_foto)
         from ui.bild_aktionen import BildAktionen
         bildbox = BildAktionen(self.lbl_foto, self.foto_auswaehlen, self.foto_entfernen)
         self.b_foto, self.b_foto_weg = bildbox.stift, bildbox.kreuz
         self.b_foto_weg.setEnabled(False)
+        from ui.responsive_forms import DETAIL_FELDABSTAND
         f.setHorizontalSpacing(12)
+        f.setVerticalSpacing(DETAIL_FELDABSTAND)
         f.setColumnStretch(2, 1)
         f.addWidget(bildbox, 0, 0, 4, 1, Qt.AlignTop)
 
@@ -321,24 +350,25 @@ class ArtikelverwaltungTab(QWidget):
         f.addWidget(QLabel("Einheit:"), 4, 1)
         f.addWidget(self.c_einheit, 4, 2)
 
-        self.mwst_combo = QComboBox()
-        self.mwst_combo.addItems(["19", "7", "0"])
+        from ui.steuersatz_feld import SteuersatzFeld
+        self.mwst_combo = SteuersatzFeld()
         self.mwst_combo.setMaximumWidth(120)
         f.addWidget(QLabel("Steuersatz:"), 5, 1)
         f.addWidget(self.mwst_combo, 5, 2)
 
         # Preise mit Marge
         preise = QHBoxLayout()
+        preise.setSpacing(6)
         self.e_ek = QLineEdit("0")
-        self.e_ek.setFixedWidth(110)
+        self.e_ek.setMaximumWidth(110)
         self.e_vk = QLineEdit()
-        self.e_vk.setFixedWidth(110)
+        self.e_vk.setMaximumWidth(110)
         self.lbl_marge = QLabel("Marge: –")
         self.lbl_marge.setStyleSheet(
             "color:#8a8a8a; background:transparent;")
         preise.addWidget(QLabel("EK Ø:"))
         preise.addWidget(self.e_ek)
-        preise.addSpacing(12)
+        preise.addSpacing(6)
         preise.addWidget(QLabel("VK:"))
         preise.addWidget(self.e_vk)
         preise.addSpacing(12)
@@ -348,9 +378,9 @@ class ArtikelverwaltungTab(QWidget):
         f.addLayout(preise, 6, 2)
 
         self.cb_steuer_verzehr = QCheckBox(
-            "Kasse: Verzehrortabhängiger Steuersatz (In-Haus 19 % / Außer-Haus 7 %)")
+            "Kasse: Steuersatz nach Verzehrort")
         self.cb_steuer_verzehr.setToolTip(
-            "Nur für Speisen aktivieren, für die sich die Steuerbehandlung nach dem Verzehrort unterscheidet. ")
+            "Nur für Speisen mit unterschiedlicher Steuer nach Verzehrort: In-Haus 19 %, Außer-Haus 7 %.")
         self.cb_steuer_verzehr.setChecked(False)
         f.addWidget(self.cb_steuer_verzehr, 7, 2)
 
@@ -400,19 +430,20 @@ class ArtikelverwaltungTab(QWidget):
         f.addRow("Mindestbestand:", self.e_min)
 
         meld = QHBoxLayout()
+        meld.setSpacing(8)
+        f.setHorizontalSpacing(12)
         self.e_melde = QLineEdit()
         meld.addWidget(self.e_melde)
-        self.lbl_ki = QLabel("")
-        self.lbl_ki.setStyleSheet(
-            "color:#22d3ee; font-size:11px; background:transparent;")
-        meld.addWidget(self.lbl_ki)
-        self.b_ki = QPushButton("Vorschlag übernehmen")
+        from PySide6.QtWidgets import QStyle
+        self.b_ki = QPushButton()
         self.b_ki.setProperty("class", "ghost")
-        self.b_ki.setToolTip("KI-Vorschlag (Ø-Verkauf × Lieferzeit × "
-                             "Sicherheitsfaktor) in das Feld übernehmen")
+        self.b_ki.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
+        self.b_ki.setAccessibleName("Vorschlag übernehmen")
+        self.b_ki.setFixedWidth(36)
         self.b_ki.clicked.connect(self._ki_uebernehmen)
+        self._melde_vorschlag_anzeigen(None)
         meld.addWidget(self.b_ki)
-        f.addRow("Meldebestand (KI-Vorschlag hier):", meld)
+        f.addRow("Meldebestand:", meld)
 
         self.e_max = QLineEdit()
         f.addRow("Maximalbestand:", self.e_max)
@@ -427,12 +458,6 @@ class ArtikelverwaltungTab(QWidget):
         f.addRow("MHD / Charge:", self.e_mhd)
         self.cb_chargen = QCheckBox("Chargenpflicht / MHD (FEFO)")
         f.addRow("", self.cb_chargen)
-        hinweis = QLabel("Chargen-/MHD-Buchungen erscheinen in der "
-                         "Historie (Lagerjournal).")
-        hinweis.setStyleSheet(
-            "color:#8a8a8a; font-size:11px; font-style:italic;"
-            " background:transparent;")
-        f.addRow("", hinweis)
         self.tabs.addTab(page, "Lager")
 
     def _build_tab_lieferanten(self):
@@ -491,21 +516,23 @@ class ArtikelverwaltungTab(QWidget):
         # Lagerort, Menge, Wert, Benutzer].
         self.verlauf = QWidget()
         vv = QVBoxLayout(self.verlauf)
+        vv.setContentsMargins(2, 2, 2, 2)
+        vv.setSpacing(6)
         hrow = QHBoxLayout()
+        hrow.setSpacing(6)
         self.lbl_verlauf = QLabel("Kein Artikel ausgewählt")
-        self.lbl_verlauf.setStyleSheet(
-            "color:#8a8a8a; font-size:11px; background:transparent;")
+        self.lbl_verlauf.setWordWrap(True)
         hrow.addWidget(self.lbl_verlauf, 1)
-        self.b_verlauf_csv = QPushButton("CSV exportieren")
+        from ui.ribbon import ICONS
+        from ui.shell import svg_icon
+        self.b_verlauf_csv = QPushButton()
         self.b_verlauf_csv.setProperty("class", "secondary")
-        self.b_verlauf_csv.setToolTip(
-            "Bewegungen des gewählten Artikels als CSV-Datei speichern")
+        self.b_verlauf_csv.setFixedSize(32, 30)
+        self.b_verlauf_csv.setIcon(svg_icon(ICONS["download"], "#dedede", 17))
+        self.b_verlauf_csv.setAccessibleName("Artikelverlauf als CSV exportieren")
+        self.b_verlauf_csv.setToolTip("Bewegungen des gewählten Artikels als CSV-Datei speichern")
         self.b_verlauf_csv.clicked.connect(self._verlauf_export)
         hrow.addWidget(self.b_verlauf_csv)
-        self.b_verlauf_aus = QPushButton("Verlauf ausblenden")
-        self.b_verlauf_aus.setProperty("class", "ghost")
-        self.b_verlauf_aus.clicked.connect(self._verlauf_ausblenden)
-        hrow.addWidget(self.b_verlauf_aus)
         vv.addLayout(hrow)
         self.tv_verlauf = QTreeWidget()
         self.tv_verlauf.setColumnCount(6)
@@ -515,12 +542,8 @@ class ArtikelverwaltungTab(QWidget):
         self.tv_verlauf.setAlternatingRowColors(True)
         self.tv_verlauf.setRootIsDecorated(False)
         self.tv_verlauf.setSelectionBehavior(QAbstractItemView.SelectRows)
-        editable_columns(self.tv_verlauf, stretch_last=False)
+        editable_columns(self.tv_verlauf, stretch_last=True)
         vv.addWidget(self.tv_verlauf, 1)
-        vv.addWidget(QLabel(
-            "Lückenloser Audit-Trail (GoBD): jede Bestandsänderung mit "
-            "Zeitpunkt, Benutzer, Grund und Belegreferenz – Einträge "
-            "unveränderbar."))
         self.tabs.addTab(self.verlauf, "Historie")
         self.verlauf_folgt = True
 
@@ -603,6 +626,8 @@ class ArtikelverwaltungTab(QWidget):
             self.lbl_marge.setText("Marge: –")
 
     def _ki_vorschlag(self, name):
+        if self._server_source:
+            return None
         """Meldebestand-Vorschlag: Ø-Verkauf (90 T) × 14 T × 1,5."""
         eintraege = [e for e in load_journal()
                      if (e.get("artikel") or "").lower()
@@ -615,12 +640,22 @@ class ArtikelverwaltungTab(QWidget):
         return max(1.0, round(verkauft / 90.0 * 14 * 1.5, 0))
 
     def _ki_uebernehmen(self):
-        v = self.lbl_ki.property("vorschlag")
+        if self._server_source:
+            return False
+        v = self.b_ki.property("vorschlag")
         if v:
             self.e_melde.setText(f"{v:g}")
 
+    def _melde_vorschlag_anzeigen(self, wert):
+        self.b_ki.setProperty("vorschlag", wert)
+        self.b_ki.setEnabled(wert is not None)
+        self.b_ki.setToolTip(f"Vorschlag übernehmen: {wert:g}" if wert is not None
+                            else "Kein Vorschlag ohne bisherige Verkäufe")
+
     # --------------------------------------------------- Standard-Lagerort
     def _standard_ort_id(self):
+        if self._server_source:
+            return None
         """Lagerort, in den eingebucht wird – aus den Einstellungen
         ('artikel_standard_lagerort', Name); Fallback: Hauptlager."""
         from settings import load_settings
@@ -631,12 +666,33 @@ class ArtikelverwaltungTab(QWidget):
         return hauptlager_id()
 
     def _standard_ort_name(self):
+        if self._server_source:
+            return ""
         oid = self._standard_ort_id()
         return next((o.get("name", "?") for o in load_lagerorte()
                      if o.get("id") == oid), "Hauptlager")
 
     # ------------------------------------------------------------ Neu/Laden
     def neuer_artikel(self):
+        if self._server_source:
+            can_create = getattr(self.app, "_shared_can_create_resource", lambda _kind: False)
+            if self._data_source.read_only or not can_create("products"):
+                return False
+            if not self.detail_edit_mode.pruefe_verlassen(self):
+                return False
+            self.detail_edit_mode.set_editing(False)
+            self._clear_remote_fields()
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.tree):
+                self.tree.clearSelection()
+                self.tree.setCurrentItem(None)
+            self._remote_draft = True
+            self._panel_auf()
+            self.tabs.setCurrentIndex(0)
+            self._remote_editing(True)
+            self.detail_manager.oeffnen()
+            self.e_artikelnr.setFocus()
+            return True
         self.clear_form()
         from core.storage import next_artikelnr_in
         self.e_artikelnr.setText(next_artikelnr_in(load_artikelstamm()))
@@ -644,9 +700,13 @@ class ArtikelverwaltungTab(QWidget):
         self.detail_edit_mode.reset()
         self.detail_edit_mode.set_editing(True)
         self.tabs.setCurrentIndex(0)
+        self.detail_manager.oeffnen()
         self.e_name.setFocus()
 
     def clear_form(self):
+        if self._server_source:
+            self._clear_remote_fields()
+            return
         self._original_name = None
         self._original_fingerprint = None
         self.e_artikelnr.clear()
@@ -659,8 +719,7 @@ class ArtikelverwaltungTab(QWidget):
         self.cb_unbegrenzt.setChecked(False)
         self.e_min.clear()
         self.e_melde.clear()
-        self.lbl_ki.setText("")
-        self.lbl_ki.setProperty("vorschlag", None)
+        self._melde_vorschlag_anzeigen(None)
         self.e_max.clear()
         self.e_stellplatz.clear()
         self.e_mhd.clear()
@@ -675,7 +734,7 @@ class ArtikelverwaltungTab(QWidget):
         self._kategorien_laden()
         self.c_warengruppe.setEditText("")
         self.c_einheit.setEditText("Stück")
-        self.mwst_combo.setCurrentText("19")
+        self.mwst_combo.setWert(19)
         self.cb_steuer_verzehr.setChecked(False)
         self.cb_pos.setChecked(True)
         self.cb_aktiv.setChecked(True)
@@ -688,8 +747,12 @@ class ArtikelverwaltungTab(QWidget):
 
     def _kategorien_laden(self):
         """Kategorien/Warengruppen aus dem Artikelstamm laden."""
-        kats = sorted({a.get("kategorie") for a in load_artikelstamm()
-                       if a.get("kategorie")})
+        if self._server_source:
+            kats = sorted({a["warengruppe"] for a in self._data_source.products()
+                           if a.get("warengruppe")})
+        else:
+            kats = sorted({a.get("kategorie") for a in load_artikelstamm()
+                           if a.get("kategorie")})
         cur = self.c_warengruppe.currentText()
         self.c_warengruppe.blockSignals(True)
         self.c_warengruppe.clear()
@@ -700,6 +763,10 @@ class ArtikelverwaltungTab(QWidget):
 
     def _foto_laden(self, art):
         self._neues_foto = None
+        if self._server_source:
+            set_placeholder(self.lbl_foto)
+            self.b_foto_weg.setEnabled(False)
+            return
         p = bild_pfad(art)
         if p:
             pm = QPixmap(p).scaled(
@@ -714,6 +781,9 @@ class ArtikelverwaltungTab(QWidget):
 
     def _lieferanten_laden(self, art):
         """Lieferanten-Baum mit Häkchen für verknüpfte."""
+        if self._server_source:
+            self.tv_lieferanten.clear()
+            return
         from core.storage import load_lieferanten
         verknuepft = set(art.get("lieferanten") or [])
         self.tv_lieferanten.setSortingEnabled(False)
@@ -744,6 +814,9 @@ class ArtikelverwaltungTab(QWidget):
         sel = self.tree.selectedItems()
         if not sel:
             return
+        if self._server_source:
+            self._load_remote_product(sel[0].text(1))
+            return
         name = sel[0].text(0)
         art, fingerprint = ArtikelRepository().hole(name)
         if not art:
@@ -757,7 +830,7 @@ class ArtikelverwaltungTab(QWidget):
         self.e_beschreibung.setPlainText(art.get("beschreibung", ""))
         self.e_ek.setText(f"{art.get('ek_preis', 0):.2f}")
         self.e_vk.setText(f"{art.get('vk_preis', 0):.2f}")
-        self.mwst_combo.setCurrentText(f"{art.get('mwst', 19):.0f}")
+        self.mwst_combo.setWert(art.get("mwst", 19))
         from pos.steuer_modus import variabel
         self.cb_steuer_verzehr.setChecked(variabel(art))
         self._kategorien_laden()
@@ -776,13 +849,7 @@ class ArtikelverwaltungTab(QWidget):
         self.e_min.setText("" if minb is None else f"{minb:g}")
         melde = art.get("meldebestand")
         self.e_melde.setText("" if melde is None else f"{melde:g}")
-        vorschlag = self._ki_vorschlag(art.get("name", ""))
-        if vorschlag:
-            self.lbl_ki.setProperty("vorschlag", vorschlag)
-            self.lbl_ki.setText(f"KI-Vorschlag: {vorschlag:g}")
-        else:
-            self.lbl_ki.setProperty("vorschlag", None)
-            self.lbl_ki.setText("")
+        self._melde_vorschlag_anzeigen(self._ki_vorschlag(art.get("name", "")))
         maxb = art.get("maximalbestand")
         self.e_max.setText("" if maxb is None else f"{maxb:g}")
         self.e_stellplatz.setText(art.get("stellplatz", ""))
@@ -807,6 +874,8 @@ class ArtikelverwaltungTab(QWidget):
 
     # ---------------------------------------------------------- Duplizieren
     def _duplizieren(self):
+        if self._server_source:
+            return False
         sel = self.tree.selectedItems()
         if not sel:
             return
@@ -833,6 +902,8 @@ class ArtikelverwaltungTab(QWidget):
 
     # ------------------------------------------------------------- Foto
     def foto_auswaehlen(self):
+        if self._server_source:
+            return False
         from settings import load_settings
         start = load_settings().get("letzter_bildordner", "")
         pfad, _ = QFileDialog.getOpenFileName(self, "Foto auswählen",
@@ -848,11 +919,15 @@ class ArtikelverwaltungTab(QWidget):
         self.b_foto_weg.setEnabled(True)
 
     def foto_entfernen(self):
+        if self._server_source:
+            return False
         self._neues_foto = ""   # Entfernen erst beim Speichern
         set_placeholder(self.lbl_foto)
         self.b_foto_weg.setEnabled(False)
 
     def _foto_uebernehmen(self, art):
+        if self._server_source:
+            return False
         if self._neues_foto is None:
             return
         if self._neues_foto == "":
@@ -879,6 +954,19 @@ class ArtikelverwaltungTab(QWidget):
         return self.e_name.text().strip() or self._original_name
 
     def save_artikel(self):
+        if self._server_source:
+            if self._data_source.read_only or not self.app._shared_can_save_resource("products"):
+                return False
+            try:
+                values = self._remote_values()
+                if self._original_number:
+                    if self._remote_baseline is None:raise ValueError("Serverwerte konnten nicht verlustfrei geladen werden.")
+                    values={k:v for k,v in values.items() if k=="artikelnr" or self._remote_baseline.get(k)!=v}
+                    if len(values)==1:return False
+            except ValueError as exc:
+                QMessageBox.warning(self, "Artikel", str(exc))
+                return False
+            return self.app._save_shared_product(values, self._original_number, self._original_fingerprint)
         try:
             eigene_werte = self.eigenschaften.werte()
         except ValueError as exc:
@@ -890,9 +978,14 @@ class ArtikelverwaltungTab(QWidget):
             QMessageBox.information(self, "Artikel", "Bitte Bezeichnung eingeben.")
             return False
         try:
+            mwst = self.mwst_combo.wert()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Artikel", str(exc))
+            self.mwst_combo.setFocus()
+            return False
+        try:
             ek = float(self.e_ek.text().replace(",", ".") or 0)
             vk = float(self.e_vk.text().replace(",", "."))
-            mwst = float(self.mwst_combo.currentText())
             bestand = None if self.cb_unbegrenzt.isChecked() \
                 else float(self.e_bestand.text().replace(",", ".") or 0)
         except ValueError:
@@ -994,6 +1087,8 @@ class ArtikelverwaltungTab(QWidget):
         return True
 
     def delete_artikel(self):
+        if self._server_source:
+            return False
         # Nicht den Namen eines ungespeicherten Entwurfs als Löschziel
         # verwenden. Nur ein bereits geladenes Original ist löschbar.
         name = self._original_name
@@ -1024,6 +1119,10 @@ class ArtikelverwaltungTab(QWidget):
     def refresh(self, *_):
         q = self.e_search.text().strip().lower() \
             if hasattr(self, "e_search") else ""
+        if self._server_source:
+            if not self.detail_edit_mode.is_dirty():
+                self._refresh_remote(q)
+            return
         merke = self._original_name
         # Signale blockieren: tree.clear() feuert sonst itemSelection-
         # Changed (leer) und klappt das Detailpanel zu.
@@ -1097,8 +1196,202 @@ class ArtikelverwaltungTab(QWidget):
             else:
                 self._panel_zu()
 
+    # ---------------------------------------------------------- Serverlesemodus
+    def set_server_product_source(self, source):
+        if not self._server_source:
+            raise RuntimeError("Keine Server-Artikelansicht.")
+        self.clear_server_product_view()
+        self._data_source = source
+        self.b_neu.setVisible(not source.read_only)
+        self.setEnabled(True)
+        self.refresh()
+
+    def clear_server_product_view(self):
+        """Vor Firmenwechsel oder Abmeldung keinerlei alte Daten behalten."""
+        if not self._server_source:
+            return
+        self._data_source.clear()
+        self.detail_edit_mode.set_editing(False)
+        self.detail_edit_mode.original.clear()
+        if self.detail_manager.dialog is not None:
+            self.detail_manager.dialog.reject()
+        self._panel_zu()
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.tree):
+            self.tree.clear()
+        with QSignalBlocker(self.e_search):
+            self.e_search.clear()
+        self._clear_remote_fields()
+        self._artikel_suchtexte = None
+        self._artikel_such_snapshot = None
+        self.setEnabled(False)
+
+    def _clear_remote_fields(self):
+        self._original_number = self._original_name = self._original_fingerprint = None
+        self._remote_draft = False
+        self._remote_baseline = None
+        self._neues_foto = None
+        for widget in (self.e_artikelnr, self.e_name, self.e_ean, self.e_beschreibung,
+                       self.e_ek, self.e_vk, self.e_bestand, self.e_min, self.e_melde,
+                       self.e_max, self.e_stellplatz, self.e_mhd, self.e_gewicht,
+                       self.e_hs, self.e_ursprung):
+            widget.clear()
+        for widget in (self.c_warengruppe, self.c_einheit, self.c_gefahr, self.mwst_combo):
+            widget.setEditText("")
+        # Warengruppen sind betrieblich; darf auch nach Sperren nicht in
+        # der geöffneten Auswahlliste der vorherigen Firma verbleiben.
+        self.c_warengruppe.clear()
+        for widget in (self.cb_steuer_verzehr, self.cb_pos, self.cb_aktiv, self.cb_chargen):
+            widget.setTristate(True)
+            widget.setCheckState(Qt.PartiallyChecked)
+        self.cb_unbegrenzt.setTristate(True)
+        self.cb_unbegrenzt.setCheckState(Qt.PartiallyChecked)
+        self.cb_unbegrenzt.setEnabled(False)
+        self.e_bestand.setEnabled(False)
+        self._melde_vorschlag_anzeigen(None)
+        self._foto_laden({})
+        self.tv_lieferanten.clear()
+        self.tv_inventur.clear()
+        self.tv_verlauf.clear()
+        self.eigenschaften.laden({})
+
+    def _load_remote_product(self, number):
+        art, revision = self._data_source.product(number)
+        if art is None:
+            self._panel_zu()
+            self._clear_remote_fields()
+            return
+        self._clear_remote_fields()
+        self._original_number = number
+        self._original_name = art["name"]
+        self._original_fingerprint = revision
+        for field, widget in (("artikelnr", self.e_artikelnr), ("name", self.e_name),
+                              ("ean", self.e_ean), ("hs_code", self.e_hs),
+                              ("ursprungsland", self.e_ursprung)):
+            widget.setText(art.get(field, ""))
+        self.e_beschreibung.setPlainText(art.get("beschreibung", ""))
+        for field, widget in (("warengruppe", self.c_warengruppe),
+                              ("einheit", self.c_einheit), ("gefahrenklasse", self.c_gefahr)):
+            widget.setEditText(art.get(field, ""))
+        for field, widget in (("ek_preis", self.e_ek), ("vk_preis", self.e_vk),
+                              ("min_bestand", self.e_min), ("meldebestand", self.e_melde),
+                              ("maximalbestand", self.e_max), ("gewicht", self.e_gewicht)):
+            if field in art:
+                widget.setText(str(art[field]).replace(".", ","))
+        if "mwst" in art:
+            self.mwst_combo.setWert(art["mwst"])
+        for field, widget in (("steuer_umschaltbar", self.cb_steuer_verzehr),
+                              ("pos_sichtbar", self.cb_pos), ("aktiv", self.cb_aktiv),
+                              ("chargenpflicht", self.cb_chargen)):
+            if field in art:
+                widget.setCheckState(Qt.Checked if art[field] else Qt.Unchecked)
+        self._panel_auf()
+        self._remote_editing(not self._data_source.read_only)
+        try:self._remote_baseline=self._remote_values()
+        except ValueError:self._remote_baseline=None
+
+    def _remote_editing(self, enabled):
+        # DetailEditMode restores previously remembered native controls.
+        # The unsupported and immutable controls must stay blocked even after
+        # an authorized user enters a new/editable article.
+        self.detail_edit_mode.reset(bearbeitbar=bool(enabled))
+        for widget in (self.b_foto, self.b_foto_weg, self.cb_unbegrenzt,
+                       self.e_bestand, self.e_stellplatz, self.e_mhd, self.b_ki,
+                       self.b_inventur_buchen, self.b_verlauf_csv):
+            widget.setEnabled(False)
+        self.e_artikelnr.setReadOnly(not enabled or bool(self._original_number))
+        # reset() may have remembered controls disabled by read-only display;
+        # enable only the known supported master fields.
+        for widget in (self.e_name, self.e_ean, self.e_beschreibung,
+                       self.e_ek, self.e_vk, self.e_min, self.e_melde, self.e_max,
+                       self.e_gewicht, self.e_hs, self.e_ursprung, self.c_warengruppe,
+                       self.c_einheit, self.c_gefahr, self.mwst_combo,
+                       self.cb_steuer_verzehr, self.cb_pos, self.cb_aktiv, self.cb_chargen):
+            widget.setEnabled(bool(enabled))
+            if isinstance(widget, (QLineEdit, QPlainTextEdit)):
+                widget.setReadOnly(not enabled)
+            if isinstance(widget, QComboBox) and widget.lineEdit() is not None:
+                widget.lineEdit().setReadOnly(not enabled)
+                widget.lineEdit().setEnabled(bool(enabled))
+        self.e_artikelnr.setEnabled(bool(enabled))
+        if enabled:
+            self.detail_edit_mode.register_aktiviert()
+        self._aktualisiere_bearbeitungsaktionen()
+
+    def _remote_values(self):
+        art, _ = self._data_source.product(self._original_number)
+        art = art or {}
+        values = {"artikelnr": self.e_artikelnr.text().strip(),
+                  "name": self.e_name.text().strip()}
+        for field, text in (("ean", self.e_ean.text()),
+                            ("beschreibung", self.e_beschreibung.toPlainText()),
+                            ("hs_code", self.e_hs.text()), ("ursprungsland", self.e_ursprung.text()),
+                            ("warengruppe", self.c_warengruppe.currentText()),
+                            ("einheit", self.c_einheit.currentText()),
+                            ("gefahrenklasse", self.c_gefahr.currentText())):
+            if text.strip() or field in art:
+                values[field] = text.strip()
+        for field, widget in (("ek_preis", self.e_ek), ("vk_preis", self.e_vk),
+                              ("min_bestand", self.e_min), ("meldebestand", self.e_melde),
+                              ("maximalbestand", self.e_max), ("gewicht", self.e_gewicht)):
+            text = widget.text().strip()
+            if not text and field in art:
+                raise ValueError("Vorhandener Zahlenwert kann nicht entfernt werden: " + field)
+            if text:
+                try:
+                    values[field] = float(text.replace(",", "."))
+                except ValueError as exc:
+                    raise ValueError("Ungültiger Zahlenwert: " + field) from exc
+        if self.mwst_combo.currentText().strip():
+            values["mwst"] = self.mwst_combo.wert()
+        elif "mwst" in art:
+            raise ValueError("Vorhandener Steuersatz kann nicht entfernt werden.")
+        for field, widget in (("steuer_umschaltbar", self.cb_steuer_verzehr),
+                              ("pos_sichtbar", self.cb_pos), ("aktiv", self.cb_aktiv),
+                              ("chargenpflicht", self.cb_chargen)):
+            if widget.checkState() != Qt.PartiallyChecked:
+                values[field] = widget.isChecked()
+        return values
+
+    def select_server_product(self, number):
+        """Nur nach bestätigtem API-Write den gewünschten Datensatz laden."""
+        if not self._server_source:
+            return False
+        self.detail_edit_mode.set_editing(False)
+        self._remote_draft = False
+        self._original_number = number
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.e_search):
+            self.e_search.clear()
+        self._refresh_remote("")
+        return self._original_number == number
+
+    def _refresh_remote(self, query):
+        rows = []
+        for art in self._data_source.products():
+            if query not in " ".join(str(v) for v in art.values()).lower():
+                continue
+            def price(key):
+                return f"{art[key]:.2f} €" if key in art else "—"
+            node = QTreeWidgetItem([art["name"], art["artikelnr"], "—", "—",
+                                   art.get("warengruppe", ""), "—",
+                                   price("ek_preis"), price("vk_preis"),
+                                   ("✓" if art["pos_sichtbar"] else "✗")
+                                   if "pos_sichtbar" in art else "—"])
+            rows.append(node)
+        number = self._original_number
+        found = ersetze_baumzeilen(self.tree, rows, auswahl=number, auswahl_spalte=1)
+        if found:
+            self._load_remote_product(number)
+        else:
+            self._panel_zu()
+            self._clear_remote_fields()
+
     # ---------------------------------------------------------- Inventur
     def _inventur_laden(self, art):
+        if self._server_source:
+            self.tv_inventur.clear()
+            return
         self.tv_inventur.blockSignals(True)
         self.tv_inventur.setSortingEnabled(False)
         self.tv_inventur.clear()
@@ -1126,6 +1419,8 @@ class ArtikelverwaltungTab(QWidget):
             "#e0a35c" if abs(ist - soll) > 0.0001 else "#8a8a8a"))
 
     def _inventur_buchen(self):
+        if self._server_source:
+            return False
         name = self._original_name
         if not name:
             return QMessageBox.information(
@@ -1156,13 +1451,9 @@ class ArtikelverwaltungTab(QWidget):
                 self, "Inventur", f"{n} Differenzbuchungen für '{name}' verbucht.")
 
     # ------------------------------------------------------------ Verlauf
-    def _verlauf_ausblenden(self):
-        """Verlauf ausblenden und Nachziehen stoppen (bis wieder
-        eingeblendet wird)."""
-        self.verlauf_folgt = False
-        self._panel_zu()
-
     def verlauf_einblenden(self):
+        if self._server_source:
+            return False
         """Historie-Tab anzeigen (Auswahl/Kontextmenü) und füllen."""
         self.verlauf_folgt = True
         self._panel_auf()
@@ -1176,6 +1467,9 @@ class ArtikelverwaltungTab(QWidget):
         return self.e_name.text().strip() or None
 
     def _verlauf_laden(self):
+        if self._server_source:
+            self.tv_verlauf.clear()
+            return
         """Journal-Einträge für den gewählten Artikel anzeigen."""
         name = self._verlauf_artikel_name()
         self.tv_verlauf.setSortingEnabled(False)
@@ -1216,6 +1510,8 @@ class ArtikelverwaltungTab(QWidget):
         self.tv_verlauf.addTopLevelItem(info)
 
     def _verlauf_export(self):
+        if self._server_source:
+            return False
         """Bewegungen des gewählten Artikels als CSV-Datei speichern."""
         name = self._verlauf_artikel_name()
         if not name:

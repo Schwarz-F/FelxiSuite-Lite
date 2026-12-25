@@ -24,7 +24,9 @@ Tab sichtbar ist (showEvent startet, hideEvent stoppt den Timer).
 """
 from datetime import date, datetime, timedelta
 
-from PySide6.QtCore import Qt, QTimer, QEvent, QSize
+from PySide6.QtCore import QByteArray, Qt, QTimer, QEvent, QSize
+from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFrame,
                                QLabel, QPushButton, QScrollArea, QGridLayout,
                                QSizePolicy, QTabBar, QMenu, QDialog, QBoxLayout, QLayout,
@@ -70,6 +72,33 @@ TAGESZEIT = [(5, "Guten Morgen"), (11, "Guten Tag"),
              (17, "Guten Abend"), (22, "Guten Abend")]
 
 
+def _wechsler_aktion(name, tooltip, symbol, *, primary=False):
+    """Kompakte Footer-Aktion ohne die Innenabstände normaler Textschaltflächen."""
+    button = QPushButton()
+    button.setObjectName(name)
+    button.setAccessibleName(tooltip)
+    button.setToolTip(tooltip)
+    button.setFixedSize(26, 23)
+    button.setIconSize(QSize(18, 18))
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+           '<path fill="none" stroke="#f4f4f4" stroke-width="2.4" '
+           f'stroke-linecap="round" stroke-linejoin="round" d="{symbol}"/></svg>')
+    renderer = QSvgRenderer(QByteArray(svg.encode("ascii")))
+    icon = QIcon()
+    for pixels in (18, 23, 27, 36, 54):
+        pixmap = QPixmap(pixels, pixels)
+        pixmap.fill(Qt.transparent)
+        pixmap.setDevicePixelRatio(pixels / 18)
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        icon.addPixmap(pixmap)
+    button.setIcon(icon)
+    button.setProperty("dashboardButton", True)
+    button.setProperty("dashboardPrimary", primary)
+    return button
+
+
 def _grenze(wert, standard, minimum, maximum):
     """Ganzzahl in [minimum, maximum] - fehlerhafte oder fehlende
     Angaben fallen auf den Standard zurück (Raster kollabiert nie)."""
@@ -81,14 +110,12 @@ def _grenze(wert, standard, minimum, maximum):
 
 REFRESH_MS = 60_000        # Auto-Refresh-Intervall (1 Minute)
 
+# Compatibility for callers that render this tab bar standalone.
 WECHSLER_QSS = (
-    "QTabBar { background: transparent; border: none; }"
-    "QTabBar::tab { background: #2d2d2d; color: #8a8a8a;"
-    " padding: 1px 10px; margin: 0 1px; border: 1px solid #3c3c3c;"
-    " border-bottom: none; border-radius: 4px 4px 0 0; font-size: 10.5px; }"
-    "QTabBar::tab:selected { background: #252526; color: #ffffff;"
-    " border-top: 2px solid " + ACCENT + "; font-weight: 600; }"
-    "QTabBar::tab:hover:!selected { color: #d4d4d4; }"
+    "QTabBar{background:transparent;border:none;}"
+    "QTabBar::tab{background:palette(base);color:palette(text);padding:1px 10px;"
+    "margin:0 1px;border:1px solid palette(mid);border-bottom:none;border-radius:4px 4px 0 0;}"
+    "QTabBar::tab:selected{border-top:2px solid palette(link);font-weight:600;}"
 )
 
 
@@ -121,7 +148,7 @@ def _umsatz_letzte_sieben_tage(records, heute):
     Keine Zwischenspeicherung über Refresh-Grenzen: geänderte Belege sind
     bei der nächsten Aktualisierung unmittelbar sichtbar.
     """
-    from core.beleg_regeln import ist_eingang, ist_finanzbeleg
+    from core.beleg_regeln import ist_eingang, ist_betragswirksam
     from core.doktypen import dokumenttypen_lesesnapshot
 
     with dokumenttypen_lesesnapshot():
@@ -131,7 +158,7 @@ def _umsatz_letzte_sieben_tage(records, heute):
             tag = _parse_date(rec.get('datum', ''))
             if tag not in summen or rec.get('typ') == 'Storno' or rec.get('status') == 'storniert':
                 continue
-            if not ist_eingang(rec) and ist_finanzbeleg(rec):
+            if not ist_eingang(rec) and ist_betragswirksam(rec):
                 summen[tag] += rec.get('gesamtbetrag', 0)
         return list(summen.items())
 
@@ -154,9 +181,10 @@ def _session_login(app):
 class DashboardTab(QWidget):
     """Standard-Startscreen (erster Sidebar-Eintrag)."""
 
-    def __init__(self, app):
+    def __init__(self, app, data_source=None):
         super().__init__()
         self.app = app
+        self._server_dashboard_source = data_source
         self._dash_names = []       # aktuelle Namen im Wechsler (Cache)
         self._edit_mode = False
         self._layout_stamp = None
@@ -177,6 +205,7 @@ class DashboardTab(QWidget):
         self._eigene_kacheln = []
         self._overview_page = 0
         self._overview_pages = []
+        self._arranging_grid = False
         self._enabled_tiles = set(_dash.STANDARD_KACHELN)
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
@@ -203,6 +232,14 @@ class DashboardTab(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # Beim Login bzw. Shell-Wechsel kann das erste Paint noch vor dem
+        # nächsten Timer erfolgen. Die Kacheln müssen zu diesem Zeitpunkt
+        # bereits in der tatsächlichen Viewportgröße gepackt sein.
+        self.root.activate()
+        if self._server_dashboard_source is not None:
+            self.refresh()
+            return  # Server-Abruf erfolgt durch den gemeinsamen Controller.
+        self._arrange_grid()
         self._timer.start()
 
     def hideEvent(self, event):
@@ -225,6 +262,8 @@ class DashboardTab(QWidget):
         outer.addWidget(host, 1)
 
         self._build_topbar()
+        if self._server_dashboard_source is not None:
+            return
         self._build_stempel()
         self._build_grid()
         self._build_wechsler(outer)
@@ -251,6 +290,9 @@ class DashboardTab(QWidget):
         col.addWidget(self.lbl_date)
         bar.addWidget(self._greet_host)
         bar.addStretch(1)
+        if self._server_dashboard_source is not None:
+            self._build_server_cards(bar)
+            return
 
         # KPI-Kacheln (mitte, kompakt in einer Zeile)
         self._kpi_host = QWidget()
@@ -334,23 +376,89 @@ class DashboardTab(QWidget):
         self.root.addLayout(bar)
         self.root.addWidget(self._kpi_host)
 
+    def _build_server_cards(self, bar):
+        """Dieselben nativen KPI-Karten, ausschliesslich serverseitige Bestandszaehler."""
+        self.root.addLayout(bar)
+        self._server_status = QLabel("")
+        self._server_status.setWordWrap(True)
+        self._server_status.setProperty("themeKpiLabel", True)
+        self.root.addWidget(self._server_status)
+        self._kpi_host = QWidget()
+        self._kpi_row = QGridLayout(self._kpi_host)
+        self._kpi_row.setContentsMargins(0, 0, 0, 0)
+        self._kpi_row.setSpacing(10)
+        self._server_cards = {key: self._kpi_card(label, ACCENT) for key, label in (
+            ("customers", "Kunden"), ("products", "Artikel"),
+            ("suppliers", "Lieferanten"), ("order_drafts", "Auftragsentwurfsstände"))}
+        for card in self._server_cards.values():
+            card["frame"].setParent(self._kpi_host)
+            card["frame"].hide()
+        self.root.addWidget(self._kpi_host)
+        self.root.addStretch(1)
+
+    def _server_pack_cards(self):
+        columns = 4 if self.width() >= 1080 else 2 if self.width() >= 500 else 1
+        index = 0
+        for card in self._server_cards.values():
+            frame = card["frame"]
+            self._kpi_row.removeWidget(frame)
+            if not frame.isHidden():
+                self._kpi_row.addWidget(frame, index // columns, index % columns)
+                index += 1
+        for col in range(4):
+            self._kpi_row.setColumnStretch(col, 1 if col < min(columns, index) else 0)
+        self._kpi_row.invalidate()
+        self.root.activate()
+        self._kpi_row.activate()
+        self._kpi_row.setGeometry(self._kpi_host.contentsRect())
+
+    def _refresh_server(self):
+        source = self._server_dashboard_source
+        self.lbl_greet.setText("Dashboard")
+        self.lbl_date.setText(datetime.now().strftime("%d.%m.%Y"))
+        if not source.authorized:
+            status = "Kein freigegebener Unternehmenskontext."
+        elif not source.loaded:
+            status = "Server-Kennzahlen noch nicht geladen."
+        elif not source.counts():
+            status = "Keine Server-Kennzahlen verfügbar."
+        else:
+            status = "Server-Kennzahlen · Finanz-, Kassen- und weitere Auswertungen noch nicht verfügbar."
+        self._server_status.setText(status)
+        counts = source.counts() if source.authorized and source.loaded else {}
+        for key, card in self._server_cards.items():
+            card["value"].setText(format(counts[key], ",d").replace(",", ".") if key in counts else "–")
+            card["frame"].setVisible(key in counts)
+        self._server_pack_cards()
+
+    def set_server_dashboard_source(self, source):
+        if self._server_dashboard_source is None or source is None:
+            raise ValueError("Server-Dashboard muss mit einer Server-Datenquelle angelegt werden.")
+        if source is not self._server_dashboard_source:
+            self._server_dashboard_source.clear()
+            self._server_dashboard_source = source
+        self.refresh()
+
+    def clear_server_dashboard_view(self):
+        if self._server_dashboard_source is not None:
+            self._server_dashboard_source.clear()
+            self.refresh()
+
     @staticmethod
     def _kpi_card(label, top_color, on_click=None, tooltip=""):
         frame = QFrame()
         frame.setObjectName("kpiCard")
-        hover = (f"QFrame#kpiCard:hover {{ background: {ROW_HOVER}; }}"
-                 if on_click else "")
-        frame.setStyleSheet(
-            f"QFrame#kpiCard {{ background: {PANEL}; border: 1px solid {BORDER};"
-            f" border-top: 3px solid {top_color}; border-radius: 8px; }}"
-            + hover)
+        frame.setProperty("dashboardKpi", True)
+        frame.setProperty("dashboardActionable", bool(on_click))
+        if top_color != ACCENT:
+            frame.setStyleSheet(f"QFrame#kpiCard {{border-top-color: {top_color};}}")
         v = QVBoxLayout(frame)
         v.setContentsMargins(12, 8, 12, 8)
         v.setSpacing(3)
         lbl = QLabel(label)
-        lbl.setStyleSheet(f"font-size: 10.5px; color: {TEXT_DIM}; border: none; background: transparent;")
+        lbl.setProperty("themeKpiLabel", True)
         val = QLabel("–")
-        val.setStyleSheet(f"font-family: {MONO}; font-size: 15px; font-weight: 600; color: #ffffff; border: none; background: transparent;")
+        val.setProperty("dashboardKpiValue", True)
         v.addWidget(lbl)
         v.addWidget(val)
         if on_click:
@@ -563,6 +671,7 @@ class DashboardTab(QWidget):
         ehead.addStretch()
         ehead.addWidget(QLabel("Filter:"))
         self.e_eigene_filter = QLineEdit()
+        self.e_eigene_filter.setProperty("glasSuchfeld", True)
         self.e_eigene_filter.setPlaceholderText("Einträge filtern …")
         self.e_eigene_filter.setClearButtonEnabled(True)
         self.e_eigene_filter.setMaximumWidth(220)
@@ -628,9 +737,6 @@ class DashboardTab(QWidget):
     def _panel():
         frame = QFrame()
         frame.setObjectName("dashPanel")
-        frame.setStyleSheet(
-            f"QFrame#dashPanel {{ background: {PANEL}; border: 1px solid {BORDER};"
-            f" border-radius: 8px; }}")
         v = QVBoxLayout(frame)
         v.setContentsMargins(14, 12, 14, 12)
         v.setSpacing(6)
@@ -659,6 +765,8 @@ class DashboardTab(QWidget):
         wird erst beim nächsten refresh(), und der läuft erst, wenn das
         Dashboard sichtbar ist (der Start liest die Kachel-Daten nicht).
         """
+        if self._server_dashboard_source is not None:
+            return
         from tabs.eigene_kacheln import kacheln_bauen
         kacheln = list(kacheln or [])
         if kacheln == [k.kachel for k in self._eigene_kacheln]:
@@ -697,7 +805,9 @@ class DashboardTab(QWidget):
         name = (dash or {}).get("name", "")
         for k in self._eigene_kacheln:
             passend = (not k.dashboard) or (k.dashboard == name)
-            k.setVisible(passend)
+            # Nur der Packer entscheidet, welche Seite gerade sichtbar ist.
+            # Sonst erscheinen aus dem QGridLayout entfernte Kacheln mit
+            # ihren alten Geometrien als überlappende freie Kinder.
             if passend:
                 k.refresh()
 
@@ -706,9 +816,6 @@ class DashboardTab(QWidget):
         """Eigenständige, ruhige Navigationsleiste UNTER dem Dashboard."""
         bar_host = QFrame()
         bar_host.setObjectName('dashboardWechslerHost')
-        bar_host.setStyleSheet(
-            'QFrame#dashboardWechslerHost { background: #1e1e1f; '
-            'border-top: 1px solid #3c3c3c; }')
         h = QHBoxLayout(bar_host)
         h.setContentsMargins(10, 2, 10, 2)
         h.setSpacing(6)
@@ -720,43 +827,30 @@ class DashboardTab(QWidget):
         self.wechsler.setElideMode(Qt.ElideNone)
         self.wechsler.setFixedHeight(23)
         self.wechsler.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.wechsler.setStyleSheet(WECHSLER_QSS)
+        self.wechsler.setObjectName("dashboardWechsler")
         self.wechsler.setContextMenuPolicy(Qt.CustomContextMenu)
         self.wechsler.customContextMenuRequested.connect(self._wechsler_menu)
         self.wechsler.currentChanged.connect(self._wechsler_gewechselt)
         h.addWidget(self.wechsler, 1)
-        self.overview_prev = QPushButton('‹')
-        self.overview_next = QPushButton('›')
+        self.overview_prev = _wechsler_aktion(
+            'dashboardOverviewPrevious', 'Vorherige Übersicht', 'M15 5 L8 12 L15 19')
+        self.overview_next = _wechsler_aktion(
+            'dashboardOverviewNext', 'Nächste Übersicht', 'M9 5 L16 12 L9 19')
         self.overview_position = QLabel('')
         for button, delta in ((self.overview_prev, -1), (self.overview_next, 1)):
-            button.setFixedSize(26, 23)
-            button.setToolTip('Vorherige Übersicht' if delta < 0 else 'Nächste Übersicht')
             button.clicked.connect(lambda _=False, d=delta: self._overview_turn(d))
         h.addWidget(self.overview_prev)
         h.addWidget(self.overview_position)
         h.addWidget(self.overview_next)
-        self.b_dash_neu = QPushButton('+')
-        self.b_dash_neu.setObjectName('dashboardAdd')
-        self.b_dash_neu.setFixedSize(26, 23)
-        self.b_dash_neu.setToolTip('Neues Dashboard erstellen und freigeben')
+        self.b_dash_neu = _wechsler_aktion(
+            'dashboardAdd', 'Neues Dashboard erstellen und freigeben',
+            'M12 5 V19 M5 12 H19', primary=True)
         self.b_dash_neu.clicked.connect(lambda: self._dash_editor(None))
         h.addWidget(self.b_dash_neu)
-        self.b_dash_edit = QPushButton()
-        self.b_dash_edit.setObjectName('dashboardEditPencil')
-        self.b_dash_edit.setFixedSize(26, 23)
+        self.b_dash_edit = _wechsler_aktion(
+            'dashboardEditPencil', 'Dashboard bearbeiten',
+            'M15.5 4.5a2.1 2.1 0 0 1 3 3L9 17l-4 1 1-4Z M13 7l4 4 M13 20h6')
         self.b_dash_edit.setToolTip('Dashboard-Studio öffnen: Widgets, Reports und Kopfbereich')
-        self.b_dash_edit.setAccessibleName('Dashboard bearbeiten')
-        self.b_dash_edit.setCheckable(False)
-        from ui.stammdaten_splitview import _stift_icon
-        self.b_dash_edit.setIcon(_stift_icon())
-        self.b_dash_edit.setIconSize(QSize(17, 17))
-        self.b_dash_edit.setStyleSheet(
-            'QPushButton#dashboardEditPencil {background: transparent; '
-            'border: 1px solid transparent; border-radius: 5px;}'
-            'QPushButton#dashboardEditPencil:hover {background: #2c4637; '
-            'border-color: #437c5b;}'
-            'QPushButton#dashboardEditPencil:pressed {background: #217346; '
-            'border-color: #4c9d6b;}')
         self.b_dash_edit.clicked.connect(self._open_studio)
         h.addWidget(self.b_dash_edit)
         outer.addWidget(bar_host)
@@ -775,7 +869,9 @@ class DashboardTab(QWidget):
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, '_grid_host', None) and event.type() == QEvent.Resize:
-            self._fit_timer.start(0)
+            # Resize wird vor dem Paint geliefert. Nicht bis zum nächsten
+            # Eventloop mit der Geometrie der vorherigen Bildschirmgröße malen.
+            self._arrange_grid()
         if (event.type() == QEvent.LayoutRequest and
                 watched in self._drag_frames.values() and
                 getattr(self, '_pack_heights', {}).get(watched) != watched.minimumSizeHint().height()):
@@ -798,6 +894,8 @@ class DashboardTab(QWidget):
 
     def _open_studio(self):
         """Separates nicht-modales Fenster – Dashboard bleibt beim Ziehen bedienbar."""
+        if self._server_dashboard_source is not None:
+            return
         if self._studio is not None and self._studio.isVisible():
             self._studio.raise_()
             self._studio.activateWindow()
@@ -818,8 +916,14 @@ class DashboardTab(QWidget):
             handle.setVisible(active)
         for widget in self._custom_widgets.values():
             widget.set_editing(active)
-        self.b_dash_edit.setToolTip('Bearbeiten beenden' if active
-                                    else 'Eigenes Dashboard bearbeiten')
+        button = self.b_dash_edit
+        button.setProperty('dashboardActive', active)
+        button.style().unpolish(button)
+        button.style().polish(button)
+        button.update()
+        button.setToolTip('Geöffnetes Dashboard-Studio anzeigen' if active
+                          else 'Dashboard-Studio öffnen: Widgets, Reports und Kopfbereich')
+        self._arrange_grid()
 
     def _layout_ident(self, dash):
         return (_session_login(self.app), dash.get('name', 'Standard'))
@@ -851,6 +955,7 @@ class DashboardTab(QWidget):
             if spec and spec['id'] not in {w['id'] for w in self._widget_specs}:
                 self._widget_specs.append(spec)
         for key, widget in list(self._custom_widgets.items()):
+            widget.hide()
             self._grid.removeWidget(widget)
             self._drag_frames.pop(key, None)
             self._drag_handles.pop(key, None)
@@ -862,7 +967,7 @@ class DashboardTab(QWidget):
         preferred = layout.get('order', [])
         if not isinstance(preferred, list):
             preferred = []
-        self._widget_order = [k for k in preferred if k in default_order]
+        self._widget_order = list(dict.fromkeys(k for k in preferred if k in default_order))
         self._widget_order.extend(k for k in default_order if k not in self._widget_order)
         self._grid_widths = {'letzte_dokumente': 2, 'umsatz_chart': 2, 'eigene_liste': 2}
         spans = layout.get('spans', {})
@@ -925,6 +1030,8 @@ class DashboardTab(QWidget):
             ('rechnung', 'kunde', 'kasse_button')))
 
     def update_header(self, header):
+        if self._server_dashboard_source is not None:
+            return
         self._header_state = self._valid_header_state(header)
         self._apply_header_state()
         self._save_widgets()
@@ -938,21 +1045,40 @@ class DashboardTab(QWidget):
         widget.set_editing(self._edit_mode)
 
     def _arrange_grid(self):
-        """Pack configured tiles into viewport-sized overview pages."""
-        if not hasattr(self, '_builtin_grid') or not hasattr(self, '_widget_order'):
+        """Kacheln vor dem nächsten Paint vollständig und atomar packen."""
+        if (self._arranging_grid or not hasattr(self, '_builtin_grid')
+                or not hasattr(self, '_widget_order')):
             return
+        self._arranging_grid = True
+        self._fit_timer.stop()
+        updates = self._grid_host.updatesEnabled()
+        if updates:
+            self._grid_host.setUpdatesEnabled(False)
+        try:
+            self._pack_grid()
+            self._grid.activate()
+            # activate() darf bei noch nicht gezeigtem Parent false liefern;
+            # die Geometrie wird trotzdem passend zum neuen Viewport gesetzt.
+            self._grid.setGeometry(self._grid_host.contentsRect())
+        finally:
+            self._arranging_grid = False
+            if updates:
+                self._grid_host.setUpdatesEnabled(True)
+
+    def _pack_grid(self):
         frames = {**self._builtin_grid, **self._custom_widgets}
         ordered = [(key, frames[key]) for key in self._widget_order if key in frames
                    and (key not in self._builtin_grid or key in self._enabled_tiles)]
         ordered += [('designer_' + str(i), card) for i, card in enumerate(self._eigene_kacheln)
                     if not card.dashboard or card.dashboard == getattr(self, '_dashboard_name', '')]
         for frame in list(frames.values()) + self._eigene_kacheln:
-            self._grid.removeWidget(frame)
             frame.hide()
+            self._grid.removeWidget(frame)
         for row in range(self._grid.rowCount()):
             self._grid.setRowStretch(row, 0)
             self._grid.setRowMinimumHeight(row, 0)
-        columns = 3 if self.width() >= 1100 else 2 if self.width() >= 760 else 1
+        width = self._grid_host.width()
+        columns = 3 if width >= 1100 else 2 if width >= 760 else 1
         height = max(120, self._grid_host.height())
         rows, current, span_used, row_height = [], [], 0, 0
         for key, frame in ordered:
@@ -994,7 +1120,6 @@ class DashboardTab(QWidget):
                 natural = frame.minimumSizeHint().height()
                 if frame.minimumHeight() != natural:
                     frame.setMinimumHeight(natural)
-                    self._fit_timer.start(0)
         for column in range(3):
             self._grid.setColumnStretch(column, 1 if column < columns else 0)
         if hasattr(self, 'overview_prev'):
@@ -1014,11 +1139,15 @@ class DashboardTab(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self._server_dashboard_source is not None:
+            if hasattr(self, '_server_cards'):
+                self._server_pack_cards()
+            return
         if not hasattr(self, '_responsive_header'):
             return
         self._responsive_header.setDirection(QBoxLayout.LeftToRight)
         self._apply_header_state()
-        self._fit_timer.start(0)
+        self._arrange_grid()
 
     def _move_widget(self, source, target):
         order = self._widget_order
@@ -1041,8 +1170,15 @@ class DashboardTab(QWidget):
         self._widget_order.append(spec['id'])
         self._create_custom(spec)
         self._arrange_grid()
+        # Neu hinzugefügte Karte auf ihrer gepackten Seite anzeigen, niemals
+        # als frei sichtbares Widget außerhalb des aktiven Gitters.
+        frame = self._custom_widgets[spec['id']]
+        page = next((i for i, rows in enumerate(self._overview_pages)
+                     if any(f is frame for row in rows for f, _, _ in row)), None)
+        if page is not None:
+            self._overview_page = page
+            self._arrange_grid()
         self._save_widgets()
-        self._custom_widgets[spec['id']].show()
 
     def _widget_edit(self, key):
         old = next((x for x in self._widget_specs if x['id'] == key), None)
@@ -1063,6 +1199,7 @@ class DashboardTab(QWidget):
             self._widget_order.remove(key)
         widget = self._custom_widgets.pop(key, None)
         if widget:
+            widget.hide()
             self._grid.removeWidget(widget)
             self._drag_frames.pop(key, None)
             self._drag_handles.pop(key, None)
@@ -1216,12 +1353,16 @@ class DashboardTab(QWidget):
     # ------------------------------------------------------------- Refresh
     def refresh(self):
         """Dashboard-Daten konsistent und ohne wiederholte Registry-I/O lesen."""
+        if self._server_dashboard_source is not None:
+            return self._refresh_server()
         from core.doktypen import dokumenttypen_lesesnapshot
         with dokumenttypen_lesesnapshot():
             return self._refresh_intern()
 
     def _refresh_intern(self):
         """Alle Kacheln neu berechnen (bei Tab-Wechsel aufgerufen)."""
+        if self._server_dashboard_source is not None:
+            return self._refresh_server()
         records = list(self.app.belege_records) if hasattr(
             self.app, "belege_records") else load_belege()
         from core.reisekosten_buchung import normalisiere_finanzbeleg
@@ -1234,12 +1375,16 @@ class DashboardTab(QWidget):
         konf = _dash.load_konfig()
         self._wechsler_sync(konf, login)
         aktiv = dash = _dash.aktives_dashboard(konf, login) or {}
-        self._apply_user_layout(konf, dash)
         erlaubt = set(dash.get("kacheln") or _dash.STANDARD_KACHELN)
         self._enabled_tiles = erlaubt
         self._dashboard_name = dash.get("name", "")
+        self._apply_user_layout(konf, dash)
         hidden_header = set(self._header_state.get('hidden', []))
         for key, widgets in self._tiles.items():
+            if key in self._builtin_grid:
+                # Ein Widget, das gerade auf einer anderen Overview-Seite
+                # liegt, bleibt verborgen. Nur _pack_grid zeigt Karten.
+                continue
             sichtbar = key in erlaubt
             for w in widgets:
                 if key == 'schnellaktionen':
@@ -1277,17 +1422,17 @@ class DashboardTab(QWidget):
                        and not r.get("entwurf")]
 
         # Umsätze sind Forderungen, Reisekosten hingegen Ausgaben.
-        from core.beleg_regeln import ist_eingang as ist_betriebsausgabe, ist_finanzbeleg
+        from core.beleg_regeln import ist_eingang as ist_betriebsausgabe, ist_betragswirksam
         umsatz = sum(r.get("gesamtbetrag", 0) for r in aktive_recs
                      if _parse_date(r.get("datum", "")) == heute
-                     and not ist_betriebsausgabe(r) and ist_finanzbeleg(r))
+                     and not ist_betriebsausgabe(r) and ist_betragswirksam(r))
         kosten = sum(r.get("gesamtbetrag", 0) for r in aktive_recs
                      if _parse_date(r.get("datum", "")) == heute
-                     and ist_betriebsausgabe(r))
+                     and ist_betriebsausgabe(r) and ist_betragswirksam(r))
         self.kpi_umsatz["value"].setText(_eur(umsatz))
         self.kpi_kosten["value"].setText(_eur(kosten))
         verbindlichkeiten = sum(max(0, r.get("gesamtbetrag", 0) - r.get("bezahlter_betrag", 0))
-            for r in aktive_recs if ist_betriebsausgabe(r) and ist_finanzbeleg(r)
+            for r in aktive_recs if ist_betriebsausgabe(r) and ist_betragswirksam(r)
             and r.get("status") in ("zu bezahlen", "ausstehend", "teilweise", "ausgestellt", "offen"))
         self.kpi_zu_bezahlen["value"].setText(_eur(verbindlichkeiten))
 
@@ -1339,9 +1484,10 @@ class DashboardTab(QWidget):
 
         # Benutzerwidgets live aktualisieren, ohne die Konfiguration neu aufzubauen.
         for widget in self._custom_widgets.values():
-            if widget.isVisible() or not self.isVisible():
-                widget.refresh()
-        self._fit_timer.start(0)
+            widget.refresh()
+        # Inhalt und Raster erhalten eine konsistente Geometrie noch vor
+        # Rückkehr aus refresh(), auch wenn kein Timer gepumpt wurde.
+        self._arrange_grid()
 
     # ---------------------------------------------------- Schnellstempel
     def _stempel_erlaubt(self):
@@ -1587,8 +1733,7 @@ class DashboardTab(QWidget):
                 col.setSpacing(4)
                 col.addStretch(1)
                 bar = QFrame()
-                bar.setStyleSheet(
-                    f"background: {ACCENT}; border-radius: 3px 3px 0 0; border: none;")
+                bar.setObjectName("dashboardUmsatzBalken")
                 col.addWidget(bar)
                 lbl = QLabel()
                 lbl.setAlignment(Qt.AlignCenter)
@@ -1739,13 +1884,10 @@ class DashboardEditorDialog(QDialog):
         pages.setDocumentMode(True)
         kacheln_page = QWidget()
         kv = QVBoxLayout(kacheln_page)
-        info = QLabel('Vordefinierte Bereiche ein- und ausblenden.\n'
-                      'Eigene Widgets und ihre Reihenfolge werden mit dem Stift '
-                      'direkt auf dem Dashboard bearbeitet.')
-        info.setWordWrap(True)
-        info.setStyleSheet('color: #acacac;')
-        kv.addWidget(info)
+        from ui.bedienhinweise import als_kurzinfo
         self.kachel_liste = QListWidget()
+        als_kurzinfo(self.kachel_liste, "Vordefinierte Bereiche ein- oder ausblenden. "
+                     "Eigene Widgets werden direkt auf dem Dashboard mit dem Stift bearbeitet.")
         gewaehlt = set((alt or {}).get('kacheln') or _dash.STANDARD_KACHELN)
         for key, label in _dash.KACHEL_KATALOG:
             it = QListWidgetItem(label)

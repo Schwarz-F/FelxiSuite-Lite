@@ -106,7 +106,7 @@ def mahndokument(rechnung, *, nummer, stufe, gebuehr, faellig, titel, intro):
         * _betrag((rechnung.get('items') or [])[idx].get('menge', 1))
         for idx in alt_indices)
     aktive = sorted((m for m in rechnung.get('mahnungen') or []
-                    if m.get('status') != 'storniert'),
+                    if m.get('status') not in ('storniert','bezahlt','abgebrochen','entwurf')),
                    key=lambda m: m.get('stufe') or 0)
     gebuehren_gesamt = 0.0
     for m in aktive:

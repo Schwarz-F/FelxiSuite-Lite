@@ -12,7 +12,12 @@ def systemvorlage(dokumenttyp, design=None):
     source=word_template_path(key)
     if not source: raise ValueError("Word-Systemvorlage nicht gefunden: "+str(key))
     title = KNOWN_VORLAGEN.get(key, key)
-    from .standard_layout import ist_systemquelle, kompakter_systemstil
+    from .standard_layout import ist_systemquelle, ist_standard_reiseplanung, kompakter_systemstil
+    if key == 'reiseplanung' and ist_standard_reiseplanung(source):
+        from pdfs.reisevergleich import reiseplanung_spec
+        spec = reiseplanung_spec()
+        spec['_sortware_reiseplanung_template'] = True
+        return spec
     spec = docx_als_spec(source, "Word-Gegenstück – " + title)
     return kompakter_systemstil(spec, key) if ist_systemquelle(source, key) else spec
 
@@ -63,15 +68,21 @@ def alle_systemvorlagen_sichern(bibliothek):
         except OSError as exc:
             bibliothek.konvertierungsfehler[key] = str(exc)
             continue
+        from .standard_layout import ist_standard_reiseplanung
+        native_travel = key == 'reiseplanung' and ist_standard_reiseplanung(quelle)
+        converter_version = 'native-reiseplanung-1' if native_travel else VERSION
         meta=existing.get(key)
-        if meta and meta.get("word_hash")==fingerprint and meta.get("converter_version")==VERSION:
+        if meta and meta.get("word_hash")==fingerprint and meta.get("converter_version")==converter_version:
             # One-time, non-destructive upgrade of unedited system templates.
             # Editable user versions are never silently rewritten.
-            if (key in ('rechnung_kompakt', 'standard') and
-                    int(meta.get('revision', 1)) <= int(meta.get('generated_revision', 1))):
-                from .document_output import _girocode_im_layout
+            if int(meta.get('revision', 1)) <= int(meta.get('generated_revision', 1)):
+                from .standard_layout import ist_systemquelle
+                from .vendor.document_header import stock_bearbeiter_field
                 old_spec = bibliothek.hole(meta['id'])['spec']
-                updated = _girocode_im_layout(old_spec, '')
+                updated = stock_bearbeiter_field(old_spec) if ist_systemquelle(quelle, key) else old_spec
+                if key in ('rechnung_kompakt', 'standard'):
+                    from .document_output import _girocode_im_layout
+                    updated = _girocode_im_layout(updated, '')
                 if updated != old_spec:
                     meta = bibliothek.speichern(meta['id'], updated,
                                                erwartet=meta['revision'])
@@ -95,7 +106,7 @@ def alle_systemvorlagen_sichern(bibliothek):
             meta=bibliothek.anlegen(spec["name"],dokumenttyp=key,spec=spec)
         with _lock(bibliothek.root):
             catalog=bibliothek._catalog()
-            meta.update(word_counterpart=key, word_hash=fingerprint, converter_version=VERSION,
+            meta.update(word_counterpart=key, word_hash=fingerprint, converter_version=converter_version,
                         generated_revision=meta["revision"])
             catalog["vorlagen"][meta["id"]].update(meta)
             _write_atomic(bibliothek.root/"katalog.json",catalog)
@@ -121,6 +132,8 @@ def alle_systemvorlagen_sichern(bibliothek):
             result.append(bibliothek.anlegen(spec['name'], dokumenttyp='brief', spec=spec))
         except (OSError, ValueError) as exc:
             bibliothek.konvertierungsfehler['din5008'] = str(exc)
+    from .contract_templates import standardvertraege_sichern
+    result.extend(standardvertraege_sichern(bibliothek))
     return result
 
 

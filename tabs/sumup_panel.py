@@ -1,15 +1,6 @@
-"""Einstellungen > SumUp-Terminals: Cloud-API-Zugangsdaten + gepaarte
-SumUp-Solo-Reader verwalten.
+"""Einstellungen > SumUp-Terminals: Händlerkennung und gepaarte Solo-Reader.
 
-Die Werte liegen in settings.json:
-    sumup_api_key         sup_sk_...   (Dashboard > For developers > API Keys)
-    sumup_merchant_code   M...         (Kurz-ID des Händlers)
-    sumup_affiliate_key   ap_...       (Pflichtfeld beim Reader-Checkout)
-    sumup_readers         [{name, reader_id}, ...]
-
-Hinweis: Der API-Key ist ein Secret und liegt lokal in settings.json
-(Single-User-Desktop-App). Wer die Datei lesen kann, kann Zahlungen
-starten – Dateizugriff entsprechend schützen.
+API- und Affiliate-Schlüssel werden separat unter Zugangsdaten verwaltet.
 """
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QGroupBox, QPushButton, QFormLayout,
@@ -27,20 +18,16 @@ class SumUpPanel(QWidget):
         self.app = app
         outer = QVBoxLayout(self)
 
-        gb_zugang = QGroupBox("SumUp-Zugangsdaten (Cloud API)")
-        fz = QFormLayout(gb_zugang)
-        s = load_settings()
-        self.e_api_key = QLineEdit(s.get("sumup_api_key", ""))
-        self.e_api_key.setEchoMode(QLineEdit.Password)
-        self.e_api_key.setPlaceholderText("sup_sk_...")
+        gb_haendler = QGroupBox("SumUp-Händler")
+        fz = QFormLayout(gb_haendler)
+        s = load_settings(include_secrets=False)
         self.e_merchant = QLineEdit(s.get("sumup_merchant_code", ""))
         self.e_merchant.setPlaceholderText("M... (Kurz-ID des Händlers)")
-        self.e_affiliate = QLineEdit(s.get("sumup_affiliate_key", ""))
-        self.e_affiliate.setPlaceholderText("ap_... (App-Registrierung)")
-        fz.addRow("API-Key:", self.e_api_key)
         fz.addRow("Merchant-Code:", self.e_merchant)
-        fz.addRow("Affiliate-Key:", self.e_affiliate)
-        outer.addWidget(gb_zugang)
+        speichern = QPushButton("Händlerkennung speichern")
+        speichern.clicked.connect(self._haendler_speichern)
+        fz.addRow(speichern)
+        outer.addWidget(gb_haendler)
 
         gb_reader = QGroupBox("Gepaarte SumUp-Solo-Reader")
         vr = QVBoxLayout(gb_reader)
@@ -71,8 +58,8 @@ class SumUpPanel(QWidget):
 
         hint = QLabel(
             "Hinweis: Die Cloud API steuert ausschließlich den SumUp Solo "
-            "(Air/3G/PIN+ sind nicht ansteuerbar). Der API-Key liegt lokal "
-            "in settings.json – Zugriffsrechte auf die Datei beachten.")
+            "(Air/3G/PIN+ sind nicht ansteuerbar). API-Schlüssel werden "
+            "unter Einstellungen → Zugangsdaten verwaltet.")
         hint.setStyleSheet("color: #8a8a8a;")
         hint.setWordWrap(True)
         outer.addWidget(hint)
@@ -81,7 +68,7 @@ class SumUpPanel(QWidget):
 
     # ------------------------------------------------------------- Reader
     def _readers(self):
-        return list(load_settings().get("sumup_readers") or [])
+        return list(load_settings(include_secrets=False).get("sumup_readers") or [])
 
     def refresh(self):
         self.tree.clear()
@@ -90,20 +77,21 @@ class SumUpPanel(QWidget):
                 [r.get("name", ""), r.get("reader_id", ""), "-"]))
 
     def _speichere_readers(self, readers):
-        s = load_settings()
+        s = load_settings(include_secrets=False)
         s["sumup_readers"] = readers
         save_settings(s)
         self.refresh()
 
-    def _zugang_speichern(self):
-        s = load_settings()
-        s["sumup_api_key"] = self.e_api_key.text().strip()
+    def _haendler_speichern(self):
+        s = load_settings(include_secrets=False)
         s["sumup_merchant_code"] = self.e_merchant.text().strip()
-        s["sumup_affiliate_key"] = self.e_affiliate.text().strip()
         save_settings(s)
 
     def _koppeln(self):
-        self._zugang_speichern()
+        konfig = sumup_api.load_konfig()
+        fehler = self._konfig_fehler(konfig)
+        if fehler:
+            return QMessageBox.warning(self, "SumUp", fehler)
         name, ok = QInputDialog.getText(
             self, "Reader koppeln", "Name für die Kasse (z. B. 'Kasse 1'):",
             text="Kasse 1")
@@ -116,11 +104,8 @@ class SumUpPanel(QWidget):
         if not ok or not code.strip():
             return
         try:
-            client = sumup_api.SumUpClient(
-                sumup_api.load_konfig()["api_key"])
-            reader = client.create_reader(
-                sumup_api.load_konfig()["merchant_code"],
-                code.strip(), name.strip())
+            client = sumup_api.SumUpClient(konfig["api_key"])
+            reader = client.create_reader(konfig["merchant_code"], code.strip(), name.strip())
         except sumup_api.SumUpFehler as exc:
             return QMessageBox.critical(self, "Kopplung fehlgeschlagen",
                                         str(exc))
@@ -136,16 +121,22 @@ class SumUpPanel(QWidget):
             f"{reader.get('status', '?')} – auf dem Solo-Display kurz "
             "bestätigen (falls angezeigt).")
 
+    @staticmethod
+    def _konfig_fehler(konfig):
+        fehler = sumup_api.konfig_fehler(konfig)
+        if fehler:
+            return (fehler + "\nAPI-Key: Einstellungen → Zugangsdaten. "
+                    "Merchant-Code: hier speichern.")
+        return None
+
     def _verbindung_testen(self):
-        self._zugang_speichern()
-        fehler = sumup_api.konfig_fehler()
+        konfig = sumup_api.load_konfig()
+        fehler = self._konfig_fehler(konfig)
         if fehler:
             return QMessageBox.warning(self, "SumUp", fehler)
         try:
-            client = sumup_api.SumUpClient(
-                sumup_api.load_konfig()["api_key"])
-            readers = client.list_readers(
-                sumup_api.load_konfig()["merchant_code"])
+            client = sumup_api.SumUpClient(konfig["api_key"])
+            readers = client.list_readers(konfig["merchant_code"])
         except sumup_api.SumUpFehler as exc:
             return QMessageBox.critical(self, "Verbindungstest", str(exc))
         if not readers:

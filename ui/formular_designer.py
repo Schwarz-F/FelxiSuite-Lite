@@ -27,6 +27,11 @@ from ui.tab_style import RIBBON_TABS_QSS as TAB_QSS
 from ui.literal_tabs import LiteralTabWidget as QTabWidget
 
 
+def _feldhilfe(widget, text):
+    widget.setToolTip(text)
+    widget.setAccessibleDescription(text)
+
+
 class SortierTabelle(QTableWidget):
     """Verschiebt vollständige Zeilen per Drag&Drop ohne Qt-Item-Mischung."""
     zeile_verschoben = Signal(int, int)
@@ -60,8 +65,9 @@ class FormularDesigner(QWidget):
     """Die Änderungen bleiben lokal, bis der übergeordnete Typ speichert."""
     regelnGeaendert = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, inline_formular=False):
         super().__init__(parent)
+        self._inline_formular = inline_formular
         self._feld_meta = {}
         self._tab_feldtitel = {}
         self._element_regeln = []
@@ -81,8 +87,11 @@ class FormularDesigner(QWidget):
         self._anhaenge_aktiv = True
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(root)
+        self.preview_oeffnen = QPushButton("Formularvorschau öffnen")
+        self.preview_oeffnen.setProperty("class", "secondary")
+        root.addWidget(self.preview_oeffnen, 0, Qt.AlignRight)
 
         splitter = QSplitter(Qt.Horizontal)
         root.addWidget(splitter, 1)
@@ -90,19 +99,13 @@ class FormularDesigner(QWidget):
         # Links stehen ausschließlich Registerkarten und ihre Aktionen.
         left = QWidget()
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 8, 0)
+        ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(0)
 
         list_box = QGroupBox("Registerkarten")
         lv = QVBoxLayout(list_box)
-        info = QLabel(
-            "Doppelklick bearbeitet Titel, Standardbereiche und eigene Felder. "
-            "Registerkarten mit der Maus ziehen, um ihre Reihenfolge zu ändern.")
-        info.setWordWrap(True)
-        info.setStyleSheet("color: palette(mid);")
-        lv.addWidget(info)
-
         self.tabs = SortierTabelle(0, 2)
+        _feldhilfe(self.tabs, "Doppelklick zum Bearbeiten; Ziehen ändert die Reihenfolge der Registerkarten.")
         self.tabs.setHorizontalHeaderLabels(["Registerkarte", "Enthaltene Bereiche"])
         self.tabs.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.tabs.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -114,13 +117,26 @@ class FormularDesigner(QWidget):
         lv.addWidget(self.tabs, 1)
 
         buttons = QHBoxLayout()
-        self.b_tab_add = self._button(buttons, "+ Registerkarte", self._tab_add)
-        self.b_anhaenge_restore = self._button(buttons, "+ Anhänge", self._anhaenge_wiederherstellen)
-        self.b_tab_edit = self._button(buttons, "Bearbeiten…",
-                                        lambda: self._tab_edit(self.tabs.currentRow()))
-        self.b_tab_delete = self._button(buttons, "Entfernen", self._delete_tab)
-        self.b_tab_up = self._button(buttons, "↑", lambda: self._move(self.tabs, -1))
-        self.b_tab_down = self._button(buttons, "↓", lambda: self._move(self.tabs, 1))
+        if inline_formular:
+            from ui.registry_form_layout import registry_symbolknopf
+            for attr, icon, text, slot in (
+                    ("b_tab_add", "plus", "Registerkarte hinzufügen", self._tab_add),
+                    ("b_anhaenge_restore", "paperclip", "Anhänge wiederherstellen", self._anhaenge_wiederherstellen),
+                    ("b_tab_edit", "edit", "Registerkarte bearbeiten", lambda: self._tab_edit(self.tabs.currentRow())),
+                    ("b_tab_delete", "trash", "Registerkarte entfernen", self._delete_tab),
+                    ("b_tab_up", "up", "Registerkarte nach oben", lambda: self._move(self.tabs, -1)),
+                    ("b_tab_down", "down", "Registerkarte nach unten", lambda: self._move(self.tabs, 1))):
+                button = registry_symbolknopf(list_box, icon, text, slot)
+                setattr(self, attr, button)
+                buttons.addWidget(button)
+        else:
+            self.b_tab_add = self._button(buttons, "+ Registerkarte", self._tab_add)
+            self.b_anhaenge_restore = self._button(buttons, "+ Anhänge", self._anhaenge_wiederherstellen)
+            self.b_tab_edit = self._button(buttons, "Bearbeiten…",
+                                            lambda: self._tab_edit(self.tabs.currentRow()))
+            self.b_tab_delete = self._button(buttons, "Entfernen", self._delete_tab)
+            self.b_tab_up = self._button(buttons, "↑", lambda: self._move(self.tabs, -1))
+            self.b_tab_down = self._button(buttons, "↓", lambda: self._move(self.tabs, 1))
         buttons.addStretch()
         lv.addLayout(buttons)
         self.b_plicht_zahlung = QPushButton("Pflichtfelder & Zahlungsregeln …")
@@ -136,19 +152,11 @@ class FormularDesigner(QWidget):
         # ---------------- Rechts: Live-Vorschau ----------------
         right = QWidget()
         rl = QVBoxLayout(right)
-        rl.setContentsMargins(8, 0, 0, 0)
+        rl.setContentsMargins(8, 8, 8, 8)
         rl.setSpacing(8)
-        head = QLabel("Vorschau des Erstellungsfensters")
-        head.setStyleSheet("font-weight: 600;")
-        rl.addWidget(head)
-        sub = QLabel(
-            "Vorschau mit tatsächlicher Tab- und Feldreihenfolge. "
-            "Feste Bereiche wie »Anhänge« sind auch links sichtbar und verschiebbar.")
-        sub.setWordWrap(True)
-        sub.setStyleSheet("color: #aab1ad;")
-        rl.addWidget(sub)
         self.preview_titel = QLabel("Dokument erstellen")
         self.preview_titel.setStyleSheet("font-size: 15px; font-weight: 600; padding: 7px 0;")
+        _feldhilfe(self.preview_titel, "Die Vorschau übernimmt die Tab- und Feldreihenfolge aus der linken Liste.")
         rl.addWidget(self.preview_titel)
         self.preview_warnung = QLabel("")
         self.preview_warnung.setWordWrap(True)
@@ -162,6 +170,8 @@ class FormularDesigner(QWidget):
         self.preview_tabs.tabBar().setExpanding(False)
         self.preview_tabs.tabBar().setDrawBase(False)
         self.preview_tabs.setStyleSheet(TAB_QSS)
+        from ui.flat_detail_tabs import ohne_register_trennlinie
+        ohne_register_trennlinie(self.preview_tabs)
         rl.addWidget(self.preview_tabs, 1)
         footer = QHBoxLayout()
         footer.addStretch()
@@ -172,15 +182,35 @@ class FormularDesigner(QWidget):
         self.preview_ok = b_save
         footer.addWidget(b_cancel)
         footer.addWidget(b_save)
-        rl.addLayout(footer)
+        if inline_formular:
+            b_cancel.hide()
+            b_save.hide()
+        else:
+            rl.addLayout(footer)
         splitter.addWidget(right)
+        from ui.stammdaten_splitview import splitter_absichern
+        from ui.responsive_single_panel import ResponsiveSinglePanel
+        splitter_absichern(splitter, table_minimum=320, detail_minimum=300)
         splitter.setSizes([560, 520])
+        self._preview_panel = ResponsiveSinglePanel(
+            splitter, right, self.preview_oeffnen, title="Formularvorschau",
+            breakpoint=900 if inline_formular else 980, scroll_popup=False)
 
         # Interner Speicher der Felder (kein eigener UI-Tab mehr)
         self.fields = QTableWidget(0, 7)
         self._tabelle_vorbereiten(self.fields)
 
         self._aktionen_aktualisieren()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        panel = getattr(self, "_preview_panel", None)
+        if panel is not None:
+            from ui.sizing import compact_display
+            schmal = (event.size().width() < panel.breakpoint if self._inline_formular
+                      else compact_display(panel.splitter, event.size().width(), breakpoint=panel.breakpoint))
+            if schmal != panel._narrow:
+                panel.update(event.size().width(), is_narrow=schmal)
 
     @staticmethod
     def _button(layout, text, callback):
@@ -266,14 +296,12 @@ class FormularDesigner(QWidget):
         outer.addWidget(seiten, 1)
         pflicht_page = QWidget()
         pflicht_layout = QVBoxLayout(pflicht_page)
-        info = QLabel("Diese Standardfelder müssen bei der Erstellung ausgefüllt sein. "
-                      "Für eigene Felder kann weiterhin einzeln 'Pflichtfeld' gewählt werden.")
-        info.setWordWrap(True)
-        pflicht_layout.addWidget(info)
         aktuelle = set(self._pflicht_standard)
         pflicht_checks = {}
         for key, beschriftung in STANDARD_PFLICHTFELDER.items():
             check = QCheckBox(beschriftung)
+            _feldhilfe(check, "Aktivierte Felder müssen bei der Erstellung ausgefüllt werden. "
+                       "Für eigene Felder gilt die Einstellung „Pflichtfeld“ am jeweiligen Feld.")
             check.setChecked(key in aktuelle)
             pflicht_checks[key] = check
             pflicht_layout.addWidget(check)
@@ -281,20 +309,18 @@ class FormularDesigner(QWidget):
         seiten.addTab(pflicht_page, "Pflichtfelder")
         z_page = QWidget()
         z_layout = QVBoxLayout(z_page)
-        hint = QLabel("Konfigurierbare Wenn-Zahlart-Dann-Aktionen. "
-                      "Nur bei aktivierter Methode werden Kontoauswahl und/oder Girocode angezeigt. "
-                      "Für Girocodes wird immer eine IBAN angeboten. "
-                      "Die POS-Kasse bleibt unverändert.")
-        hint.setWordWrap(True)
-        z_layout.addWidget(hint)
-        from ui.dokument_editor import ZAHLUNGSMETHODEN
+        from ui.dokument_editor import lade_lokale_editor_optionen
+        zahlungsmethoden, _, _ = lade_lokale_editor_optionen()
         regel_checks = {}
-        for methode in dict.fromkeys(ZAHLUNGSMETHODEN):
+        for methode in dict.fromkeys(zahlungsmethoden):
             box = QGroupBox(methode)
             lay = QHBoxLayout(box)
             regel = zahlungsregel({'zahlungs_detail_regeln': self._zahlungs_detail_regeln}, methode)
             konto = QCheckBox("Kontoauswahl anzeigen")
             qr = QCheckBox("Girocode anbieten")
+            _feldhilfe(konto, "Kontoauswahl bei dieser Zahlungsart anbieten. Die POS-Kasse bleibt unverändert.")
+            _feldhilfe(qr, "Girocode bei dieser Zahlungsart anbieten. Dafür wird eine IBAN benötigt. "
+                      "Die POS-Kasse bleibt unverändert.")
             konto.setChecked(regel['konto'])
             qr.setChecked(regel['girocode'])
             lay.addWidget(konto)
@@ -459,13 +485,6 @@ class FormularDesigner(QWidget):
         aktualisiere_info()
         layout.addLayout(form)
 
-        hinweis = QLabel(
-            "Beispiele: Auswahlwerte kommasepariert angeben. "
-            "Bei Summenfeldern im Feld »Auswahl / Berechnung« die zu addierenden Variablen hinterlegen.")
-        hinweis.setWordWrap(True)
-        hinweis.setStyleSheet("color: palette(mid);")
-        layout.addWidget(hinweis)
-
         def optionen_sichtbar():
             use = typ.currentText() in ("Auswahl", "Summe")
             optionen.setEnabled(use)
@@ -473,8 +492,10 @@ class FormularDesigner(QWidget):
             standard.setEnabled(typ.currentText() != "Datensatz-Auswahl")
             if typ.currentText() == "Summe":
                 optionen.setPlaceholderText("z. B. reise.kosten.fahrt, reise.kosten.hotel")
+                _feldhilfe(optionen, "Variablen, die addiert werden sollen, durch Kommas trennen.")
             else:
                 optionen.setPlaceholderText("z. B. Bahn, Auto, Flugzeug")
+                _feldhilfe(optionen, "Auswahlwerte durch Kommas trennen." if use else "")
             pflicht.setEnabled(typ.currentText() != "Summe")
 
         def typ_geaendert(_text):
@@ -530,12 +551,12 @@ class FormularDesigner(QWidget):
             dlg = QDialog(self)
             dlg.setWindowTitle("Anhänge – Einstellungen")
             lay = QVBoxLayout(dlg)
-            lay.addWidget(QLabel("PDFs und Bilder bleiben als Dokumentseiten erhalten. "
-                                 "OCR-Ergebnisse werden erst nach Prüfung übernommen."))
             aktiv = QCheckBox("Registerkarte Anhänge bei der Erstellung anzeigen")
+            _feldhilfe(aktiv, "PDFs und Bilder bleiben als Dokumentseiten erhalten.")
             aktiv.setChecked(self._anhaenge_aktiv)
             lay.addWidget(aktiv)
             cb = QCheckBox("OCR-Erkennung für diesen Typ aktivieren")
+            _feldhilfe(cb, "OCR-Ergebnisse werden erst nach Prüfung übernommen.")
             cb.setChecked(self.ocr_anhaenge.isChecked())
             cb.setEnabled(aktiv.isChecked())
             aktiv.toggled.connect(cb.setEnabled)
@@ -732,13 +753,8 @@ class FormularDesigner(QWidget):
         bereiche_tabs.addTab(felder_seite, "Eigene Felder")
         feld_box = QGroupBox("Eigene Felder dieser Registerkarte")
         fv = QVBoxLayout(feld_box)
-        feld_info = QLabel(
-            "Diese Felder erscheinen später genau auf dieser Registerkarte. "
-            "Doppelklick zum Bearbeiten; mit der Maus ziehen zum Sortieren.")
-        feld_info.setWordWrap(True)
-        feld_info.setStyleSheet("color: palette(mid);")
-        fv.addWidget(feld_info)
         feld_table = SortierTabelle(0, 4)
+        _feldhilfe(feld_table, "Felder dieser Registerkarte. Doppelklick zum Bearbeiten; Ziehen ändert die Reihenfolge.")
         feld_table.setHorizontalHeaderLabels(["Word-Variable", "Name", "Typ", "Pflicht"])
         feld_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         feld_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -981,12 +997,9 @@ class FormularDesigner(QWidget):
         )
         regel_box = QGroupBox("Formularweite Bedingungen")
         regel_layout = QVBoxLayout(regel_box)
-        regel_info = QLabel(
-            "Diese Regeln gelten für den gesamten Dokumenttyp – auch für andere "
-            "Registerkarten. Die technische Word-/ReportLab-Sperre bleibt immer aktiv.")
-        regel_info.setWordWrap(True)
-        regel_layout.addWidget(regel_info)
         regel_table = QTableWidget(0, 4)
+        _feldhilfe(regel_table, "Diese Regeln gelten für alle Registerkarten dieses Dokumenttyps. "
+                   "Technische Einschränkungen von Word und ReportLab bleiben aktiv.")
         regel_table.setHorizontalHeaderLabels(["Element", "Wenn", "Wert", "Dann"])
         regel_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self._tabelle_vorbereiten(regel_table)
@@ -1501,7 +1514,7 @@ class FormularDesigner(QWidget):
                 host = QWidget()
                 col = QVBoxLayout(host)
                 col.setContentsMargins(14, 14, 14, 14)
-                col.setSpacing(12)
+                col.setSpacing(8 if self._inline_formular else 12)
                 for key in tab.get("bereiche", []):
                     sichtbar, aktiv = self._preview_regelzustand(key)
                     if sichtbar:
@@ -1510,7 +1523,11 @@ class FormularDesigner(QWidget):
                         col.addWidget(bereich)
                 eig = [f for f in felder if f.get("tab") == name]
                 if eig:
-                    box = QGroupBox(tab.get("feldtitel") or "Eigene Felder")
+                    if self._inline_formular:
+                        from ui.dokument_formular_mixin import _formular_feldtitel
+                        box = QGroupBox(_formular_feldtitel(self._typ_titel, tab))
+                    else:
+                        box = QGroupBox(tab.get("feldtitel") or "Eigene Felder")
                     fl = QFormLayout(box)
                     fl.setContentsMargins(10, 15, 10, 12)
                     fl.setHorizontalSpacing(12)
@@ -1553,6 +1570,9 @@ class FormularDesigner(QWidget):
                 "QScrollArea > QWidget { background: #1e1e1e; }")
             scroll.viewport().setAutoFillBackground(False)
             scroll.setWidget(host)
+            if self._inline_formular:
+                from ui.responsive_forms import protect_form_scroll
+                protect_form_scroll(scroll)
             tab_index = self.preview_tabs.addTab(scroll, name)
             if name != "Allgemein":
                 sichtbar, aktiv = self._preview_regelzustand("tab:" + name)

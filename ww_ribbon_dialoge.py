@@ -35,8 +35,10 @@ from core.storage import (load_artikelstamm, save_artikelstamm,
                           next_ek_bestellnr_in)
 from warenwirtschaft import (load_artikel, save_artikel, journal_eintrag,
                              load_journal, load_lagerorte, hauptlager_id,
-                             artikel_an_ort, set_bestand_am_ort)
+                             artikel_an_ort, set_bestand_am_ort, _aktueller_benutzer)
 from ui.sizing import editable_columns, fit_to_screen
+from application.lagerbewegung_service import LagerbewegungService
+from core import storage as _lager_storage
 
 KI_LIEFERZEIT_TAGE = 14
 KI_SICHERHEITSFAKTOR = 1.5
@@ -365,7 +367,7 @@ class KorrekturDialog(_DialogBasis):
         f.addRow("Bestand aktuell:", self.lbl_ist)
         self.d_ist = QDoubleSpinBox()
         self.d_ist.setRange(0, 1e6)
-        self.d_ist.setDecimals(2)
+        self.d_ist.setDecimals(8)
         f.addRow("Neuer Ist-Bestand:", self.d_ist)
         self.e_grund = QLineEdit()
         self.e_grund.setPlaceholderText(
@@ -385,44 +387,34 @@ class KorrekturDialog(_DialogBasis):
         self._aktuell()
 
     def _aktuell(self, *_):
+        self._zaehlstand = None
         a = _finde_artikel(self.c_art.currentText())
         if not a or not _ist_beschafft(a):
             self.lbl_ist.setText("unbegrenzt / nicht bestandsgeführt")
             return
         qty = artikel_an_ort(a, self.c_ort.currentData())
+        self._zaehlstand = (a["name"], a.get("id"), self.c_ort.currentData(), qty or 0)
         self.lbl_ist.setText(f"{qty if qty is not None else 0:g}")
         self.d_ist.setValue(qty if qty is not None else 0)
 
     def _buchen(self):
-        stamm = load_artikel()
-        a = _finde_artikel(self.c_art.currentText(), stamm)
-        if not a:
-            return QMessageBox.warning(self, "Korrektur",
-                                       "Artikel nicht gefunden.")
-        if not _ist_beschafft(a):
-            return QMessageBox.warning(
-                self, "Korrektur",
-                "Artikel ist nicht bestandsgeführt.")
-        soll = artikel_an_ort(a, self.c_ort.currentData()) or 0
+        if self._zaehlstand is None:
+            return QMessageBox.warning(self, "Korrektur", "Artikel ist nicht bestandsgeführt.")
+        name, ident, ort, soll = self._zaehlstand
         ist = self.d_ist.value()
-        if abs(soll - ist) < 0.0001:
-            return QMessageBox.information(
-                self, "Korrektur", "Ist-Bestand weicht nicht ab.")
-        set_bestand_am_ort(a, self.c_ort.currentData(), ist)
-        save_artikel(stamm)
-        journal_eintrag("Korrektur", a.get("name", ""), ist - soll,
-                        (ist - soll) * (a.get("ek_preis", 0) or 0),
-                        f"Soll {soll:g} -> Ist {ist:g}"
-                        + (f" · {self.e_grund.text().strip()}"
-                           if self.e_grund.text().strip() else ""),
-                        lagerort=self.c_ort.currentText())
+        grund = self.e_grund.text().strip()
+        try:
+            gebucht = LagerbewegungService().zaehlung_buchen(
+                name, ort, soll, ist, typ="Korrektur", grund=grund,
+                artikel_id=ident, benutzer=_aktueller_benutzer())
+        except (ValueError, RuntimeError) as exc:
+            return QMessageBox.warning(self, "Korrektur", str(exc))
+        if not gebucht:
+            return QMessageBox.information(self, "Korrektur", "Ist-Bestand weicht nicht ab.")
         self.extern_refresh()
         self.journal_refresh()
         self._aktuell()
-        QMessageBox.information(
-            self, "Korrektur",
-            f"'{a.get('name', '')}' am Ort '{self.c_ort.currentText()}' "
-            f"korrigiert ({soll:g} -> {ist:g}).")
+        QMessageBox.information(self, "Korrektur", f"{name} korrigiert ({soll:g} -> {ist:g}).")
 
 
 # --------------------------------------------------------- 4. Inventur
@@ -434,7 +426,6 @@ class InventurDialog(_DialogBasis):
         row = QHBoxLayout()
         row.addWidget(QLabel("Lagerort:"))
         self.c_ort = QComboBox()
-        self.c_ort.addItem("(alle Orte – Gesamtbestand)", "all")
         for o in load_lagerorte():
             self.c_ort.addItem(o["name"], o["id"])
         self.c_ort.currentIndexChanged.connect(self._fuellen)
@@ -490,8 +481,9 @@ class InventurDialog(_DialogBasis):
                 continue
             node = QTreeWidgetItem([
                 a.get("name", ""), a.get("artikelnr", ""),
-                f"{soll:g}", f"{soll:g}", "0"])
+                str(soll), str(soll), "0"])
             node.setData(0, Qt.UserRole, a.get("id", ""))
+            node.setData(0, Qt.UserRole + 1, (a.get("name", ""), soll))
             node.setFlags(node.flags() | Qt.ItemIsEditable)
             self.tree.addTopLevelItem(node)
         self.tree.setSortingEnabled(True)
@@ -525,33 +517,27 @@ class InventurDialog(_DialogBasis):
         self.tree.blockSignals(False)
 
     def _buchen(self):
-        stamm = load_artikel()
         ort = self.c_ort.currentData()
-        ort_name = self.c_ort.currentText()
         grund = self.e_grund.text().strip() or "Inventur"
         n = 0
-        for i in range(self.tree.topLevelItemCount()):
-            it = self.tree.topLevelItem(i)
-            a = next((x for x in stamm
-                      if x.get("id") == it.data(0, Qt.UserRole)), None)
-            if not a or not _ist_beschafft(a):
-                continue
-            soll = self._soll(a) or 0
-            ist = _f(it.text(3), soll)
-            if abs(soll - ist) < 0.0001:
-                continue
-            set_bestand_am_ort(a, ort, ist)
-            journal_eintrag("Inventur", a.get("name", ""), ist - soll,
-                            (ist - soll) * (a.get("ek_preis", 0) or 0),
-                            f"Zählung: Soll {soll:g} -> Ist {ist:g}"
-                            f" · {grund}", lagerort=ort_name)
-            n += 1
-        save_artikel(stamm)
+        service = LagerbewegungService()
+        try:
+            with _lager_storage.transaction():
+                for i in range(self.tree.topLevelItemCount()):
+                    it = self.tree.topLevelItem(i)
+                    name, soll = it.data(0, Qt.UserRole + 1)
+                    ist = float(it.text(3).replace(",", ".").strip())
+                    # Ungezählte bzw. unveränderte Zeilen sind keine Korrektur.
+                    if ist == soll:
+                        continue
+                    n += service.zaehlung_buchen(name, ort, soll, ist,
+                                                 grund=grund, artikel_id=it.data(0, Qt.UserRole),
+                                                 benutzer=_aktueller_benutzer())
+        except (ValueError, RuntimeError) as exc:
+            return QMessageBox.warning(self, "Inventur", str(exc))
         self.extern_refresh()
         self._fuellen()
-        QMessageBox.information(
-            self, "Inventur",
-            f"{n} Differenzbuchungen verbucht (Audit-Trail im Journal).")
+        QMessageBox.information(self, "Inventur", f"{n} Differenzbuchungen verbucht (Audit-Trail im Journal).")
 
 
 # --------------------------------------------------------- 5. Charge/MHD
@@ -1079,7 +1065,7 @@ class BestellAbgleichDialog(_DialogBasis):
         try:
             result = buche_bestellung(self.bestell_id, mengen,
                                       self.lagerort.currentData(),
-                                      self.lagerort.currentText())
+                                      self.lagerort.currentText(),erwartet=self.bestellung)
         except (ValueError, RuntimeError) as exc:
             QMessageBox.warning(self, "Wareneingang", str(exc))
             return

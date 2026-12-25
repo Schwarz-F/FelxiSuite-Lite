@@ -1,7 +1,7 @@
 """Gemeinsame Summen- und Steuerberechnung für Bruttopreise."""
 
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_FLOOR
 from core.positionen_bearbeitung import ist_textposition
 
 _CENT = Decimal("0.01")
@@ -66,6 +66,43 @@ def compute_tax_breakdown(items):
         result.append({"rate": float(rate), "netto": float(brutto - steuer),
                        "mwst": float(steuer), "brutto": float(brutto)})
     return result
+
+
+def nachlass_betrag(gesamt, wert, einheit):
+    """Positiven Warenkorb-Nachlass kaufmännisch in Cent berechnen."""
+    gesamt = _cent(_zahl(gesamt, "Gesamtbetrag"))
+    wert = _zahl(wert, "Rabattwert")
+    if einheit == "%":
+        if not 0 < wert <= 100:
+            raise ValueError("Der Rabatt muss größer als 0 und höchstens 100 % sein.")
+        betrag = _cent(gesamt * wert / 100)
+    else:
+        betrag = _cent(wert)
+    if not 0 < betrag <= gesamt:
+        raise ValueError("Der Rabattbetrag muss größer als 0 sein und darf die Warenkorbsumme nicht überschreiten.")
+    return float(betrag)
+
+
+def nachlass_positionen(items, betrag, name="Rabatt", beschreibung="Preisnachlass", **daten):
+    """Brutto-Nachlass proportional zu positiven Steuergruppen in exakten Cent.
+
+    Jede Zeile erhält ihren tatsächlichen Satz; keine fiktive Nullsteuer bei
+    steuerpflichtigem Nachlass. Größte Reste bestimmen die Cent-Zuordnung.
+    Historische Positionen werden nicht verändert.
+    """
+    betrag = _cent(_zahl(betrag, "Rabattbetrag"))
+    basis = {g["rate"]: _cent(_zahl(g["brutto"],"Gruppenbrutto"))
+             for g in compute_tax_breakdown(items) if g["brutto"] > 0}
+    gesamt = sum(basis.values(), Decimal(0))
+    if not 0 < betrag <= gesamt or betrag > _cent(_zahl(brutto_summe(items),"Gesamtbetrag")):
+        raise ValueError("Nachlass übersteigt den verfügbaren Rechnungsbetrag.")
+    quoten = {rate: betrag * brutto / gesamt for rate, brutto in basis.items()}
+    anteile = {rate: q.quantize(_CENT, rounding=ROUND_FLOOR) for rate,q in quoten.items()}
+    rest = int((betrag - sum(anteile.values(), Decimal(0))) / _CENT)
+    for rate in sorted(quoten, key=lambda r:(quoten[r]-anteile[r],r), reverse=True)[:rest]:
+        anteile[rate] += _CENT
+    return [{"name":name,"beschreibung":beschreibung,"menge":1,"preis":-float(anteile[rate]),
+             "mwst":rate,"aus_lager":False,**daten} for rate in sorted(anteile, reverse=True) if anteile[rate]]
 
 
 def primary_konto(zahlung, firma=None):

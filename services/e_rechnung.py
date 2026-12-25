@@ -285,6 +285,8 @@ def offene_exportfelder(record, company, *, xrechnung, angaben):
 
 
 def rechnungsdaten(record, company, *, xrechnung, angaben=None):
+    from core.sammelrechnung import ist_sammelbeleg
+    if ist_sammelbeleg(record):raise ValueError("Sammelbeleg ist keine zusätzliche E-Rechnung; bitte Originalrechnungen verwenden.")
     if (record.get("typ") != "Rechnung" or record.get("beleg_richtung") == "eingang"
             or record.get("buchungsart") == "betriebsausgabe"):
         raise ValueError("Nur eigene Ausgangsrechnungen können als E-Rechnung ausgegeben werden.")

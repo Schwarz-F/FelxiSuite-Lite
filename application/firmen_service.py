@@ -28,7 +28,35 @@ class FirmenService:
                     raise DatensatzKonflikt("Das ursprüngliche Firmenprofil existiert nicht mehr")
                 if erwartet is not None and version != erwartet:
                     raise DatensatzKonflikt("Firmenprofil wurde zwischenzeitlich verändert")
+            # UI und Bestandsauflösung vergleichen Profilnamen ohne
+            # Groß-/Kleinschreibung. Keine neue uneindeutige Firma erzeugen.
+            if name != original_name and any(
+                str(p.get("profil_name") or "").strip().casefold() == name.casefold()
+                and p.get("profil_name") != original_name for p in self.repository.alle()
+            ):
+                raise ValueError("Firmenprofilname ist bereits vorhanden.")
             profil = {**original, **profil}
+            # Ein Editierdialog darf nicht versehentlich die stabile
+            # Firmenidentität ändern (Mail/Akten/Belege sind daran gebunden).
+            for key in ("id", "uuid", "uid"):
+                if original.get(key):
+                    profil[key] = original[key]
+            if original.get("vorgangsablage_id"):
+                profil["vorgangsablage_id"] = original["vorgangsablage_id"]
+            elif original and not any(original.get(key) for key in ("id", "uuid", "uid")):
+                # Bestehende Akten und Zuordnungen alter Firmenprofile
+                # behalten beim Nachtragen der Firmen-ID ihre Ablage.
+                profil["vorgangsablage_id"] = original["profil_name"]
+            else:
+                profil.pop("vorgangsablage_id", None)
+            if original and not any(original.get(key) for key in ("id","uuid","uid")):
+                # Bereits eingerichtete Mailkonten sind kryptografisch an ihre
+                # bisherige Namensidentität gebunden. Niemals Schlüssel umhängen.
+                profil["mail_scope_id"]=original.get("mail_scope_id") or original["profil_name"]
+            elif original.get("mail_scope_id"):
+                profil["mail_scope_id"]=original["mail_scope_id"]
+            else:
+                profil.pop("mail_scope_id",None)
             if not profil.get("id") and not profil.get("uuid") and not profil.get("uid"):
                 profil["id"] = uuid4().hex
             if original_name is None:

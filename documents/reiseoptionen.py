@@ -9,6 +9,8 @@ from core.reiseoptionen import hotel_ids
 
 def hotelblock(root, values):
     from documents.fill import _W_NS, _absatz_text
+    from core.reisevergleich import hotelangebote
+    offers = hotelangebote(values)
     for parent in list(root.iter()):
         children=list(parent)
         start=next((i for i,node in enumerate(children) if node.tag==f'{{{_W_NS}}}p' and _absatz_text(node).strip()=='{{hotels}}'),None)
@@ -18,9 +20,15 @@ def hotelblock(root, values):
         prototype=children[start+1:end]
         suffixes={match[1] for node in prototype for text in node.iter(f"{{{_W_NS}}}t")
                   for match in re.finditer(r"\{\{[#/]?hotel\.([A-Za-z_][A-Za-z_0-9]*)\}\}",text.text or "")}
+        if not offers and start and _absatz_text(children[start-1]).strip().casefold() == 'die hoteloptionen im detail':
+            start -= 1
         for node in children[start:end+1]:parent.remove(node)
         offset=start
-        for number,ident in enumerate(hotel_ids(values),1):
+        for offer in offers:
+            number, ident = offer['number'], offer['id']
+            values.setdefault(f'hotel{ident}.name', offer['name'])
+            if not str(values[f'hotel{ident}.name'] or '').strip():
+                values[f'hotel{ident}.name'] = offer['name']
             for suffix in suffixes:values.setdefault(f'hotel{ident}.{suffix}','')
             values[f'hotel{ident}.nummer']=str(number)
             for node in prototype:
@@ -59,19 +67,24 @@ def hotelvergleich(root, values):
     exposed to ordinary {{hotel.*}} blocks as optional aliases.
     """
     from core.reisevergleich import hotelangebote, kurzzeitraum, kurzleistungen, _display_date
-    from core.reisegesamtpreis import hotelgesamtpreis
+    from core.reisegesamtpreis import hotelgesamtpreis, hotelnachtpreis_anzeige
     from urllib.parse import urlparse
     from documents.fill import _W_NS, _absatz_text
     offers = hotelangebote(values)
     beginn = _display_date(values.get('reise.beginn'))
     ende = _display_date(values.get('reise.ende'))
     values['reise.reisezeit_anzeige'] = f'{beginn} – {ende}' if beginn and ende else (beginn or ende or '–')
+    def leistungen(offer):
+        text = kurzleistungen(offer)
+        return (text + '\nStornierbar bis: ' + offer['stornierbar_bis']
+                if offer.get('stornierbar_bis') else text)
+
     for offer in offers:
         prefix = f'hotel{offer["id"]}.'
         values[prefix+'zeitraum_anzeige'] = kurzzeitraum(offer)
-        values[prefix+'leistungen_anzeige'] = kurzleistungen(offer)
+        values[prefix+'leistungen_anzeige'] = leistungen(offer)
         values[prefix+'gesamtpreis_anzeige'] = hotelgesamtpreis(values, offer)['anzeige']
-        values[prefix+'nachtpreis_anzeige'] = offer['nachtpreis'] or '–'
+        values[prefix+'nachtpreis_anzeige'] = hotelnachtpreis_anzeige(values, offer)
         values[prefix+'preis_anzeige_status'] = offer['preis_status']
         values[prefix+'anbieter_anzeige'] = offer['anbieter'] or (urlparse(offer['link']).hostname or 'Nicht angegeben')
         values[prefix+'personenpreis_anzeige'] = offer['personenpreis']
@@ -132,8 +145,8 @@ def hotelvergleich(root, values):
             detail += '\n' + offer['zimmer']
         if offer['tarif']:
             detail += '\n' + offer['tarif']
-        texts = [detail, kurzzeitraum(offer), kurzleistungen(offer),
-                 offer['nachtpreis'] or '–', hotelgesamtpreis(values, offer)['anzeige']]
+        texts = [detail, kurzzeitraum(offer), leistungen(offer),
+                 hotelnachtpreis_anzeige(values, offer), hotelgesamtpreis(values, offer)['anzeige']]
         for j, txt in enumerate(texts):
             put(cells[j], txt, bold=j==4, size=8 if j in (0, 4) else 7.5)
             if row_index % 2 == 1:

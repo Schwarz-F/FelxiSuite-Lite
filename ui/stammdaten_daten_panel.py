@@ -10,9 +10,9 @@ from PySide6.QtCore import Qt, QSize, Signal, QTimer
 from PySide6.QtWidgets import (
     QWidget, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QComboBox, QCheckBox, QListWidget, QTableWidget, QTableWidgetItem,
-    QGridLayout,
+    QGridLayout, QBoxLayout,
     QAbstractItemView, QHeaderView, QFormLayout, QGroupBox, QSplitter,
-    QMessageBox, QPlainTextEdit, QScrollArea, QFrame, QToolButton, QInputDialog,
+    QMessageBox, QPlainTextEdit, QToolButton, QInputDialog,
     QSizePolicy, QTabWidget, QListView, QStyle, QMenu, QToolBar, QTreeWidget, QTreeWidgetItem, QStackedWidget,
 )
 
@@ -125,8 +125,10 @@ class StammdatenDatenPanel(QWidget):
         # Registertabelle oben, integrierter Editor als Register darunter.
         # Anders als zuvor gibt es keine drei ineinander gedrückten Spalten.
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 8)
-        root.setSpacing(8)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(root)
+        from ui.responsive_forms import form_scroll
+        from ui.bedienhinweise import als_kurzinfo
         # Im Sidebar-Modus steht kein globales Ribbon zur Verfügung.
         # Ein kompakter Ribbon-Fallback verhindert, dass die Datenpflege
         # dort nach der Entfernung der alten Buttons unerreichbar wird.
@@ -156,7 +158,8 @@ class StammdatenDatenPanel(QWidget):
         root.addWidget(self._sidebar_ribbon)
         self._sidebar_ribbon.setVisible(self._sidebar_aktiv())
         top = QHBoxLayout()
-        top.setSpacing(12)
+        top.setSpacing(8)
+        self._daten_filterzeile = top
         self.ziel_label = QLabel("Stammdatenbereich:")
         self.ziel_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         top.addWidget(self.ziel_label)
@@ -170,6 +173,7 @@ class StammdatenDatenPanel(QWidget):
         self.ziele.setCurrentIndex(-1)  # Initialwechsel löst den Ladevorgang aus
         top.addWidget(self.ziele, 0, Qt.AlignLeft)
         self.suche = QLineEdit()
+        self.suche.setProperty("glasSuchfeld", True)
         self.suche.setPlaceholderText("Felder durchsuchen …")
         self.suche.setClearButtonEnabled(True)
         self.suche.textChanged.connect(self._felder_anzeigen)
@@ -266,14 +270,15 @@ class StammdatenDatenPanel(QWidget):
         ohne_register_trennlinie(self.editor_tabs)
         split.addWidget(self.editor_tabs)
         self.editor_tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        self.editor_tabs.setMinimumWidth(320)
+        from ui.stammdaten_splitview import splitter_absichern
+        splitter_absichern(split, table_minimum=300, detail_minimum=340)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 1)
         split.splitterMoved.connect(self._tabellenbreite_geaendert)
         from ui.responsive_single_panel import ResponsiveSinglePanel
         self._single_panel = ResponsiveSinglePanel(
             split, self.editor_tabs, self.detail_oeffnen,
-            title='Eigenschaft / Register bearbeiten', breakpoint=1160)
+            title='Eigenschaft / Register bearbeiten', breakpoint=1160, scroll_popup=False)
 
         # Die Eigenschaftsdefinition nutzt zwei kompakte Spalten, statt den
         # halben Bildschirm dauerhaft mit einem Inspector zu belegen.
@@ -364,27 +369,18 @@ class StammdatenDatenPanel(QWidget):
         # defekten Eingabefelder anzeigen, sondern eine klare Einstiegshilfe.
         editor_page = QWidget()
         editor_page_layout = QVBoxLayout(editor_page)
-        editor_page_layout.setContentsMargins(4, 4, 4, 4)
+        editor_page_layout.setContentsMargins(0, 0, 0, 0)
         self._leerer_editor = QWidget()
         leer_layout = QVBoxLayout(self._leerer_editor)
         leer_layout.addStretch(1)
-        leer_text = QLabel("Wähle oben eine vorhandene Eigenschaft aus.\n"
-                           "Systemfelder sind geschützt, Zusatzfelder können ergänzt werden.")
+        leer_text = QLabel("Eigenschaft oder Register auswählen")
         leer_text.setAlignment(Qt.AlignCenter)
         leer_text.setWordWrap(True)
+        leer_text.setStyleSheet("color: palette(mid);")
+        als_kurzinfo(leer_text, "Systemfelder sind geschützt. Eigene Felder legst du im Ribbon unter Eigenschaften an.")
         leer_layout.addWidget(leer_text)
-        leer_hinweis = QLabel("Eine neue Eigenschaft kannst du im Ribbon unter\n"
-                                 "Eigenschaften → Neue Eigenschaft anlegen.")
-        leer_hinweis.setAlignment(Qt.AlignCenter)
-        leer_hinweis.setWordWrap(True)
-        leer_layout.addWidget(leer_hinweis)
         leer_layout.addStretch(1)
-        editor_scroll = QScrollArea()
-        editor_scroll.setObjectName("stammdatenEigenschaftenScroll")
-        editor_scroll.setWidgetResizable(True)
-        editor_scroll.setFrameShape(QFrame.NoFrame)
-        editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        editor_scroll.setWidget(eigenschaften)
+        editor_scroll = form_scroll(eigenschaften, rahmen=False)
         self.inspector_stack = QStackedWidget()
         self.inspector_stack.addWidget(self._leerer_editor)
         self.inspector_stack.addWidget(editor_scroll)
@@ -403,7 +399,9 @@ class StammdatenDatenPanel(QWidget):
 
         register = QWidget()
         reg_row = QHBoxLayout(register)
-        reg_row.setContentsMargins(14, 12, 14, 12)
+        reg_row.setContentsMargins(8, 8, 8, 0)
+        self._register_zeile = reg_row
+        reg_row.setProperty("responsiveFixedRow", True)
         reg_links = QVBoxLayout()
         reg_links.addWidget(QLabel("Registerkarten"))
         self.tabs = QListWidget()
@@ -434,13 +432,10 @@ class StammdatenDatenPanel(QWidget):
         self.tab_bedingung_werte.editingFinished.connect(self._tab_regel_speichern)
         rename_form.addRow("Wert(e) gleich:", self.tab_bedingung_werte)
         reg_rechts.addWidget(rename_group)
-        # Register bearbeiten und verschieben erfolgt im Daten-Ribbon.
-        hint = QLabel("Die Registerkarten und Anzeige-Modi gelten für alle Datensätze "
-                      "des gewählten Bereichs. Verborgene Felder behalten ihre gespeicherten Werte.")
-        hint.setWordWrap(True)
-        reg_rechts.addWidget(hint)
+        als_kurzinfo(rename_group, "Die Registerkarten gelten für alle Datensätze des Bereichs. Verborgene Felder behalten ihre Werte.")
         reg_rechts.addStretch(1)
         reg_row.addLayout(reg_rechts, 3)
+        register = form_scroll(register, rahmen=False)
         self.inspector_stack.addWidget(register)
         self.register_editor = register
 
@@ -448,7 +443,8 @@ class StammdatenDatenPanel(QWidget):
         v_root = QVBoxLayout(vorschauseite)
         v_root.setContentsMargins(12, 8, 12, 8)
         pv_top = QHBoxLayout()
-        pv_top.addWidget(QLabel("Vorschau des Formulars:"))
+        self._vorschau_leiste = pv_top
+        pv_top.addWidget(QLabel("Modus:"))
         self.preview_modus = QComboBox()
         self.preview_modus.addItem("Einfach", "einfach")
         self.preview_modus.addItem("Erweitert", "erweitert")
@@ -456,12 +452,14 @@ class StammdatenDatenPanel(QWidget):
         pv_top.addWidget(self.preview_modus)
         pv_top.addWidget(QLabel("Wenn-dann testen:"))
         self.preview_regelfeld = QComboBox()
-        self.preview_regelfeld.setMinimumWidth(110)
+        self.preview_regelfeld.setMinimumContentsLength(8)
+        self.preview_regelfeld.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.preview_regelfeld.currentIndexChanged.connect(self._preview)
         pv_top.addWidget(self.preview_regelfeld)
         self.preview_regelwert = QComboBox()
         self.preview_regelwert.setEditable(True)
-        self.preview_regelwert.setMinimumWidth(120)
+        self.preview_regelwert.setMinimumContentsLength(8)
+        self.preview_regelwert.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.preview_regelwert.currentTextChanged.connect(self._preview)
         pv_top.addWidget(self.preview_regelwert)
         pv_top.addStretch()
@@ -486,27 +484,30 @@ class StammdatenDatenPanel(QWidget):
         self.system_filter_liste.setFocusPolicy(Qt.NoFocus)
         self.system_filter_liste.setMaximumHeight(122)
         filter_layout.addWidget(self.system_filter_liste)
-        filter_layout.addWidget(QLabel(
-            "Eigene Datensatzfilter – über das Daten-Ribbon hinzufügen oder entfernen.\n"
-            "Die Reihenfolge bestimmt die Anzeige in der Fachseite."))
+        filter_layout.addWidget(QLabel("Eigene Datensatzfilter"))
         self.filter_liste = QListWidget()
+        als_kurzinfo(self.filter_liste, "Eigene Filter im Daten-Ribbon hinzufügen oder entfernen. Die Reihenfolge bestimmt die Anzeige in der Fachseite.")
         self.filter_liste.setDragDropMode(QAbstractItemView.InternalMove)
         self.filter_liste.model().rowsMoved.connect(self._filter_reihenfolge)
         filter_layout.addWidget(self.filter_liste,1)
         self.editor_tabs.addTab(filter_page, "Filter")
 
-        # Unabhängig vom Ribbon immer direkt im Daten-Tab erreichbar.
-        footer = QHBoxLayout()
-        footer.setContentsMargins(4, 2, 6, 2)
-        footer.setSpacing(9)
+        # Nur als Ausweichweg für eingeklapptes oder angepasstes Ribbon.
+        self._daten_footer = QWidget(self)
+        footer = QHBoxLayout(self._daten_footer)
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(8)
+        self.b_reset.setProperty("class", "secondary")
         footer.addStretch(1)
         footer.addWidget(self.info)
         footer.addWidget(self.b_reset)
         footer.addWidget(self.b_save)
-        root.addLayout(footer)
-        self.info.show()
-        self.b_reset.show()
-        self.b_save.show()
+        root.addWidget(self._daten_footer)
+        self._statusleiste_label = None
+        self._ribbon_pruefung = QTimer(self)
+        self._ribbon_pruefung.setSingleShot(True)
+        self._ribbon_pruefung.timeout.connect(self._aktionen_und_status_anzeigen)
+        self._beobachtetes_ribbon = None
         self.b_save.setObjectName('datenSplitSpeichern')
         self.b_reset.setObjectName('datenSplitZuruecksetzen')
 
@@ -514,6 +515,7 @@ class StammdatenDatenPanel(QWidget):
         self.tabs.currentRowChanged.connect(self._tab_gewechselt)
         self.felder.itemSelectionChanged.connect(self._feld_gewechselt)
         self.ziele.setCurrentRow(0)
+        self.editor_tabs.installEventFilter(self)
         self._responsive_anpassen(self.width())
 
     def _sidebar_aktiv(self):
@@ -532,11 +534,114 @@ class StammdatenDatenPanel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._sidebar_ribbon.setVisible(self._sidebar_aktiv())
+        self._sidebar_ribbon.setVisible(self.ziel != "auftraege" and self._sidebar_aktiv())
+        self._daten_ribbon_beobachten()
+        self._aktionen_und_status_anzeigen()
+        self._ribbon_pruefung.start(0)
+
+    def hideEvent(self, event):
+        if self._statusleiste_label is not None:
+            self._statusleiste_label.hide()
+        super().hideEvent(event)
+
+    def _daten_ribbon_beobachten(self):
+        from ui.ribbon import RibbonShell
+        shell = getattr(self.app, "tabs", None)
+        if not isinstance(shell, RibbonShell) or shell is self._beobachtetes_ribbon:
+            return
+        alt = self._beobachtetes_ribbon
+        if alt is not None:
+            from shiboken6 import isValid
+            if isValid(alt):
+                alt.currentChanged.disconnect(self._daten_ribbon_aktualisiert)
+                alt.band_visible_changed.disconnect(self._daten_ribbon_aktualisiert)
+                alt.body_stack.removeEventFilter(self)
+                alt.body_stack.currentChanged.disconnect(self._daten_ribbon_aktualisiert)
+        self._beobachtetes_ribbon = shell
+        shell.currentChanged.connect(self._daten_ribbon_aktualisiert)
+        shell.band_visible_changed.connect(self._daten_ribbon_aktualisiert)
+        shell.body_stack.installEventFilter(self)
+        shell.body_stack.currentChanged.connect(self._daten_ribbon_aktualisiert)
+
+    def _daten_ribbon_aktualisiert(self, *_):
+        self._ribbon_pruefung.start(0)
+
+    def _ribbon_hat_abschlussaktionen(self):
+        from shiboken6 import isValid
+        from ui.ribbon import RibbonShell
+        shell = getattr(self.app, "tabs", None)
+        if not isinstance(shell, RibbonShell) or not shell.body_stack.isVisible():
+            return False
+        aktuell = shell.body_stack.currentWidget()
+        if aktuell is None:
+            return False
+        benoetigt = {"daten.speichern", "daten.zuruecksetzen"}
+        erreichbar = set()
+        page = shell._pages[shell._current] if 0 <= shell._current < len(shell._pages) else {}
+        koerper = list(page.get("bodies", {}).values())
+        koerper += [item["body"] for item in (page.get("sub") or {}).get("items", ())]
+        body = next((entry for entry in koerper if entry["scroll"] is aktuell), {})
+        overflow = body.get("overflow")
+        menu_aktionen = ()
+        if overflow is not None and isValid(overflow) and aktuell.isAncestorOf(overflow):
+            if not overflow.property("datenAbschlussBeobachtet"):
+                overflow.setProperty("datenAbschlussBeobachtet", True)
+                overflow.installEventFilter(self)
+            if overflow.menu() is not None and overflow.isVisibleTo(aktuell):
+                menu_aktionen = body.get("hidden_commands", ())
+        for knopf, spec, slot, _ in shell._buttons:
+            key = spec.get("key")
+            if key not in benoetigt or not isValid(knopf) or not aktuell.isAncestorOf(knopf):
+                continue
+            if not knopf.property("datenAbschlussBeobachtet"):
+                knopf.setProperty("datenAbschlussBeobachtet", True)
+                knopf.installEventFilter(self)
+            if slot is not None and (knopf.isVisibleTo(aktuell) or knopf in menu_aktionen):
+                erreichbar.add(key)
+        return erreichbar == benoetigt
+
+    def _aktionen_und_status_anzeigen(self):
+        daten_aktiv = self.ziel != "auftraege"
+        fallback = daten_aktiv and not self._ribbon_hat_abschlussaktionen()
+        statusbar = getattr(self.app, "statusBar", None)
+        if self._statusleiste_label is None and daten_aktiv and self.isVisible() and callable(statusbar):
+            leiste = statusbar()
+            if leiste is not None:
+                label = self._statusleiste_label = QLabel(leiste)
+                label.setObjectName("datenFormularStatus")
+                label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                leiste.addWidget(label, 1)
+                self.destroyed.connect(label.deleteLater)
+        self.b_save.setVisible(fallback)
+        self.b_reset.setVisible(fallback)
+        lokaler_status = daten_aktiv and self._statusleiste_label is None
+        self.info.setVisible(lokaler_status)
+        self._daten_footer.setVisible(fallback or lokaler_status)
+        if self._statusleiste_label is not None:
+            text = self.info.text()
+            self._statusleiste_label.setText(text)
+            self._statusleiste_label.setToolTip(text)
+            self._statusleiste_label.setVisible(daten_aktiv and self.isVisible())
+
+    def _status_setzen(self, text):
+        self.info.setText(text)
+        self._aktionen_und_status_anzeigen()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._responsive_anpassen(event.size().width())
+
+    def eventFilter(self, watched, event):
+        from PySide6.QtCore import QEvent
+        if watched is self.editor_tabs and event.type() == QEvent.Resize:
+            self._eigenschaften_anpassen()
+        if (self._beobachtetes_ribbon is not None and watched is self._beobachtetes_ribbon.body_stack
+                and event.type() in (QEvent.Show, QEvent.Hide, QEvent.LayoutRequest,
+                                     QEvent.ChildAdded, QEvent.ChildRemoved)):
+            self._daten_ribbon_aktualisiert()
+        if event.type() in (QEvent.Show, QEvent.Hide) and watched.property("datenAbschlussBeobachtet"):
+            self._daten_ribbon_aktualisiert()
+        return super().eventFilter(watched, event)
 
     def _tabellenbreite_geaendert(self, *_):
         self._tabellenbreite_manuell = True
@@ -545,6 +650,8 @@ class StammdatenDatenPanel(QWidget):
     def _responsive_anpassen(self, breite):
         """Gemeinsame Master-Detail-Darstellung wie Kunden und Warenwirtschaft."""
         self.ziel_label.setVisible(breite >= 580)
+        self.detail_oeffnen.setText("Details öffnen" if breite < 760 else "Eigenschaft / Register öffnen")
+        self._daten_filterzeile.setDirection(QBoxLayout.TopToBottom if breite < 500 else QBoxLayout.LeftToRight)
         self.anzahl.setVisible(breite >= 760)
         # Unterhalb der Schwelle keine gestapelte Splitview: nur der Baum.
         # Die aktuelle Eigenschaft bleibt im separaten Editor abrufbar.
@@ -563,6 +670,11 @@ class StammdatenDatenPanel(QWidget):
 
     def _eigenschaften_anpassen(self):
         layout = self._property_layout
+        schmal = self.editor_tabs.width() < 540
+        self._vorschau_leiste.setDirection(QBoxLayout.TopToBottom if schmal else QBoxLayout.LeftToRight)
+        # Der Registerinhalt ist selbst scrollbar; keine zweite Schicht im Popup.
+        self._register_zeile.setDirection(QBoxLayout.TopToBottom if schmal else QBoxLayout.LeftToRight)
+        self.tabs.setMaximumHeight(145 if schmal else 16777215)
         right_row = 1 if self.editor_tabs.width() < 760 else 0
         right_col = 0 if right_row else 1
         if (layout.getItemPosition(layout.indexOf(self.right_group))[:2]
@@ -641,7 +753,7 @@ class StammdatenDatenPanel(QWidget):
 
     def _set_dirty(self):
         self._dirty = True
-        self.info.setText("Ungespeicherte Änderungen")
+        self._status_setzen("Ungespeicherte Änderungen")
         self.b_save.setEnabled(True)
 
     def _refresh(self):
@@ -692,9 +804,7 @@ class StammdatenDatenPanel(QWidget):
             self.suche.hide()
             self.anzahl.hide()
             self._sidebar_ribbon.hide()
-            self.b_save.hide()
-            self.b_reset.hide()
-            self.info.hide()
+            self._aktionen_und_status_anzeigen()
             return
         self.auftrag_ansicht_panel.hide()
         self.content_splitter.show()
@@ -702,9 +812,6 @@ class StammdatenDatenPanel(QWidget):
         self.suche.show()
         self.anzahl.show()
         self._sidebar_ribbon.setVisible(self._sidebar_aktiv())
-        self.b_save.show()
-        self.b_reset.show()
-        self.info.show()
         self.cfg = editor_konfiguration(self.ziel, laden(self.ziel))
         self.cfg.setdefault("tab_modus", {})
         self.cfg.setdefault("tab_sichtbar_wenn", deepcopy(registerregeln(self.cfg, self.ziel)))
@@ -712,7 +819,7 @@ class StammdatenDatenPanel(QWidget):
         self._feld_index = -1
         self._refresh()
         self._dirty = False
-        self.info.setText("Gespeichert")
+        self._status_setzen("Gespeichert")
         self.b_save.setEnabled(False)
 
     def _tab_gewechselt(self, row):
@@ -864,6 +971,8 @@ class StammdatenDatenPanel(QWidget):
                 node.setFlags((node.flags() | Qt.ItemIsDragEnabled) & ~Qt.ItemIsDropEnabled & ~Qt.ItemIsEditable)
                 if f.get('_system'):
                     node.setToolTip(0,'Systemfeld: kann verschoben, aber nicht gelöscht werden')
+                for spalte in range(1, node.columnCount()):
+                    node.setToolTip(spalte, node.text(spalte))
                 folder.addChild(node)
                 if f['key']==selected_key:
                     self.felder.setCurrentItem(node)
@@ -983,7 +1092,7 @@ class StammdatenDatenPanel(QWidget):
         self._persisted_keys = {f["key"] for f in self.cfg["felder"]}
         self._feld_index = -1
         self._dirty = False
-        self.info.setText("Gespeichert")
+        self._status_setzen("Gespeichert")
         self.b_save.setEnabled(False)
         self._refresh()
 
@@ -1237,9 +1346,7 @@ class StammdatenDatenPanel(QWidget):
                 continue
             if not sichtbar_wenn(self.cfg.get('tab_sichtbar_wenn', {}).get(tab), sample):
                 continue
-            page=QScrollArea()
-            page.setWidgetResizable(True)
-            page.setFrameShape(QFrame.NoFrame)
+            from ui.responsive_forms import form_scroll
             contents=QWidget()
             form=QFormLayout(contents)
             form.setContentsMargins(12,12,12,12)
@@ -1271,8 +1378,7 @@ class StammdatenDatenPanel(QWidget):
                 form.addRow(feld['label']+(' *' if feld.get('pflicht') else '')+':',wd)
             if not fields and not (self.ziel == 'artikel' and tab in ('Historie', 'Inventur')):
                 form.addRow(QLabel('Keine konfigurierbaren Felder in diesem Register'))
-            page.setWidget(contents)
-            self.preview_tabs.addTab(page,tab)
+            self.preview_tabs.addTab(form_scroll(contents, rahmen=False), tab)
         if self.preview_tabs.count():
             self.preview_tabs.setCurrentIndex(min(max(0,current),self.preview_tabs.count()-1))
 
@@ -1511,7 +1617,7 @@ class StammdatenDatenPanel(QWidget):
             return False
         self._dirty = False
         self._persisted_keys = {f["key"] for f in self.cfg["felder"]}
-        self.info.setText("Gespeichert")
+        self._status_setzen("Gespeichert")
         self.b_save.setEnabled(False)
         self._app_bereiche_aktualisieren()
         if self.app is not None:

@@ -1,7 +1,19 @@
 """Vertical scrolling with real form row heights, including Windows DPI styles."""
 from shiboken6 import isValid
 from PySide6.QtCore import QObject, QEvent, QTimer, Qt
-from PySide6.QtWidgets import QFormLayout, QScrollArea, QFrame, QHBoxLayout, QBoxLayout, QLabel
+from PySide6.QtWidgets import QFormLayout, QScrollArea, QFrame, QHBoxLayout, QBoxLayout, QLabel, QWidget, QApplication
+
+
+DETAIL_FELDABSTAND = 6
+DETAIL_GRUPPENABSTAND = 14
+DETAIL_UNTERRAND = 14
+
+
+def detail_gruppentrenner(form):
+    """Add the extra space between logical groups, not between related fields."""
+    abstand = QWidget()
+    abstand.setFixedHeight(DETAIL_GRUPPENABSTAND - 2 * DETAIL_FELDABSTAND)
+    form.addRow(abstand)
 
 
 class _FormHeight(QObject):
@@ -14,6 +26,17 @@ class _FormHeight(QObject):
         scroll.viewport().installEventFilter(self)
         scroll.widget().installEventFilter(self)
         self.timer.start(0)
+        if scroll.property('splitDetailScroll'):
+            QApplication.instance().focusChanged.connect(self.fokus_sichern)
+
+    def fokus_sichern(self, _vorher, aktuell):
+        if aktuell and self.scroll.widget() is not None and self.scroll.widget().isAncestorOf(aktuell):
+            QTimer.singleShot(0, self, lambda: self._feld_sichtbar(aktuell))
+
+    def _feld_sichtbar(self, feld):
+        if (isValid(feld) and self.scroll.isVisible() and feld.hasFocus()
+                and self.scroll.widget() is not None and self.scroll.widget().isAncestorOf(feld)):
+            self.scroll.ensureWidgetVisible(feld, 8, 8)
 
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Resize, QEvent.Show, QEvent.LayoutRequest,
@@ -57,6 +80,17 @@ class _FormHeight(QObject):
                 ancestor = ancestor.parentWidget()
             if not isValid(row):
                 continue
+            # A compound field in an aligned form gets only its value
+            # column, not the entire viewport. Wrap its internal actions
+            # before Qt wraps the label plus field onto the left edge.
+            if row.property("responsiveAlignedField"):
+                owner = row.parentWidget()
+                form = owner.layout() if owner is not None else None
+                if isinstance(form, QFormLayout):
+                    label = form.labelForField(row)
+                    if label is not None:
+                        budget -= max(label.minimumWidth(), label.sizeHint().width())
+                        budget -= max(0, form.horizontalSpacing())
             if required > max(80, budget) and row.direction() != QBoxLayout.TopToBottom:
                 row.setProperty('responsiveNaturalWidth', required)
                 if isValid(row):
@@ -70,7 +104,9 @@ class _FormHeight(QObject):
         layout = widget.layout()
         if layout is None:
             return
-        height = max(layout.minimumSize().height(), layout.heightForWidth(width))
+        passform = (layout.totalHeightForWidth(width) if self.scroll.property('splitDetailScroll')
+                    else layout.heightForWidth(width))
+        height = max(layout.minimumSize().height(), passform)
         if widget.minimumHeight() != height:
             widget.setMinimumHeight(height)
 
@@ -86,9 +122,22 @@ def protect_form_scroll(scroll):
     return scroll
 
 
-def form_scroll(widget):
+def form_scroll(widget, *, rahmen=True, detail=False):
+    """Formular scrollbar machen, ohne in Detailregistern doppelt zu rahmen."""
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
+    if not rahmen:
+        scroll.setObjectName("scrollFormOhneRahmen")
+        scroll.setStyleSheet("QScrollArea#scrollFormOhneRahmen { border: none; }")
+    if detail:
+        scroll.setProperty('splitDetailScroll', True)
+    if detail and widget.layout() is not None:
+        layout = widget.layout()
+        rand = layout.contentsMargins()
+        layout.setContentsMargins(rand.left(), rand.top(), rand.right(),
+                                  max(rand.bottom(), DETAIL_UNTERRAND))
+        if isinstance(layout, QBoxLayout):
+            layout.setSpacing(DETAIL_GRUPPENABSTAND)
     scroll.setWidget(widget)
     return protect_form_scroll(scroll)

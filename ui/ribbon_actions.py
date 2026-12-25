@@ -76,6 +76,8 @@ class RibbonActionsMixin:
                 dtab._systemvorlagen_bearbeiten)
             _bind("dokumente.aktualisieren", dtab.refresh)
             a["dokumente.auswahl"] = lambda: bool(dtab._aktuell)
+            a["dokumente.aenderbarer_typ"] = lambda: bool(
+                dtab._aktuell and dtab._aktuell[0] != "vertrag")
 
         # Aufträge (Übersicht)
         ueb = getattr(self, "uebersicht_tab", None)
@@ -87,18 +89,180 @@ class RibbonActionsMixin:
                         return lambda *args, **kwargs: getattr(self._aktive_belegansicht(), name)(*args, **kwargs)
                     return wert
             ueb = AktiveBelegansicht()
-            _bind("auftraege.neues_dokument", ueb.neues_dokument)
+            def _vertragsansicht():
+                ansicht = self._aktive_belegansicht()
+                return ansicht if ansicht is self.uebersicht_tab else None
+
+            def _vertrag_widget():
+                ansicht = _vertragsansicht()
+                return getattr(ansicht, "vertrags_ribbon_widget", lambda: None)()
+
+            def _vertrag_kontext():
+                ansicht = _vertragsansicht()
+                return bool(getattr(ansicht, "vertrags_ribbon_kontext", lambda: False)())
+
+            def _vertrag_in_auswahl():
+                if _vertrag_kontext():
+                    return True
+                ansicht = _vertragsansicht()
+                if ansicht is None:
+                    return False
+                from tabs.uebersicht_vertraege import VERTRAGSROLLE, ist_vertragsbeleg
+                baum = getattr(ansicht, "tree", None)
+                items = baum.selectedItems() if baum is not None else ()
+                if any(item.data(0, VERTRAGSROLLE) for item in items):
+                    return True
+                return bool(items) and any(ist_vertragsbeleg(record)
+                                           for record in self._get_selected_belege(quiet=True))
+
+            def _vertragsrecht(recht):
+                session = getattr(self, "session", None)
+                return session is None or session.darf(recht)
+
+            def _vertrag_aktion(key):
+                widget = _vertrag_widget()
+                return (getattr(widget, "vertrags_ribbon_aktionen", {}) or {}).get(key)
+
+            def _vertrag_akt_erlaubt(key):
+                rechte = {"entwurf": "akt_vertraege_entwurf", "nachtrag": "akt_vertraege_entwurf",
+                          "ausgeben": "akt_vertraege_ausgabe", "nachweis": "akt_vertraege_nachweis",
+                          "nachweis_export": "akt_vertraege_nachweis"}
+                belegrechte = {"mail": "auftraege.email", "druck": "auftraege.drucken",
+                               "export": "auftraege.pdf_export"}
+                return (_vertragsrecht("tab_vertraege")
+                        and (key not in rechte or _vertragsrecht(rechte[key]))
+                        and (key not in belegrechte or self._aktion_erlaubt(belegrechte[key])))
+
+            def _vertrag_aktiv(key):
+                aktion = _vertrag_aktion(key)
+                return bool(aktion is not None and aktion.isEnabled() and _vertrag_akt_erlaubt(key))
+
+            def _vertrag_ausfuehren(key):
+                aktion = _vertrag_aktion(key)
+                if aktion is not None and aktion.isEnabled() and _vertrag_akt_erlaubt(key):
+                    if hasattr(aktion, "trigger"):
+                        aktion.trigger()
+                    else:
+                        aktion.click()
+
+            def _workflow_aktiv():
+                if not self._aktion_erlaubt("auftraege.workflow"):
+                    return False
+                if _vertrag_in_auswahl():
+                    return _vertrag_kontext() and _vertragsrecht("tab_vertraege")
+                return bool(self._get_selected_belege(quiet=True))
+
+            def _workflow_ausfuehren():
+                if not _workflow_aktiv():
+                    return
+                if _vertrag_kontext():
+                    ansicht = _vertragsansicht()
+                    return ansicht.vertragsakte_oeffnen()
+                return ueb.workflow_fortschritt()
+
+            a["auftraege.workflow_aktiv"] = _workflow_aktiv
+
+            _bind("auftraege.neues_dokument", lambda: ueb.neues_dokument())
             _bind("auftraege.importieren", ueb.dokument_importieren)
             _bind("auftraege.eingangsmahnung", ueb.eingangsmahnung_erfassen)
             from core.beleg_regeln import ist_eingang
             a["auftraege.ist_kreditor"] = lambda: any(ist_eingang(r) for r in self._get_selected_belege(quiet=True))
-            _bind("auftraege.bearbeiten", ueb.beleg_bearbeiten)
-            a["auftraege.einzelbeleg_bearbeitbar"] = lambda: bool(ueb._bearbeitbarer_beleg())
-            _bind("auftraege.neue_bestellung", ueb.neue_bestellung)
+            def _gemeinsame_belegaktion(namen, normal, vertrag, normal_aktiv):
+                key = "auftraege." + namen
+
+                def aktiv():
+                    if _vertrag_in_auswahl():
+                        return _vertrag_kontext() and _vertrag_aktiv(vertrag)
+                    return self._aktion_erlaubt(key) and bool(normal_aktiv())
+
+                def ausfuehren():
+                    if not aktiv():
+                        return
+                    if _vertrag_kontext():
+                        return _vertrag_ausfuehren(vertrag)
+                    return normal()
+
+                a[key] = ausfuehren
+                a[key + "_kontext_sichtbar"] = lambda: not _vertrag_in_auswahl() or (
+                    _vertrag_kontext() and _vertrag_aktiv(vertrag))
+                return aktiv
+
+            def _belegauswahl():
+                return bool(self._get_selected_belege(quiet=True))
+
+            a["auftraege.einzelbeleg_bearbeitbar"] = _gemeinsame_belegaktion(
+                "bearbeiten", ueb.beleg_bearbeiten, "entwurf", ueb._bearbeitbarer_beleg)
+            a["auftraege.pdf_export_aktiv"] = _gemeinsame_belegaktion(
+                "pdf_export", ueb._pdf_export_aktuell, "export", _belegauswahl)
+            a["auftraege.email_aktiv"] = _gemeinsame_belegaktion(
+                "email", ueb.email_action, "mail", _belegauswahl)
+            def _belegband_aktiv():
+                return self.tabs.currentWidget() in (self.uebersicht_tab,getattr(self,"beleg_dokumente_tab",None))
+            def _korrespondenz_aktiv():
+                if not _belegband_aktiv():return False
+                from services import aerion_mail as mail
+                from ui.modul_verbindungen import modul_sichtbar
+                auswahl=self._get_selected_belege(quiet=True)
+                if len(auswahl)!=1:return False
+                scope=mail.scope(self)
+                return (len(auswahl)==1 and scope is not None and
+                        mail.beleg_firma(auswahl[0])==scope.firma and mail.darf(self,"akt_mail_lesen")
+                        and modul_sichtbar(self,"Kommunikation"))
+            def _korrespondenz():
+                from ui.modul_verbindungen import korrespondenz_oeffnen
+                if _korrespondenz_aktiv():
+                    korrespondenz_oeffnen(self,self._get_selected_belege(quiet=True)[0])
+            _bind("auftraege.korrespondenz",_korrespondenz)
+            a["auftraege.korrespondenz_aktiv"]=_korrespondenz_aktiv
+            def _kunde_oeffnen_aktiv():
+                if not _belegband_aktiv():return False
+                from ui.modul_verbindungen import kunde_am_vorgang
+                auswahl=self._get_selected_belege(quiet=True)
+                return len(auswahl)==1 and kunde_am_vorgang(self,auswahl[0]) is not None
+            def _kunde_oeffnen():
+                from ui.modul_verbindungen import kunde_oeffnen
+                if _kunde_oeffnen_aktiv():
+                    kunde_oeffnen(self,self._get_selected_belege(quiet=True)[0])
+            _bind("auftraege.kunde_oeffnen",_kunde_oeffnen)
+            a["auftraege.kunde_oeffnen_aktiv"]=_kunde_oeffnen_aktiv
+            def _mailanlagen_ziel():
+                if not _belegband_aktiv():return None
+                ansicht=_vertragsansicht()
+                key=getattr(ansicht,"_vertragsauswahl",lambda:None)()
+                if key:
+                    return key[1],key[2]
+                auswahl=self._get_selected_belege(quiet=True)
+                if len(auswahl)==1:return "beleg",auswahl[0].get("id")
+                return None
+            def _mailanlagen_aktiv():
+                ziel=_mailanlagen_ziel()
+                if not ziel:return False
+                from services import aerion_mail as mail
+                # Nur Darstellung anhand der bereits sichtbaren Auswahl.
+                # Die tatsächliche Aktion validiert Datensatz/Scope erneut.
+                scope=mail.scope(self)
+                if scope is None or not mail.darf(self,"akt_mail_lesen"):return False
+                session=getattr(self,"session",None)
+                if session is not None and not session.darf("tab_uebersicht"):return False
+                if ziel[0] in ("dienst","reise"):
+                    ansicht=_vertragsansicht()
+                    key=getattr(ansicht,"_vertragsauswahl",lambda:None)()
+                    return bool(key and key[0]==scope.firma and (session is None or session.darf("tab_vertraege")))
+                auswahl=self._get_selected_belege(quiet=True)
+                return bool(len(auswahl)==1 and mail.beleg_firma(auswahl[0])==scope.firma)
+            def _mailanlagen():
+                from ui.akten_mailanlagen import oeffnen
+                ziel=_mailanlagen_ziel()
+                if ziel:oeffnen(self,*ziel)
+            _bind("auftraege.mailanlagen",_mailanlagen)
+            a["auftraege.mailanlagen_aktiv"]=_mailanlagen_aktiv
+            a["auftraege.drucken_aktiv"] = _gemeinsame_belegaktion(
+                "drucken", ueb.drucken_action, "druck", _belegauswahl)
+            a["auftraege.standard_lieferschein_aktiv"] = lambda: not _vertrag_in_auswahl()
+            a["auftraege.standard_belegaktionen_sichtbar"] = lambda: not _vertrag_in_auswahl()
+            _bind("auftraege.neue_bestellung", lambda: ueb.neue_bestellung())
             _bind("auftraege.lieferschein", ueb.lieferung_anlegen)
-            _bind("auftraege.workflow", ueb.workflow_fortschritt)
-            _bind("auftraege.drucken", ueb.drucken_action)
-            _bind("auftraege.email", ueb.email_action)
+            _bind("auftraege.workflow", _workflow_ausfuehren)
             _bind("auftraege.bezahlt", ueb.mark_paid)
             _bind("auftraege.teilzahlung", ueb.mark_partial)
             _bind("auftraege.offen", ueb.mark_outstanding)
@@ -108,7 +272,6 @@ class RibbonActionsMixin:
             _bind("auftraege.bestellung_neu", ueb.bestellung_neu_generieren)
             _bind("auftraege.storno", self.storno_beleg)
             _bind("auftraege.loeschen", ueb.delete_beleg_entry)
-            _bind("auftraege.pdf_export", ueb._pdf_export_aktuell)
             _bind("auftraege.e_rechnung_export", ueb.e_rechnung_exportieren)
             a["auftraege.e_rechnung_auswahl"] = lambda: bool(ueb._e_rechnung_auswahl())
             _bind("auftraege.unternehmen_wechseln", ueb.unternehmen_wechseln)
@@ -116,11 +279,17 @@ class RibbonActionsMixin:
                 lambda: ueb._kann_unternehmen_wechseln(
                     self._get_selected_belege(quiet=True)))
             _bind("auftraege.bon_nachdruck",
-                  lambda: self.print_bon_for_record())
+                  lambda: self.print_bon_for_record() if _bon_vorhanden() else None)
             _bind("auftraege.abo_abbuchen",
                   lambda: self.abonnements_abbuchen())
             _bind("auftraege.abo_abbrechen", self._abo_abbrechen)
             _bind("auftraege.sammelrechnung", ueb.sammelrechnung_erstellen)
+            from ui.ribbon import VERTRAGS_VORGANGSFREMDE
+            for key in VERTRAGS_VORGANGSFREMDE:
+                if key in a:
+                    fn = a[key]
+                    a[key] = lambda *args, fn=fn, **kwargs: (
+                        fn(*args, **kwargs) if not _vertrag_in_auswahl() else None)
             a["auftraege.hat_auswahl"] = lambda: bool(
                 self._get_selected_belege(quiet=True))
 
@@ -178,14 +347,9 @@ class RibbonActionsMixin:
                 return False
 
             def _bon_vorhanden():
-                """Bon nachdrucken: Auswahl mit Bon-Bezug (Belege mit
-                Zahlung/POS-Herkunft; Bon-Service entscheidet detail-"
-                gleich im Fehlerfall)."""
-                for r in self._get_selected_belege(quiet=True):
-                    if r.get("zahlung") or r.get("typ") in (
-                            "Bon", "Kassenbon") or r.get("kassenbon"):
-                        return True
-                return False
+                from core.beleg_vorschau_optionen import bondruck_erlaubt
+                auswahl = self._get_selected_belege(quiet=True)
+                return bool(auswahl and bondruck_erlaubt(auswahl[0]))
 
             def _bestellung_vorhanden():
                 """Lieferung anlegen / Dokumente neu: Auswahl betrifft
@@ -226,14 +390,8 @@ class RibbonActionsMixin:
             def _abo_aktiv_vorhanden():
                 """'Abo abbrechen' nur bei Bestellungen mit aktivem
                 Abonnement (gleiche Regel wie _abo_abbrechen)."""
-                for r in self._get_selected_belege(quiet=True):
-                    if r.get("typ") == "Bestellung" \
-                            and r.get("abo") and not r.get("abo").get(
-                                "ende") \
-                            and r.get("status") not in ("abgebrochen",
-                                                        "storniert"):
-                        return True
-                return False
+                return any(self._abo_aktiv(r)
+                           for r in self._get_selected_belege(quiet=True))
 
             a["auftraege.offen_vorhanden"] = _offen_vorhanden
             a["auftraege.nicht_offen_vorhanden"] = _nicht_offen_vorhanden
@@ -252,6 +410,24 @@ class RibbonActionsMixin:
         kun = getattr(self, "kunden_tab", None)
         if kun:
             _bind("kunden.neu", kun.neu)
+            _bind("kunden.kontaktieren", kun.kontaktieren)
+            a["kunden.kontaktierbar"] = lambda:self.tabs.currentWidget() is kun and kun.kontaktierbar()
+            def _kundenpost_aktiv():
+                if self.tabs.currentWidget() is not kun:return False
+                from services import aerion_mail as mail
+                from ui.modul_verbindungen import modul_sichtbar
+                kunde=kun._kontakt_datensatz()
+                if not kunde:return False
+                scope=mail.scope(self)
+                return bool(kunde and scope and mail.darf(self,"akt_mail_lesen") and
+                            modul_sichtbar(self,"Kommunikation") and mail.valid_address(str(kunde.get("email") or "").strip())
+                            and (kunde.get("unternehmen_profil")==scope.firma or kunde.get("unternehmensuebergreifend")))
+            def _kundenpost():
+                from ui.modul_verbindungen import kundenpost_oeffnen
+                if _kundenpost_aktiv() and not kundenpost_oeffnen(self,kun._kontakt_datensatz()):
+                    self.statusBar().showMessage("Kundenpost nicht verfügbar: Mailkonto oder eindeutige Kundenadresse fehlt.",6000)
+            _bind("kunden.korrespondenz",_kundenpost)
+            a["kunden.korrespondenz_aktiv"]=_kundenpost_aktiv
             _bind("kunden.ansicht_toggle", lambda kun=kun:
                   kun.ansicht_modus.setCurrentIndex(
                       0 if kun.ansicht_modus.currentData() == 'erweitert' else 1))
@@ -359,37 +535,8 @@ class RibbonActionsMixin:
         # Kasse (POS): bewusst OHNE Band - die Touch-Fläche behält
         # ihre Zahl-/Warenkorb-Buttons in der Seite.
 
-        # Kassenverwaltung
-        kv = getattr(self, "kassenverwaltung_tab", None)
-        if kv:
-            ap, gp = kv.abschluss_panel, kv.gruppen_panel
-            tp, pp = kv.terminals_panel, kv.profile_panel
-            kp = kv.kassenbuch_panel
-            _bind("kv.oeffnen",
-                  lambda: (self._tab_aktiv_setzen("Kassenverwaltung"),
-                           ap.kasse_oeffnen()))
-            _bind("kv.einlage", lambda: ap._bewegung("Einlage"))
-            _bind("kv.entnahme", lambda: ap._bewegung("Entnahme"))
-            _bind("kv.zbericht", ap.kassenabschluss)
-            _bind("kv.abschluss_refresh", ap.refresh)
-            _bind("kv.gruppe_anlegen", gp._anlegen)
-            _bind("kv.gruppe_abrechnen", gp._abrechnen)
-            _bind("kv.gruppe_aendern", gp._aendern)
-            _bind("kv.gruppe_loeschen", gp._loeschen)
-            _bind("kv.gruppen_refresh", gp.refresh)
-            _bind("kv.terminal_toggle", tp._toggle)
-            _bind("kv.terminal_log", tp._log)
-            _bind("kv.terminal_refresh", tp.refresh)
-            _bind("kv.profil_neu", pp._neu)
-            _bind("kv.profil_speichern", pp._speichern)
-            _bind("kv.profil_loeschen", pp._loeschen)
-            _bind("kv.kb_verify", kp._verify)
-            _bind("kv.kb_xlsx", lambda: kp._export("xlsx"))
-            _bind("kv.kb_csv", lambda: kp._export("csv"))
-            _bind("kv.shortcuts_refresh", kv.shortcuts_panel.refresh)
-            a["kv.offen"] = lambda: bool(ap._state().get("offen"))
-            a["kv.gruppe_gewaehlt"] = lambda: gp._sel_id(quiet=True) \
-                is not None
+        from ui.kv_ribbon import registriere_kassenverwaltung
+        registriere_kassenverwaltung(self, a, _bind)
 
         # WWS-Band aus dem Hauptfenster ausgelagert.
         from ui.wws_actions import registriere_wws_aktionen

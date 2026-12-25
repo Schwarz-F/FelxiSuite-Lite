@@ -1,0 +1,13 @@
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.sqlite*
+*.db
+*.log
+.env*
+*.secret
+*.pem
+*.key
+compose.yaml
+Dockerfile

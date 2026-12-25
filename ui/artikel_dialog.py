@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QAbstractItemView, QMessageBox)
 from core.storage import load_artikelstamm
 from ui.sizing import editable_columns, fit_to_screen
+from ui.steuersatz_feld import SteuersatzFeld, steuersatz_text
 
 
 class ArtikelHinzufuegenDialog(QDialog):
@@ -42,8 +43,7 @@ class ArtikelHinzufuegenDialog(QDialog):
         self.e_menge.setPlaceholderText("Leer lassen für Bemerkung")
         self.e_preis = QLineEdit()
         self.e_preis.setPlaceholderText("Leer lassen für Bemerkung")
-        self.mwst_combo = QComboBox()
-        self.mwst_combo.addItems(["19", "7", "0"])
+        self.mwst_combo = SteuersatzFeld()
         form.addRow("Artikel:", self.e_name)
         form.addRow("Bemerkung:", self.e_beschreibung)
         form.addRow("Menge:", self.e_menge)
@@ -76,7 +76,7 @@ class ArtikelHinzufuegenDialog(QDialog):
                 continue
             it = QTreeWidgetItem([a.get("name", ""), a.get("artikelnr", ""),
                                   f"{a.get('vk_preis', 0):.2f} EUR",
-                                  f"{a.get('mwst', 19):.0f}%"])
+                                  steuersatz_text(a.get("mwst", 19))])
             it.setData(0, Qt.UserRole, a)
             self.tree.addTopLevelItem(it)
 
@@ -88,7 +88,7 @@ class ArtikelHinzufuegenDialog(QDialog):
         self.e_name.setText(a.get("name", ""))
         self.e_menge.setText("1")
         self.e_preis.setText(f"{a.get('vk_preis', 0):.2f}")
-        self.mwst_combo.setCurrentText(f"{a.get('mwst', 19):.0f}")
+        self.mwst_combo.setWert(a.get("mwst", 19))
 
     def _enter_suche(self):
         # Bei genau einem Treffer den Artikel ohne weiteren Mausklick wählen.
@@ -109,7 +109,7 @@ class ArtikelHinzufuegenDialog(QDialog):
         try:
             self.result_item = position_aus_dialog(
                 name, self.e_beschreibung.text(), self.e_menge.text(),
-                self.e_preis.text(), self.mwst_combo.currentText(), art)
+                self.e_preis.text(), str(self.mwst_combo.wert()), art)
         except ValueError as exc:
             QMessageBox.warning(self, "Position", str(exc))
             return

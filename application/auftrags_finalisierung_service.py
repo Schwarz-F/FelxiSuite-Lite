@@ -9,6 +9,7 @@ from copy import deepcopy
 from datetime import datetime
 from uuid import uuid4
 from application.beleg_batch_nummern import freie_stapelnummer
+from core.beleg_hierarchie import auftragskinder, firmenindex, gleiche_firma
 
 
 def finalisiere_entwurf(batch, bestellung, neue_nummer, *,
@@ -29,9 +30,14 @@ def finalisiere_entwurf(batch, bestellung, neue_nummer, *,
     # -ENTWURF-Suffix besitzen. Ihr Abschluss darf dennoch funktionieren.
     auto = set(automatische_typen)
     ersetzen = []
-    for original in list(batch.eintraege()):
+    stand = batch.eintraege()
+    index = firmenindex()
+    kinder = {id(r) for r in auftragskinder(bestellung, stand, index)}
+    nummern = {alt_nr: neue_nummer}
+    # Nur die tatsächlich zur ausgewählten Firma gehörenden Kinder anfassen.
+    for original in stand:
         ist_bestellung = original is bestellung
-        ist_kind = original.get('bestellnr') == alt_nr and not ist_bestellung
+        ist_kind = id(original) in kinder
         if not (ist_bestellung or ist_kind):
             continue
         if (ist_kind and not unterdokumente_uebernehmen
@@ -44,9 +50,12 @@ def finalisiere_entwurf(batch, bestellung, neue_nummer, *,
         if ist_kind:
             record['bestellnr'] = neue_nummer
         record['entwurf'] = False
-        if record.get('rechnungsnummer'):
-            record['rechnungsnummer'] = str(record['rechnungsnummer']).replace(
-                '-ENTWURF', '')
+        if ist_kind and record.get('rechnungsnummer'):
+            vorher = str(record['rechnungsnummer'])
+            danach = vorher.removesuffix('-ENTWURF')
+            if danach != vorher:
+                nummern[vorher] = danach
+                record['rechnungsnummer'] = danach
         if record.get('status') == 'entwurf':
             record['status'] = 'ausgestellt'
 
@@ -88,9 +97,20 @@ def finalisiere_entwurf(batch, bestellung, neue_nummer, *,
         neu['bezahlter_betrag'] = gesamt if cfg.get('gilt_als_bezahlt') else 0.0
         batch.hinzufuegen(neu)
 
-    batch.verlauf(neue_nummer, 'Auftrag fertiggestellt')
+    # Nummernbezüge auf umbenannte Auftrags-/Kinddokumente nachziehen.
+    # Snapshots, bereits vorhandene PDF-Dateien und fremde Firmen bleiben unverändert.
+    bezugswerte = ("bestellnr", "bestellung_fuer", "rechnung_fuer",
+                   "quittung_fuer", "storno_fuer", "aenderung_fuer", "bon_fuer")
+    for record in batch.eintraege():
+        if not gleiche_firma(best, record, index):
+            continue
+        updates = {feld: nummern[record[feld]] for feld in bezugswerte
+                   if record.get(feld) in nummern and nummern[record[feld]] != record[feld]}
+        if updates:
+            batch.bearbeiten(record).update(updates)
+    batch.verlauf(neue_nummer, 'Auftrag fertiggestellt', bezug=best)
     if ersetzen:
-        batch.verlauf(neue_nummer, 'Dokumente neu generiert (ersetzt)')
+        batch.verlauf(neue_nummer, 'Dokumente neu generiert (ersetzt)', bezug=best)
     elif unterdokumente_uebernehmen:
-        batch.verlauf(neue_nummer, 'Entwurfsdokumente übernommen')
+        batch.verlauf(neue_nummer, 'Entwurfsdokumente übernommen', bezug=best)
     return len(ersetzen)

@@ -9,32 +9,15 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
-from core.reisevergleich import _money, hotelangebote
+from core.reisevergleich import _parse_money, _format_money, hotelangebote
 from core.reisezusatzleistungen import zusatzleistungen
 
-_EXACT_MONEY = re.compile(
-    r'^\s*(?P<before>[A-Za-z]{3}|€|£|\$)?\s*'
-    r'(?P<number>(?:\d{1,3}(?:[., ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?))'
-    r'\s*(?P<after>[A-Za-z]{3}|€|£|\$)?\s*$', re.I)
-_CURRENCIES = {'€': 'EUR', '£': 'GBP', '$': 'USD'}
-
-
 def _price(value, currency='EUR'):
-    """Return (Decimal, ISO currency) only for *complete* monetary input."""
-    match = _EXACT_MONEY.fullmatch(str(value or '').strip())
-    if not match:
-        return None
-    before = _CURRENCIES.get(match['before'], (match['before'] or '').upper())
-    after = _CURRENCIES.get(match['after'], (match['after'] or '').upper())
-    if before and after and before != after:
-        return None
-    code = before or after or str(currency or 'EUR').upper()
-    _, amount = _money(match['number'], code)
-    return (amount, code) if amount is not None and amount >= 0 else None
+    return _parse_money(value, currency)
 
 
 def _format_amount(amount, currency):
-    return _money(str(amount.quantize(Decimal('0.01'))), currency)[0]
+    return _format_money(amount, currency)
 
 
 def hotelgesamtpreis(values, offer):
@@ -47,14 +30,17 @@ def hotelgesamtpreis(values, offer):
     prefix = f"hotel{offer['id']}."
     currency = offer.get('waehrung') or 'EUR'
     kind = str(values.get(prefix + 'preis_typ') or '').strip()
-    compact = str(values.get(prefix + 'preis_wert') or '').strip()
-    raw_total = str(values.get(prefix + 'gesamtpreis') or '').strip()
+    compact = str(values.get(prefix + 'preis_wert', '')).strip() if values.get(prefix + 'preis_wert') is not None else ''
+    raw_total = str(values.get(prefix + 'gesamtpreis', '')).strip() if values.get(prefix + 'gesamtpreis') is not None else ''
     if kind == 'Gesamtpreis' and compact:
         price = _price(compact, currency)
         if not price:
             return {'betrag': None, 'anzeige': 'Preis offen', 'berechnet': False,
                     'hinweis': 'Der angegebene Hotel-Gesamtpreis ist nicht eindeutig.'}
-    elif raw_total:
+    elif compact and kind not in ('Gesamtpreis', 'Preis pro Nacht'):
+        return {'betrag': None, 'anzeige': 'Preis offen', 'berechnet': False,
+                'hinweis': 'Die gewählte Preisart ergibt keinen eindeutigen Hotel-Gesamtpreis.'}
+    elif raw_total and not compact:
         price = _price(raw_total, currency)
         if not price:
             return {'betrag': None, 'anzeige': 'Preis offen', 'berechnet': False,
@@ -82,6 +68,18 @@ def hotelgesamtpreis(values, offer):
             'berechnet': False, 'hinweis': ''}
 
 
+def hotelnachtpreis_anzeige(values, offer):
+    """Eindeutigen Nachtpreis anzeigen oder einen echten Gesamtpreis teilen."""
+    if offer.get('nachtpreis'):
+        return offer['nachtpreis']
+    quote = hotelgesamtpreis(values, offer)
+    nights = offer.get('naechte')
+    if not quote['betrag'] or quote['berechnet'] or not isinstance(nights, int) or not 0 < nights < 366:
+        return '–'
+    amount, currency = quote['betrag']
+    return _format_amount(amount / nights, currency) + ' (errechnet)'
+
+
 def _scenario(values, hotel, extras):
     parts = []
     reasons = []
@@ -98,13 +96,20 @@ def _scenario(values, hotel, extras):
         if quote['berechnet']:
             reasons.append('Hotelpreis aus Nachtpreis × Übernachtungen errechnet.')
         taxes = str(hotel.get('steuern_gebuehren') or '').strip()
-        if taxes and not re.search(r'\b(?:inklusive|inbegriffen|enthalten|inkl\.)\b', taxes, re.I):
+        # A word such as 'enthalten' is not a confirmation when negated;
+        # mixed/ambiguous charges remain open.
+        if taxes and (re.search(r'\b(?:nicht|zzgl|zusätzlich|exklusive|extra|separat|not|excluded)\b', taxes, re.I)
+                      or not re.search(r'\b(?:inklusive|inbegriffen|enthalten|inkl\.)', taxes, re.I)):
             reasons.append('Hotel-Steuern/Gebühren zusätzlich prüfen: ' + taxes[:100])
             incomplete = True
     else:
         reasons.append('Noch keine Hoteloption angegeben.')
 
     for extra in extras:
+        if extra.get('status') == 'Storniert':
+            reasons.append(f"{extra['titel']}: storniert; mögliche Stornokosten prüfen.")
+            incomplete = True
+            continue
         if extra['inklusive']:
             continue
         label = extra['titel']
@@ -154,7 +159,7 @@ def gesamtkalkulation(values):
     values = values or {}
     hotels = hotelangebote(values)
     scenarios = reiseoptionen_kalkulation(values)
-    raw_manual = str(values.get('reise.gesamtpreis') or '').strip()
+    raw_manual = str(values.get('reise.gesamtpreis', '')).strip() if values.get('reise.gesamtpreis') is not None else ''
     manual = _price(raw_manual, values.get('reise.waehrung') or 'EUR')
     if raw_manual:
         if manual:

@@ -34,35 +34,108 @@ from ui.dokument_workflow_mixin import DokumentWorkflowMixin
 from ui.dokument_ausgabe_mixin import DokumentAusgabeMixin
 from ui.dokument_empfaenger_mixin import DokumentEmpfaengerMixin
 from ui.dokument_editor_ui_parts import DokumentEditorUiMixin
+from ui.dokument_auftragsvertrag_mixin import AuftragsvertragMixin
 from core.doktypen import doktyp
 from ui.sizing import wrap_in_scroll
-from settings import load_settings
-_s = load_settings(include_secrets=False)
-
 from ui.document_editor_layout import form_tabs_qss
 
 
 from ui.literal_tabs import LiteralTabWidget as QTabWidget
 
 
-ZAHLUNGSMETHODEN = _s.get("zahlungsmethoden", ["Bar", "PayPal", "Überweisung", "SEPA-Lastschrift", "Andere"])
 OHNE_ZAHLUNG = {"Lieferschein"}     # Bestellung RAUS -> Zahlung ist Pflicht
 
 
-AUFTRAGSARTEN = _s.get("auftragsarten") or ["Bestellung", "Auftrag",
-                                            "Abonnement"]
-ABO_INTERVALLE = _s.get("abo_intervalle", ["monatlich", "quartalsweise", "halbjährlich", "jährlich"])
+def lade_lokale_editor_optionen():
+    """Lokale Formulareinstellungen erst beim tatsächlichen Öffnen laden."""
+    from settings import load_settings, DEFAULT
+    cfg = load_settings(include_secrets=False)
+    return (list(cfg.get("zahlungsmethoden", DEFAULT["zahlungsmethoden"])),
+            list(cfg.get("auftragsarten") or DEFAULT["auftragsarten"]),
+            list(cfg.get("abo_intervalle", DEFAULT["abo_intervalle"])))
+
+
+def _verlange_lokalen_editor(app, data_context):
+    """Bis zum eigenen Fachport keinen lokalen Ablauf im Serverkontext zulassen."""
+    from services.server_client import ServerSession
+    if (data_context != "local" or hasattr(app, "_shared_ui")
+            or isinstance(getattr(app, "session", None), ServerSession)):
+        raise PermissionError("Der Dokumenteditor ist für diese zentrale Datenquelle noch nicht freigegeben.")
 
 
 class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
                      DokumentWordMixin, FormularEditorMixin, BelegdatenEditorMixin,
                      DokumentWorkflowMixin, DokumentAusgabeMixin,
-                     DokumentEmpfaengerMixin, DokumentEditorUiMixin,
+                     DokumentEmpfaengerMixin, DokumentEditorUiMixin, AuftragsvertragMixin,
                      EditablePositionsTable, QDialog):
     def __init__(self, app, typ, bestellnr=None, rec=None, parent=None,
-                 vorlage_record=None, rechnung_fuer=None):
-        super().__init__(parent)
+                 vorlage_record=None, rechnung_fuer=None, *, vertragsanlage=False,
+                 vorgabe_auftragsart=None, reiseplanung_vorlage=None,
+                 vertragsakte=None, vertragsprofil=None, vertrags_folge=None,
+                 data_context="local", server_draft=None, server_confirmed=None, server_followup=None):
+        if server_followup is not None:
+            from application.order_draft_data_source import ServerFollowupContext,FOLLOWUP_KINDS
+            if (server_draft is not None or server_confirmed is not None or data_context!="server"
+                or not isinstance(server_followup,ServerFollowupContext) or not server_followup.valid_host(app)
+                or typ not in FOLLOWUP_KINDS or any(v is not None for v in (bestellnr,rec,vorlage_record,
+                    rechnung_fuer,vorgabe_auftragsart,reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge))
+                or vertragsanlage):
+                raise PermissionError("Nicht freigegebener zentraler Folgebelegkontext.")
+            super().__init__(parent,Qt.Dialog)
+            self.app=app;self._is_server_draft=True;self._is_server_confirmed=not server_followup.editable
+            self._is_server_followup_create=server_followup.create;self._is_server_followup_edit=server_followup.edit
+            self._baue_server_folgebeleg(server_followup)
+            return
+        if server_confirmed is not None:
+            from application.order_draft_data_source import ServerConfirmedOrderContext
+            if (server_draft is not None or data_context!="server" or not isinstance(server_confirmed,ServerConfirmedOrderContext)
+                    or not server_confirmed.valid_host(app) or typ!="Bestellung"
+                    or any(v is not None for v in (bestellnr,rec,vorlage_record,rechnung_fuer,vorgabe_auftragsart,
+                                                  reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge)) or vertragsanlage):
+                raise PermissionError("Nicht freigegebener interner Auftragskontext.")
+            super().__init__(parent,Qt.Dialog)
+            self.app=app;self._is_server_draft=True;self._is_server_confirmed=True
+            self._baue_server_bestaetigten_auftrag(server_confirmed)
+            return
+        if server_draft is not None:
+            from application.order_draft_data_source import ServerDraftEditorContext
+            if (data_context != "server" or not isinstance(server_draft,ServerDraftEditorContext)
+                    or not server_draft.valid_host(app) or typ != "Bestellung"
+                    or any(v is not None for v in (bestellnr,rec,vorlage_record,rechnung_fuer,vorgabe_auftragsart,
+                                                  reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge))
+                    or vertragsanlage):
+                raise PermissionError("Nicht freigegebener zentraler Dokumentkontext.")
+            super().__init__(parent, Qt.Dialog)
+            self.app = app
+            self._is_server_draft = True
+            self._baue_server_entwurf(server_draft)
+            return
+        _verlange_lokalen_editor(app, data_context)
+        # Vertrag und regulärer Auftrag teilen sich dasselbe Formular.
+        # Den nativen Rahmen vor exec() festlegen, nicht beim Klick
+        # das von Windows bereits verwaltete modale Fenster neu erzeugen.
+        vertragsfenster = typ == "Bestellung" and bool(vertragsanlage or vertragsakte)
+        flags = (Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMinMaxButtonsHint
+                 if vertragsfenster else Qt.Dialog)
+        # Native Verträge nutzen ab ihrem ersten show/exec denselben HWND
+        # ohne Owner. BrowserShell kann das Formular weiterhin temporär
+        # als Tab einbetten; erst der Wechsel in den Designer hängt es aus.
+        super().__init__(None if vertragsfenster else parent, flags)
+        if vertragsfenster:
+            self.setWindowModality(Qt.ApplicationModal)
         self.app = app
+        self._vertrags_folge = vertrags_folge
+        self.created_contract_id = None
+        self.created_reisevertrag = None
+        self._reiseplanung_vorlage = dict(reiseplanung_vorlage or {})
+        self._offene_vertragsakte = vertragsakte if (vertragsakte and vertragsprofil and
+            (vertragsakte.get("entwurf") or {}).get("werte") and not
+            vertragsakte["entwurf"].get("nachtrag")) else None
+        self._vorgegebenes_vertragsprofil = dict(vertragsprofil or {}) if self._offene_vertragsakte else None
+        self._vertragsmodus = self._reisevertragsmodus = self._contract_dirty = False
+        self._vertragsanlage = ((vertragsanlage or self._offene_vertragsakte) and typ == "Bestellung" and rec is None
+                                and not (bestellnr or vorlage_record or rechnung_fuer)
+                                and self._vertragsanlage_erlaubt())
         self._perf = getattr(app, "_perf_log", None)
         self._perf_enabled = bool(getattr(self._perf, "enabled", False))
         self._perf_started = time.perf_counter() if self._perf_enabled else None
@@ -73,10 +146,12 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         self.cfg = doktyp(self.typ)
         self.bestellnr = (rec.get("bestellnr") if rec else bestellnr)
         self.rec = rec
+        from ui.designer_host_security import capture_editor_context
+        capture_editor_context(self, rec)
         self._reportlab_dokument_spec = (rec or {}).get('reportlab_dokument_spec')
         self._reportlab_dokument_session = None
         self._reportlab_dokument_revision = 0
-        self._reportlab_dokument_quellvorlage = None
+        self._reportlab_dokument_quellvorlage = (rec or {}).get('reportlab_dokument_quellvorlage')
         self._reportlab_dokument_letzter_bind = None
         # Native Python-ReportLab-Belege haben keine Designer-JSON-Vorlage.
         # Niemals eine Nachbauvorlage als Original ausgeben.
@@ -119,8 +194,13 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
                             + (f" – Auftrag {self.bestellnr}"
                                if self.bestellnr else ""))
         from ui.document_editor_layout import setup_editor_window
-        setup_editor_window(self)
+        setup_editor_window(self, contract_window=vertragsfenster,
+                            parent_screen=parent.screen() if vertragsfenster and parent is not None else None)
         self.setModal(True)
+        glas_quelle = getattr(app, "fensterglas", None)
+        if glas_quelle is not None:
+            from ui.fensterglas import erstelle_dialogglas
+            self._dokument_glas = erstelle_dialogglas(self, glas_quelle)
         if self.rechnung_fuer:
             self.setWindowTitle(self.windowTitle()
                                 + f" – zu {self.rechnung_fuer}")
@@ -139,19 +219,26 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         self._layout_splitter = splitter
         from PySide6.QtCore import QSettings
         prefs = QSettings("FelxiSuite", "Dokumenteditor")
-        self.finished.connect(lambda _: prefs.setValue("splitter", splitter.saveState()))
-        def restore_splitter():
-            state = prefs.value("splitter")
-            if state and splitter.restoreState(state): self._preview_splitter_manual = True
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, restore_splitter)
+        # Alte QSplitter-States konnten eine fast unsichtbare Formularspalte
+        # speichern. Nur manuell gewählte, gültige Anteile wiederherstellen.
+        try:
+            anteil = float(prefs.value("preview_fraction_v3", 0))
+        except (ValueError, TypeError):
+            anteil = 0
+        self._preview_fraction = anteil if .26 <= anteil <= .58 else None
+        def save_splitter(_):
+            if self._preview_fraction is not None and not getattr(self, "_embedded_designer", False):
+                prefs.setValue("preview_fraction_v3", self._preview_fraction)
+        self.finished.connect(save_splitter)
         # Der Formularinhalt scrollt innerhalb der Tabs. Auch bei geringer
         # Displayhoehe darf er die darunterliegende Aktionszeile nie
         # aus dem sichtbaren Fenster verdraengen.
         splitter.setMinimumHeight(0)
         outer.addWidget(splitter, 1)
         left_host = QWidget()
+        left_host.setObjectName("glasDokumentFormular")
         left_host.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        left_host.setMinimumWidth(300)
         left_col = QVBoxLayout(left_host)      # Scrollbereich + Button-Leiste
         left_col.setContentsMargins(0, 0, 8, 0)
         left_col.setSpacing(6)
@@ -165,10 +252,11 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         splitter.addWidget(left_host)
 
         self._perf_phase("Grundgeruest und Layout")
+        zahlungsarten, auftragsarten, abo_intervalle = lade_lokale_editor_optionen()
         gesperrt = self._baue_kopf_empfaenger(
-            left, rec, AUFTRAGSARTEN, ABO_INTERVALLE)
+            left, rec, auftragsarten, abo_intervalle)
 
-        self._baue_standardbereiche(left, ZAHLUNGSMETHODEN)
+        self._baue_standardbereiche(left, zahlungsarten)
 
         self._typ_wechsel_ui()      # Gutschein/Rabatt-Felder je nach Typ
         # Früher lagen alle Gruppen in einem langen Scrollformular.
@@ -191,7 +279,7 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         self._formular_widgets = {}
         from ui.anhaenge_editor import AnlagenEditor
         self.anhaenge_editor = AnlagenEditor(
-            (rec or {}).get("anhaenge", []), self,
+            (rec or self._offene_vertragsakte or {}).get("anhaenge", []), self,
             on_change=lambda: self._anhaenge_geaendert() if getattr(self, "_init_done", False) else None,
             ocr_enabled=bool(self._aktive_formular_cfg().get("ocr_anhaenge", False)),
             on_ocr_amount=self._ocr_betrag_uebernommen)
@@ -200,11 +288,14 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         left_col.insertWidget(0, self.form_tabs, 1)
 
         self._baue_vorschau_und_aktionen(outer, splitter, rec, titel_typ)
+        if self._vertragsanlage:
+            self._vertragsanlage_aufbauen()
 
         # ---------------- Live-Vorschau an Eingaben koppeln ----------
         for w in (self.e_nummer, self.e_betreff, self.e_email, self.e_telefon):
             w.textChanged.connect(self._update_preview)
         self.t_adresse.textChanged.connect(self._update_preview)
+        self.e_zahlungsziel.textChanged.connect(self._update_preview)
         self.name_combo.editTextChanged.connect(self._update_preview)
         self.name_combo.lineEdit().textEdited.connect(self._kunden_namen_laden)
         self.e_nummer.textChanged.connect(self._kaeuferreferenz_aktualisieren)
@@ -239,6 +330,22 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         # ---------------- Dirty-Tracking (ungespeicherte Änderungen) ---
         self._dirty = False
         self._verbinde_dirty_signals()
+        if self._vertragsanlage:
+            from ui.dokument_auftragsvertrag_mixin import VERTRAG, DIENSTLEISTUNGSVERTRAG
+            if self._offene_vertragsakte:
+                vorgabe_auftragsart = self._offene_vertragsakte.get("typ", DIENSTLEISTUNGSVERTRAG)
+                self.auftragsart.setEnabled(False)
+                self._vertragsart.setEnabled(False)
+            index = self._vertragsart.findData(self._vertragsart_code(vorgabe_auftragsart)) if vorgabe_auftragsart else -1
+            if vorgabe_auftragsart == VERTRAG or index >= 0:
+                if index >= 0:
+                    self._vertragsart.setCurrentIndex(index)
+                self.auftragsart.setCurrentText(VERTRAG)
+            elif vorgabe_auftragsart:
+                self.auftragsart.setCurrentText(vorgabe_auftragsart)
+            if self.auftragsart.currentText() == VERTRAG and not self._vertragsmodus:
+                self._vertragsart_gewechselt()
+            self._dirty = False
         self._perf_phase("Daten und Signale")
         # Den ersten Eventloop-Zyklus nach show/exec messen; dies ist
         # ausdrücklich NICHT die PDF-Renderdauer oder die Bildausgabe.
@@ -476,21 +583,31 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
             self._dirty = True
 
     def exec(self):
+        # A local event loop preserves the existing synchronous caller result
+        # but does not impose QDialog.exec's forced application modality.
+        # The normal form starts modal; native Designer promotion releases it.
         from ui.browser_shell import browser_exec
         embedded = browser_exec(self)
         if embedded is not None:
             return embedded
-        result = super().exec()
-        if getattr(self, '_designer_detached', False):
-            # QDialog.exec restores its former modality on return. Reset it
-            # afterwards as well, otherwise the main application stays blocked.
-            with QSignalBlocker(self):
-                self.hide()
-                self.setModal(False)
-                self.setWindowModality(Qt.NonModal)
-                self.show()
-        return result
-
+        from PySide6.QtCore import QEventLoop
+        loop = QEventLoop(self)
+        result = [QDialog.Rejected]
+        finished = [False]
+        def completed(code):
+            result[0] = code
+            finished[0] = True
+            loop.quit()
+        self.finished.connect(completed)
+        try:
+            self.setResult(QDialog.Rejected)
+            self.show()
+            if not finished[0]:
+                loop.exec()
+            return result[0]
+        finally:
+            self.finished.disconnect(completed)
+            loop.deleteLater()
 
     def _entwurf_speichern_beim_abbrechen(self):
         """Kein Workflow, kein Lagerabzug, kein Druck, keine Signierung.
@@ -498,6 +615,9 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         Auch unvollständige Eingaben werden gesichert. Ein bereits
         ausgestellter Beleg wird beim Abbrechen niemals überschrieben.
         """
+        from ui.designer_host_security import validate_editor_write
+        if not validate_editor_write(self, draft=True):
+            return False
         try:
             nummer = self.e_nummer.text().strip() or self._neue_nummer()
             nummer = nummer if nummer.endswith('-ENTWURF') else nummer + '-ENTWURF'
@@ -535,7 +655,20 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
             return False
 
     def _abbrechen_abfragen(self):
-        if not getattr(self, '_dirty', False):
+        planung = getattr(self, "_reiseplanungseditor", None)
+        if planung and planung._dirty:
+            return QMessageBox.question(self, "Ungespeicherte Planungsdetails",
+                                        "Ungespeicherte Planungsänderungen verwerfen?",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+        workspace = getattr(self, "_native_designer_workspace", None)
+        original = bool(getattr(self, "_embedded_original_designer", False))
+        if workspace is not None and not (workspace.commit_pending() if original else workspace._commit()):
+            return False
+        native_dirty = bool(workspace is not None and (workspace.dirty if original else workspace.model.dirty))
+        if not native_dirty and (self._reisevertragsmodus or
+                (self._vertragsmodus and not self._contract_dirty)):
+            return True
+        if not native_dirty and not getattr(self, '_dirty', False):
             return True
         dlg = QMessageBox(self)
         dlg.setWindowTitle('Ungespeicherte Änderungen')
@@ -548,15 +681,54 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         dlg.setDefaultButton(speichern)
         dlg.exec()
         if dlg.clickedButton() is speichern:
+            if native_dirty:
+                try:
+                    if original:
+                        if not workspace.speichern():
+                            return False
+                    else:
+                        workspace.model.save()
+                    if self._vertragsmodus:
+                        if not self._vertragseditor_pruefen(vorschau=False):
+                            return False
+                    else:
+                        self._reportlab_dokument_pruefen()
+                except Exception as exc:
+                    QMessageBox.warning(self, "Dokumenteditor", str(exc))
+                    return False
             if self.rec:
                 self._speichern_geschuetzt()
                 return False  # Speicherworkflow schließt selbst bei Erfolg.
+            if self._vertragsmodus:
+                from ui.designer_host_security import validate_editor_write
+                return validate_editor_write(self, draft=True) and self._vertragsentwurf_speichern()
             return self._entwurf_speichern_beim_abbrechen()
         return dlg.clickedButton() is verwerfen
 
+    def accept(self):
+        if getattr(self,"_is_server_followup_create",False) or getattr(self,"_is_server_followup_edit",False):
+            context=self._server_draft_context
+            if context is None or not context.valid_host(self.app):self.force_close_server_draft();return
+            kind=self.typ_combo.currentData()
+            if kind not in context.options:return
+            try:details=self._server_followup_values(kind)
+            except ValueError as exc:self.error.setText(str(exc));return
+            self.data={"kind":kind,"details":details};QDialog.accept(self);return
+        if getattr(self,"_is_server_confirmed",False):
+            self.reject();return
+        if getattr(self,"_is_server_draft",False) and not self._server_entwurf_uebernehmen():
+            return
+        super().accept()
+
     def reject(self):
         """Abbrechen bietet Entwurf, Verwerfen und Weiterbearbeiten an."""
+        if getattr(self,"_is_server_draft",False):
+            QDialog.reject(self)
+            return
         if not self._abbrechen_abfragen():
+            return
+        if self._vertragsmodus and self.created_contract_id:
+            self.accept()
             return
         self._docx_prev_gen += 1
         super().reject()
@@ -564,32 +736,111 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
     def closeEvent(self, event):
         """Fenster-X und Abbrechen folgen derselben Entwurfsentscheidung."""
         QDialog.closeEvent(self, event)
-        if event.isAccepted():
+        if event.isAccepted() and not getattr(self,"_is_server_draft",False):
             self._vorschau_bei_dialogende_stoppen(self.result())
 
     # ------------------------------------------------- Blickfang-Hinweis
+    def centralWidget(self):
+        """Die native volle Designer-Chrome ist für DWM die Arbeitsfläche."""
+        return getattr(self, "_native_designer_workspace", None)
+
+    def _ist_topbar_drag_flaeche(self, gx, gy):
+        workspace = self.centralWidget()
+        if workspace is None or not workspace.topbar.isVisible():
+            return False
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QAbstractButton, QComboBox, QLineEdit
+        top = workspace.topbar
+        pos = top.mapFromGlobal(QPoint(gx, gy))
+        if not top.rect().contains(pos):
+            return False
+        child = top.childAt(pos)
+        while child is not None and child is not top:
+            if isinstance(child, (QAbstractButton, QComboBox, QLineEdit)):
+                return "client"
+            child = child.parentWidget()
+        return True
+
+    def _vollbild_umschalten(self):
+        glas = getattr(self, "_native_designer_glass", None)
+        if glas is not None and glas.arbeitsflaeche_verfuegbar():
+            if glas.arbeitsflaeche_umschalten():
+                return
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        native = getattr(self, "_native_designer_glass", None)
+        if (native is not None and (native.aktiv or native.modus == 'macos')
+                and self.isWindow()):
+            from PySide6.QtGui import QPainter
+            kopf = native.transparenter_kopf()
+            if not kopf.isEmpty():
+                with QPainter(self) as p:
+                    p.setCompositionMode(QPainter.CompositionMode_Source)
+                    native.arbeitsflaeche_malen(p)
+                    p.fillRect(kopf, native.kopf_toenung())
+                    native.max_hover_zeichnen(p, kopf)
+                    native.arbeitsflaechen_rand_malen(p)
+                return
+        glas = getattr(self, "_dokument_glas", None)
+        if glas is not None and glas.aktiv and self.isWindow():
+            from PySide6.QtGui import QPainter
+            with QPainter(self) as pinsel:
+                glas.grund_zeichnen(pinsel, event.rect())
+
     def showEvent(self, event):
         super().showEvent(event)
+        if getattr(self,"_is_server_draft",False):
+            return
         # Nach dem Aufbau hat Qt die echten Groessen der eingebetteten
         # Formular-Tabs ermittelt. Auf kleinen Bildschirmen kontrollieren wir
         # erst dann die Begrenzung auf die verfuegbare Arbeitsflaeche.
         from ui.document_editor_layout import fit_editor_window_after_show
-        QTimer.singleShot(0, lambda: fit_editor_window_after_show(self))
+        if not getattr(self, "_embedded_native_designer", False):
+            QTimer.singleShot(0, self, lambda: fit_editor_window_after_show(self)
+                              if not getattr(self, "_embedded_native_designer", False) else None)
+        self._pdf_vorschau_palette()
+
+    def _pdf_vorschau_palette(self):
         view = getattr(self, "pdf_view", None)
         if view is not None and view.objectName() == "documentPdfPreview":
             # QtPdf uses the Dark role for the space around the page.
             palette = view.palette()
-            palette.setColor(QPalette.Dark, palette.color(QPalette.Window))
-            view.setPalette(palette)
+            grund = palette.color(QPalette.Window)
+            glas = getattr(self, "_dokument_glas", None)
+            durchsichtig = bool(glas and glas.aktiv and self.isWindow())
+            if durchsichtig:
+                grund.setAlpha(0)
+            palette.setColor(QPalette.Dark, grund)
+            if view.palette() != palette:
+                view.setPalette(palette)
+            viewport = view.viewport()
+            viewport.setAutoFillBackground(not durchsichtig)
+            if durchsichtig:
+                viewport.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+            viewport.update()
 
     def _vorschau_seitenabstand(self, seiten):
         self.pdf_view.setPageSpacing(8 if seiten > 1 else 0)
 
     def _vorschau_teiler_verschoben(self, *_):
-        self._preview_splitter_manual = True
+        if getattr(self, "_preview_fitting", False) or getattr(self, "_embedded_designer", False):
+            return
+        links, rechts = self._layout_splitter.sizes()
+        if min(links, rechts) > 0:
+            self._preview_splitter_manual = True
+            self._preview_fraction = max(.26, min(.58, rechts / (links + rechts)))
+            from ui.document_editor_layout import fit_editor_preview
+            fit_editor_preview(self)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if getattr(self,"_is_server_draft",False):
+            return
         from ui.document_editor_layout import fit_editor_preview
         fit_editor_preview(self)
 
@@ -606,10 +857,8 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         if sichtbar:
             self.lbl_blickfang.hide()
             return
-        self.lbl_blickfang.setText(
-            "Hinweis: Der Speichern-Button liegt außerhalb des sichtbaren "
-            "Bereichs. Fenster vergrößern oder Taste EINGABE drücken "
-            "(= Speichern).")
+        self.lbl_blickfang.setText("Speichern außerhalb des Fensters · Eingabetaste nutzen")
+        self.lbl_blickfang.setToolTip("Fenster vergrößern oder Eingabetaste zum Speichern drücken.")
         self.lbl_blickfang.show()
         self._blink_zaehler = 0
 
@@ -734,9 +983,7 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         self._formular_aufbauen()
         self._referenz_kunde_laden()
         self.gb_sk.setVisible(neuer_typ == "Rechnung")
-        self.gb_k.setTitle(neuer_typ
-                           + (f" (Auftrag {self.bestellnr})"
-                              if self.bestellnr else ""))
+        self.gb_k.setTitle(self._kopfgruppen_titel(neuer_typ))
         self.setWindowTitle(f"{neuer_typ} erstellen"
                             + (f" – Auftrag {self.bestellnr}"
                                if self.bestellnr else ""))
@@ -751,6 +998,23 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         self._update_preview()
     # ------------------------------------------------------ Laden
     def _load_record(self, rec):
+        if self.rec is rec and self.e_zahlungsziel.isEnabled():
+            from datetime import datetime
+            datum,faellig=rec.get("datum"),rec.get("faellig")
+            def parsed(value):
+                for fmt in ("%d.%m.%Y","%Y-%m-%d"):
+                    try:return datetime.strptime(str(value),fmt)
+                    except (ValueError,TypeError):pass
+                return None
+            start,ende=parsed(datum),parsed(faellig)
+            if start is not None and ende is not None:
+                self.e_zahlungsziel.setText(str((ende-start).days))
+            if not (rec.get("entwurf") or rec.get("status")=="entwurf"
+                    or (self.typ!="Rechnung" and self.cfg.get("bearbeiten_storno_pflicht"))):
+                if start is None or ende is None:
+                    self.e_zahlungsziel.clear()
+                self.e_zahlungsziel.setReadOnly(True)
+                self.e_zahlungsziel.setToolTip("Die Fälligkeit dieses ausgestellten Belegs bleibt erhalten.")
         if self.typ == 'Rechnung':
             with QSignalBlocker(self.rechnung_richtung):
                 self.rechnung_richtung.setCurrentIndex(max(0, self.rechnung_richtung.findData(

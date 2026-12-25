@@ -20,30 +20,20 @@ class AnpassungenPanel(QWidget):
         titel = QLabel("Einstellungen und Anpassungen übertragen")
         titel.setStyleSheet("font-size: 17px; font-weight: 600;")
         outer.addWidget(titel)
-        einleitung = QLabel(
-            "Alle konfigurierbaren Oberflächen- und Dokumentanpassungen als "
-            "gemeinsames ZIP-Paket übertragen: Ribbon, Navigation, Themes, "
-            "Darstellung, Tastatur, Formulare, Dokument- und Auftragstypen, "
-            "Workflows, E-Mail-Texte, Word-Vorlagen und bearbeitete "
-            "Dokumentlayouts (einschließlich Designer-Vorlagen).")
-        einleitung.setWordWrap(True)
-        outer.addWidget(einleitung)
+        from ui.bedienhinweise import als_kurzinfo
 
         rahmen = QGroupBox("Anpassungspaket")
         spalte = QVBoxLayout(rahmen)
-        info = QLabel(
-            "Export: aktuelles Datenprofil als übertragbares .zip speichern.\n"
-            "Import: dieselben Anpassungen aus einem Paket übernehmen. "
-            "Vorhandene Einstellungen und gleichnamige Vorlagen werden ersetzt; "
-            "vorher wird automatisch eine Sicherung erstellt.")
-        info.setWordWrap(True)
-        spalte.addWidget(info)
         buttons = QHBoxLayout()
         self.btn_export = QPushButton("Anpassungen exportieren …")
+        als_kurzinfo(self.btn_export, "Bedienung, Workflows und Vorlagen des aktuellen Profils als ZIP übertragen. "
+                     "Keine Belege, Geschäfts-/Personaldaten, Konten, Zugangsdaten oder TSE-Daten.")
         self.btn_export.setMinimumHeight(38)
         self.btn_export.clicked.connect(self.exportieren)
         buttons.addWidget(self.btn_export)
         self.btn_import = QPushButton("Anpassungen importieren …")
+        als_kurzinfo(self.btn_import, "Anpassungen übernehmen. Bestehende Anpassungen werden vorher gesichert; "
+                     "nach dem Import FelxiSuite neu starten.")
         self.btn_import.setProperty("class", "secondary")
         self.btn_import.setMinimumHeight(38)
         self.btn_import.clicked.connect(self.importieren)
@@ -52,15 +42,6 @@ class AnpassungenPanel(QWidget):
         spalte.addLayout(buttons)
         outer.addWidget(rahmen)
 
-        sicherheit = QLabel(
-            "Nicht enthalten: ausgestellte Rechnungen/Belege, Geschäfts- und "
-            "Personaldaten, Benutzerkonten, Zugangsdaten oder TSE-Daten. "
-            "Die TSE-Simulation wird nicht verändert. "
-            "Nach einem Import die Anwendung neu starten, damit sämtliche "
-            "Module und Dokumentvorlagen den neuen Stand übernehmen.")
-        sicherheit.setWordWrap(True)
-        sicherheit.setStyleSheet("color: palette(mid);")
-        outer.addWidget(sicherheit)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         outer.addWidget(self.status)

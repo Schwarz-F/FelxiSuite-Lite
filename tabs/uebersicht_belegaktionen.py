@@ -16,11 +16,16 @@ from ui.beleg_auswahl_index import BelegAuswahlIndex
 class UebersichtBelegaktionen:
 
     def _get_selected_belege(self, quiet=False):
+        auswahl = self.tree.selectedItems()
+        if any(item.data(0, Qt.UserRole + 24) for item in auswahl):
+            if not quiet:
+                QMessageBox.information(self, "Vertragsauftrag",
+                                        "Bitte Vertrags- und Belegaktionen getrennt verwenden.")
+            return []
         # Set statt Liste: bei Mehrfachauswahl war der Vergleich jedes
         # Belegs mit allen markierten IDs quadratisch. Die Ergebnisreihenfolge
         # folgt weiterhin der Original-Belegliste.
-        ids = {rid for item in self.tree.selectedItems()
-               if (rid := item.data(0, Qt.UserRole))}
+        ids = {rid for item in auswahl if (rid := item.data(0, Qt.UserRole))}
         recs = []
         if ids:
             records = self.app.belege_records
@@ -58,6 +63,9 @@ class UebersichtBelegaktionen:
     def unternehmen_wechseln(self):
         from core.storage import belege_unternehmen_zuordnen
 
+        from core.normalized_store import _digest
+        sitzung = getattr(self.app, "session", None)
+        basis = _digest(self.app.belege_records)
         records = self._get_selected_belege(quiet=True)
         kette = self._verschiebbare_belegkette(records)
         ziele = self._wechselziele(kette, self.app.firmenprofile)
@@ -69,8 +77,13 @@ class UebersichtBelegaktionen:
             ziele, 0, False)
         if not ok:
             return
+        if (getattr(self.app, "session", None) is not sitzung
+                or getattr(self.app, "_gesperrt", False) or getattr(self.app, "_logged_out", False)
+                or not getattr(self.app, "_aktion_erlaubt", lambda _key: True)("auftraege.unternehmen_wechseln")
+                or _digest(self.app.belege_records) != basis):
+            return QMessageBox.warning(self, "Beleg verschieben", "Belegbestand oder Sitzung hat sich geändert. Bitte erneut auswählen.")
         try:
-            aktualisiert = belege_unternehmen_zuordnen((r["id"] for r in records), ziel)
+            aktualisiert = belege_unternehmen_zuordnen((r["id"] for r in records), ziel, erwartet=basis)
         except Exception as exc:
             QMessageBox.warning(self, "Beleg verschieben", str(exc))
             return
@@ -82,6 +95,14 @@ class UebersichtBelegaktionen:
         self.app.statusBar().showMessage(f"{len(aktualisiert)} Beleg(e) nach {ziel} verschoben.", 5000)
 
     def delete_beleg_entry(self, records=None):
+        from core.normalized_store import _digest
+        from application.beleg_batch_service import BelegKonflikt
+        if not getattr(self.app, "_aktion_erlaubt", lambda _key: True)("auftraege.loeschen"):
+            return
+        if getattr(self.app, "_gesperrt", False) or getattr(self.app, "_logged_out", False):
+            return
+        sitzung = getattr(self.app, "session", None)
+        basis = _digest(self.app.belege_records)
         recs = (records if isinstance(records, list)
                 else self._get_selected_belege())
         if not recs:
@@ -89,6 +110,11 @@ class UebersichtBelegaktionen:
         from core.doktypen import storno_pflicht
         fehler = []
         for r in recs:
+            tse = r.get("tse")
+            if (r.get("kasse") or str(r.get("typ") or "").casefold().startswith(("kasse", "tse", "z-bon", "z-bericht"))
+                    or (tse and not (isinstance(tse,dict) and tse.get("simuliert") is True))):
+                return QMessageBox.information(self, "Löschen nicht möglich",
+                    "Kassen- und echt signierte Belege bleiben als Nachweise erhalten.")
             if r.get("entwurf") or r.get("status") == "entwurf":
                 continue
             if r.get("typ") in ("Storno", "Abbruch", "Quittung"):
@@ -109,15 +135,18 @@ class UebersichtBelegaktionen:
                 "Zuerst stornieren:\n" + "\n".join(fehler))
         ids = {r["id"] for r in recs}
         from core.auftrag_folgeregeln import beim_loeschen_entfernen
+        from core.beleg_hierarchie import auftragskinder, firmenindex
         from core.doktypen import storno_pflicht as _storno_pflicht
+        index = firmenindex()
         for r in recs:
             if r.get("typ") == "Bestellung":
                 nr = r.get("rechnungsnummer", "")
                 modus = doktyp("Bestellung").get(
                     "auftrag_loeschen_unterdokumente", "behalten")
-                ids |= {d["id"] for d in self.app.belege_records
-                        if d.get("bestellnr") == nr
-                        and beim_loeschen_entfernen(d, modus, _storno_pflicht)}
+                ids |= {d["id"] for d in auftragskinder(r, self.app.belege_records, index)
+                        if beim_loeschen_entfernen(d, modus, _storno_pflicht)
+                        and not d.get("kasse") and not d.get("tse")
+                        and not str(d.get("typ") or "").casefold().startswith(("kasse", "tse", "z-bon", "z-bericht"))}
         # Storno-/Abbruch-/Quittungsnachweise niemals stillschweigend
         # kaskadierend entfernen; sie sind eigenstaendige Belege.
         extra = len(ids) - len(recs)
@@ -129,12 +158,20 @@ class UebersichtBelegaktionen:
             frage += "\nNicht geloeschte Unterdokumente und Nachweise bleiben erhalten."
         if QMessageBox.question(self, "Löschen", frage) != QMessageBox.Yes:
             return
+        if (getattr(self.app, "session", None) is not sitzung
+                or getattr(self.app, "_gesperrt", False) or getattr(self.app, "_logged_out", False)
+                or not getattr(self.app, "_aktion_erlaubt", lambda _key: True)("auftraege.loeschen")
+                or _digest(self.app.belege_records) != basis):
+            return QMessageBox.warning(self, "Löschen", "Belegbestand oder Sitzung hat sich geändert. Bitte erneut auswählen.")
         # Undo: alles, was jetzt fliegt (Kaskade inklusive) sichern
         geloeschte = [d for d in self.app.belege_records if d["id"] in ids]
         batch = BelegBatch(self.app.belege_records)
         batch.entfernen_viele(beleg for beleg in self.app.belege_records
                              if beleg["id"] in ids)
-        batch.commit()
+        try:
+            batch.commit(pruefe_bestand=True)
+        except BelegKonflikt as exc:
+            return QMessageBox.warning(self, "Löschen", str(exc))
         mgr = getattr(self.app, "undo_manager", None)
         if mgr is not None and geloeschte:
             from core.undo import snapshot_belege
@@ -232,15 +269,18 @@ class UebersichtBelegaktionen:
         from core.workflow import auto_dokumente
         from core.storage import next_lieferscheinnr, next_gutscheinnr
         batch = BelegBatch(self.app.belege_records)
-        finalisiere_entwurf(
-            batch, best, neu_nr,
-            unterdokumente_uebernehmen=uebernehmen,
-            automatische_typen=auto_dokumente(best.get("auftragsart") or "Bestellung"),
-            konfiguration=doktyp,
-            nummer_erzeugen=self.app._make_belegnr,
-            lieferschein_nummer=next_lieferscheinnr,
-            gutschein_nummer=next_gutscheinnr,
-        )
+        try:
+            finalisiere_entwurf(
+                batch, best, neu_nr,
+                unterdokumente_uebernehmen=uebernehmen,
+                automatische_typen=auto_dokumente(best.get("auftragsart") or "Bestellung"),
+                konfiguration=doktyp,
+                nummer_erzeugen=self.app._make_belegnr,
+                lieferschein_nummer=next_lieferscheinnr,
+                gutschein_nummer=next_gutscheinnr,
+            )
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Auftrag nicht fertiggestellt", str(exc))
         batch.commit()
         # Workflow: Keine automatische Rechnung mehr. Rechnungen werden
         # auf Lieferschein/Leistungsnachweis ausgestellt (Workflow-

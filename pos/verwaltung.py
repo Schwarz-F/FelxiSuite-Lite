@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QComboBox, QCheckBox, QGroupBox, QTableWidget, QTableWidgetItem,
     QHeaderView, QDialog, QDialogButtonBox, QMessageBox, QAbstractItemView,
     QTreeWidget, QTreeWidgetItem, QInputDialog, QFormLayout, QFileDialog,
-    QTabWidget, QPlainTextEdit,
+    QTabWidget, QPlainTextEdit, QSplitter,
 )
 
 from core.optional_dependencies import excel_bibliothek as _excel_bibliothek
@@ -36,6 +36,7 @@ from pos.dialoge import ZaehlDialog, STUECKELUNG, ZAHLUNGSARTEN_GRUPPE
 from pos.shortcuts import ShortcutsPanel
 from ui.sizing import editable_columns, fit_to_screen
 from application.sammelgruppen_service import SammelgruppenService
+from application.kassenbuch_service import KassenLifecycleService
 from application.zahlungs_abgleich_service import ZahlungsAbgleichService
 from application.ausgabe_service import AusgabeAuftragService
 from application.berechtigungen import FachlicheBerechtigung
@@ -65,6 +66,11 @@ class _SumUpAbgleichThread(QThread):
 # ---------------------------------------------------------------------------
 # Kasse & Abschluss
 # ---------------------------------------------------------------------------
+def _kv_darf(app, recht):
+    session = getattr(app, "session", None)
+    return session is None or session.darf(recht)
+
+
 class AbschlussPanel(QWidget):
     """Kasse & Abschluss: Öffnung, Einlage/Entnahme (mit Stückelung),
     Z-Berichte mit vollständigem Zählprotokoll vorher/nachher."""
@@ -73,56 +79,74 @@ class AbschlussPanel(QWidget):
         super().__init__()
         self.app = app
         v = QVBoxLayout(self)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v)
         row = QHBoxLayout()
-        self.lbl_status = QLabel("")
-        f = QFont(); f.setBold(True)
-        self.lbl_status.setFont(f)
-        row.addWidget(self.lbl_status)
-        row.addStretch()
-        self.b_open = QPushButton("Kasse öffnen (Zählprotokoll)")
+        self.b_open = QPushButton("Kasse öffnen")
         self.b_open.setToolTip(
             "Öffnet die Kasse. Verkaufsort und – bei mehreren verbundenen "
             "Terminals – das Zahlterminal werden im Dialog mit abgefragt "
             "(wie im Tab 'Kasse').")
-        self.b_open.clicked.connect(lambda: self.kasse_oeffnen(
-            verkaufsorte=self._verkaufsorte_fuer_oeffnung(),
-            terminals=self._terminals_fuer_oeffnung()))
-        self.b_ein = QPushButton("Einlage (mit Stückelung)")
+        self.b_open.clicked.connect(self._oeffnen_aus_toolbar)
+        self.b_ein = QPushButton("Einlage")
         self.b_ein.setProperty("class", "secondary")
-        self.b_ein.clicked.connect(lambda: self._bewegung("Einlage"))
-        self.b_aus = QPushButton("Entnahme (mit Stückelung)")
+        self.b_ein.clicked.connect(lambda: self._toolbar_mit_recht("akt_kv_bewegung", lambda: self._bewegung("Einlage")))
+        self.b_aus = QPushButton("Entnahme")
         self.b_aus.setProperty("class", "secondary")
-        self.b_aus.clicked.connect(lambda: self._bewegung("Entnahme"))
-        self.b_z = QPushButton("Kassenabschluss (Z-Bericht)")
+        self.b_aus.clicked.connect(lambda: self._toolbar_mit_recht("akt_kv_bewegung", lambda: self._bewegung("Entnahme")))
+        self.b_z = QPushButton("Abschluss")
         self.b_z.setProperty("class", "danger")
-        self.b_z.clicked.connect(self.kassenabschluss)
+        self.b_ein.setToolTip("Bargeld mit Stückelung einlegen.")
+        self.b_aus.setToolTip("Bargeld mit Stückelung entnehmen.")
+        self.b_z.setToolTip("Kassenabschluss mit Z-Bericht.")
+        self.b_z.clicked.connect(lambda: self._toolbar_mit_recht("akt_kasse_abschluss", self.kassenabschluss))
         for b in (self.b_open, self.b_ein, self.b_aus, self.b_z):
             row.addWidget(b)
+        row.addStretch(1)
+        self.b_pdf = QPushButton("Export PDF")
+        self.b_xls = QPushButton("Export Excel")
+        for knopf, formatname in ((self.b_pdf, "pdf"), (self.b_xls, "xlsx")):
+            knopf.setProperty("class", "secondary")
+            knopf.clicked.connect(lambda _checked=False, fmt=formatname: self._export(fmt))
+            row.addWidget(knopf)
+        self._band_eigene_elemente = (self.b_open, self.b_ein, self.b_aus, self.b_z, self.b_pdf, self.b_xls)
         v.addLayout(row)
-
-        exp = QHBoxLayout()
-        exp.addWidget(QLabel("Z-Berichte (Doppelklick = Details):"))
-        exp.addStretch()
-        b_det = QPushButton("Details anzeigen")
-        b_det.setProperty("class", "secondary")
-        b_det.clicked.connect(self._details)
-        b_pdf = QPushButton("Export PDF")
-        b_pdf.clicked.connect(lambda: self._export("pdf"))
-        b_xls = QPushButton("Export Excel")
-        b_xls.clicked.connect(lambda: self._export("xlsx"))
-        exp.addWidget(b_det); exp.addWidget(b_pdf); exp.addWidget(b_xls)
-        v.addLayout(exp)
+        from pos.kassen_filter import KassenFilter
+        self.filter = KassenFilter("Z-Berichte suchen …", self)
+        v.addWidget(self.filter)
+        self.filter.geaendert.connect(self._berichte_laden)
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(10)
-        self.tree.setHeaderLabels(["Z-Nr", "Abschluss", "Geöffnet", "Soll",
-                                   "Ist", "Differenz", "Barumsatz",
-                                   "Kartenumsatz", "Trinkgeld", "Bons"])
+        kurz = ["Nr.", "Datum", "Geöffnet", "Soll", "Ist", "Diff.", "Bar", "Karte", "Trinkg.", "Bons"]
+        lang = ["Z-Bericht-Nr.", "Datum und Uhrzeit des Abschlusses", "Kasse geöffnet",
+                "Sollbestand", "Istbestand", "Differenz", "Barumsatz", "Kartenumsatz",
+                "Trinkgeld bar und Karte", "Anzahl Bons"]
+        self.tree.setHeaderLabels(kurz)
+        for spalte, hilfe in enumerate(lang):
+            self.tree.headerItem().setToolTip(spalte, hilfe)
         self.tree.setAlternatingRowColors(True)
         self.tree.setSortingEnabled(True)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        editable_columns(self.tree)
-        v.addWidget(self.tree, 1)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.tree.header().setMinimumSectionSize(12)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.viewport().installEventFilter(self)
+        self._split = QSplitter(Qt.Horizontal)
+        self._split.addWidget(self.tree)
+        self._bericht_detail = QPlainTextEdit()
+        self._bericht_detail.setAccessibleName("Gewählter Z-Bericht")
+        self._bericht_detail.setReadOnly(True)
+        self._split.addWidget(self._bericht_detail)
+        from ui.stammdaten_splitview import splitter_absichern, installiere_detailfenster
+        splitter_absichern(self._split)
+        self._bericht_manager = installiere_detailfenster(
+            self._split, self.tree, self._bericht_detail, titel="Z-Bericht",
+            can_edit=lambda: bool(self.tree.selectedItems()))
+        self._bericht_manager.set_detail_requested(False)
+        self.tree.itemSelectionChanged.connect(self._bericht_auswahl)
+        v.addWidget(self._split, 1)
         self.refresh()
 
     def _state(self):
@@ -152,22 +176,47 @@ class AbschlussPanel(QWidget):
 
     def refresh(self):
         s = self._state()
-        if s.get("offen"):
-            mode = "Card-only" if s.get("card_only") else \
-                f"Bargeld {s.get('bargeld', 0):.2f} EUR"
-            self.lbl_status.setText(
-                f"Kasse GEÖFFNET seit {s.get('geoeffnet_am')} – {mode}")
-            self.lbl_status.setStyleSheet("color: #4caf7d;")
-        else:
-            self.lbl_status.setText("Kasse GESCHLOSSEN")
-            self.lbl_status.setStyleSheet("color: #e05c5c;")
-        self.b_open.setEnabled(not s.get("offen"))
-        self.b_ein.setEnabled(bool(s.get("offen")) and not s.get("card_only"))
-        self.b_aus.setEnabled(bool(s.get("offen")) and not s.get("card_only"))
-        self.b_z.setEnabled(bool(s.get("offen")))
+        status_setzen = getattr(self.app, "set_kassen_status", None)
+        if callable(status_setzen):
+            status_setzen(bool(s.get("offen")), s.get("geoeffnet_am") or "",
+                          s.get("bargeld", 0), bool(s.get("card_only")))
+        self.b_open.setEnabled(not s.get("offen") and _kv_darf(self.app, "akt_kv_oeffnen"))
+        bargeld = bool(s.get("offen")) and not s.get("card_only") and _kv_darf(self.app, "akt_kv_bewegung")
+        self.b_ein.setEnabled(bargeld)
+        self.b_aus.setEnabled(bargeld)
+        self.b_z.setEnabled(bool(s.get("offen")) and _kv_darf(self.app, "akt_kasse_abschluss"))
+        for knopf in (self.b_pdf, self.b_xls):
+            knopf.setEnabled(_kv_darf(self.app, "akt_kv_export"))
+        self._bericht_data = load_abschluesse()
+        self._berichte_laden()
+
+    def eventFilter(self, obj, event):
+        from PySide6.QtCore import QEvent, QTimer
+        if hasattr(self, "tree") and obj is self.tree.viewport() and event.type() == QEvent.Type.Resize:
+            QTimer.singleShot(0, self, self._bericht_spalten)
+        return super().eventFilter(obj, event)
+
+    def _bericht_spalten(self):
+        breite = self.tree.viewport().width()
+        sichtbar = (0, 1, 3, 4, 5, 9) if breite < 700 else range(10)
+        gewichte = (5, 17, 15, 8, 8, 8, 9, 9, 8, 6)
+        gesamt = sum(gewichte[i] for i in sichtbar)
+        rest = breite
+        for i in range(10):
+            self.tree.setColumnHidden(i, i not in sichtbar)
+            if i in sichtbar:
+                px = rest if i == 9 else (breite * gewichte[i]) // gesamt
+                self.tree.setColumnWidth(i, max(12, px))
+                rest -= px
+
+    def _berichte_laden(self):
+        vorher = self.tree.currentItem()
+        nr = vorher.text(0) if vorher is not None and vorher.isSelected() else None
         self.tree.setSortingEnabled(False)
         self.tree.clear()
-        for a in reversed(load_abschluesse()):
+        passt = self.filter.matcher()
+        self._gefilterte_berichte = [a for a in self._bericht_data if passt(str(a), a.get("zeit"))]
+        for a in reversed(self._gefilterte_berichte):
             tg = a.get("trinkgeld_bar", 0) + a.get("trinkgeld_karte", 0)
             node = QTreeWidgetItem([
                 str(a.get("nr", "")), a.get("zeit", ""),
@@ -180,8 +229,23 @@ class AbschlussPanel(QWidget):
                 str(a.get("anzahl_bons", 0))])
             if abs(a.get("differenz", 0)) > 0.005:
                 node.setForeground(5, QColor("#e05c5c"))
+            for spalte in range(10):
+                node.setToolTip(spalte, node.text(spalte))
+            node.setData(0, Qt.UserRole, a)
             self.tree.addTopLevelItem(node)
+            if nr is not None and node.text(0) == nr:
+                self.tree.setCurrentItem(node)
         self.tree.setSortingEnabled(True)
+        self._bericht_spalten()
+
+    def _toolbar_mit_recht(self, recht, aktion):
+        if _kv_darf(self.app, recht):
+            return aktion()
+
+    def _oeffnen_aus_toolbar(self):
+        if _kv_darf(self.app, "akt_kv_oeffnen"):
+            self.kasse_oeffnen(verkaufsorte=self._verkaufsorte_fuer_oeffnung(),
+                               terminals=self._terminals_fuer_oeffnung())
 
     def kasse_oeffnen(self, verkaufsorte=None, terminals=None):
         """Kasse öffnen.
@@ -193,6 +257,10 @@ class AbschlussPanel(QWidget):
         Der Öffnungs-Dialog fragt Verkaufsort und Zahlterminal ab
         (inkl. 'Kein Terminal' für die Nur-Bar-Kasse).
         """
+        service = KassenLifecycleService()
+        erwartet = service.snapshot()
+        if erwartet[1].get("offen"):
+            return QMessageBox.warning(self, "Kasse öffnen", "Kasse ist bereits geöffnet.")
         if verkaufsorte is None:
             verkaufsorte = self._verkaufsorte_fuer_oeffnung()
         if terminals is None:
@@ -211,7 +279,6 @@ class AbschlussPanel(QWidget):
                               if dlg.terminal else None),
                  "terminal_name": (dlg.terminal.name
                                    if dlg.terminal else None)}
-        save_kasse_state(state)
         stk = ", ".join(f"{n}x {l}" for l, n in dlg.zaehlung.items()) \
             or "Card-only"
         info = f"Anfangsbestand: {stk}"
@@ -222,14 +289,19 @@ class AbschlussPanel(QWidget):
                 info += f" – Verkaufsort: {ort_name}"
         if dlg.terminal:
             info += f" – Terminal: {dlg.terminal.name}"
-        kassenbuch_eintrag("Öffnung", 0.0 if dlg.card_only else dlg.summe,
-                           state["bargeld"], info,
-                           stueckelung=dlg.zaehlung)
+        try:
+            service.oeffnen(erwartet, state, info, dlg.zaehlung)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return QMessageBox.warning(self, "Kasse öffnen", str(exc))
         self.refresh()
         if getattr(self.app, "kasse_tab", None):
             self.app.kasse_tab.refresh_produkte()
 
     def _bewegung(self, typ):
+        service = KassenLifecycleService()
+        erwartet = service.snapshot()
+        if not erwartet[1].get("offen") or erwartet[1].get("card_only"):
+            return QMessageBox.warning(self, typ, "Bargeldkasse ist nicht geöffnet.")
         dlg = ZaehlDialog(f"{typ} – Stückelung zählen", self,
                           mit_profilen=False)
         if dlg.exec() != QDialog.Accepted or dlg.summe <= 0:
@@ -240,25 +312,20 @@ class AbschlussPanel(QWidget):
             return QMessageBox.warning(
                 self, typ,
                 "Ohne Grund keine Buchung (GoBD-Nachvollziehbarkeit).")
-        state = self._state()
-        if typ == "Entnahme":
-            if dlg.summe > state.get("bargeld", 0):
-                return QMessageBox.warning(self, "Entnahme",
-                                           "Nicht genug Bargeld in der Kasse.")
-            state["bargeld"] = round(state["bargeld"] - dlg.summe, 2)
-            kassenbuch_eintrag("Entnahme", -dlg.summe, state["bargeld"],
-                               grund.strip(), stueckelung=dlg.zaehlung)
-        else:
-            state["bargeld"] = round(state["bargeld"] + dlg.summe, 2)
-            kassenbuch_eintrag("Einlage", dlg.summe, state["bargeld"],
-                               grund.strip(), stueckelung=dlg.zaehlung)
-        save_kasse_state(state)
+        try:
+            service.bewegung(erwartet, typ, dlg.summe, grund.strip(), dlg.zaehlung)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return QMessageBox.warning(self, typ, str(exc))
         self.refresh()
         if getattr(self.app, "kasse_tab", None):
             self.app.kasse_tab.refresh_produkte()
 
     def kassenabschluss(self):
-        state = self._state()
+        service = KassenLifecycleService()
+        erwartet = service.snapshot()
+        state = erwartet[1]
+        if not state.get("offen"):
+            return QMessageBox.warning(self, "Abschluss", "Kasse ist bereits geschlossen.")
         offene = [g for g in load_gruppen()
                   if g.get("status") == "offen" and g.get("items")]
         if offene and QMessageBox.question(
@@ -316,15 +383,8 @@ class AbschlussPanel(QWidget):
             if e.get("bon_nr"):
                 bons.add(e["bon_nr"])
         bewegungen.reverse()
-        nr = len(load_abschluesse()) + 1
-        kassenbuch_eintrag(
-            "Abschluss (Z-Bericht)", 0.0, ist,
-            f"Z{nr}: Soll {soll:.2f} / Ist {ist:.2f} / Diff {diff:+.2f} "
-            f"{('– ' + diff_grund) if diff_grund else ''}",
-            stueckelung=ist_zaehlung)
-        abschluesse = load_abschluesse()
-        abschluesse.append({
-            "nr": nr, "zeit": datetime.now().strftime("%d.%m.%Y %H:%M"),
+        bericht = {
+            "zeit": datetime.now().strftime("%d.%m.%Y %H:%M"),
             "geoeffnet_am": state.get("geoeffnet_am"),
             "card_only": state.get("card_only", False),
             "soll": round(soll, 2), "ist": round(ist, 2), "differenz": diff,
@@ -337,11 +397,15 @@ class AbschlussPanel(QWidget):
             "oeffnung_zaehlung": state.get("oeffnung_zaehlung", {}),
             "abschluss_zaehlung": ist_zaehlung,
             "bewegungen": bewegungen,
-            "tse_seriennummer": TSESimulation.SERIENNUMMER})
-        save_abschluesse(abschluesse)
-        save_kasse_state({"offen": False, "card_only": False, "bargeld": 0.0,
-                          "geoeffnet_am": None,
-                          "verkaufsort": None, "terminal": None})
+            "tse_seriennummer": TSESimulation.SERIENNUMMER}
+        try:
+            gespeichert = service.abschliessen(
+                erwartet, bericht,
+                f"Soll {soll:.2f} / Ist {ist:.2f} / Diff {diff:+.2f} "
+                f"{('- ' + diff_grund) if diff_grund else ''}", ist_zaehlung)
+            nr = gespeichert["nr"]
+        except (ValueError, RuntimeError, OSError) as exc:
+            return QMessageBox.warning(self, "Abschluss", str(exc))
         self.refresh()
         if getattr(self.app, "kasse_tab", None):
             self.app.kasse_tab.refresh_produkte()
@@ -360,16 +424,21 @@ class AbschlussPanel(QWidget):
             f"Bons: {len(bons)}")
 
     def _selected(self):
-        alle = load_abschluesse()
-        nrs = {i.text(0) for i in self.tree.selectedItems()}
-        sel = [a for a in alle if str(a.get("nr")) in nrs]
-        return sel or alle
+        gewaehlte = {i.text(0) for i in self.tree.selectedItems()}
+        return [a for a in self._gefilterte_berichte
+                if not gewaehlte or str(a.get("nr", "")) in gewaehlte]
 
-    def _details(self):
-        sel = self._selected()
-        if not sel:
-            return
-        a = sel[-1]
+    def _bericht_auswahl(self):
+        item = self.tree.currentItem()
+        if item is None or not item.isSelected():
+            auswahl = self.tree.selectedItems()
+            item = auswahl[0] if auswahl else None
+        bericht = item.data(0, Qt.UserRole) if item else None
+        self._bericht_detail.setPlainText(self._bericht_text(bericht) if bericht else "")
+        self._bericht_manager.set_detail_requested(bool(bericht))
+
+    @staticmethod
+    def _bericht_text(a):
         lines = [f"Z-BERICHT Nr. {a.get('nr')}  ({a.get('zeit')})",
                  f"Kasse geöffnet: {a.get('geoeffnet_am')}",
                  f"TSE: {a.get('tse_seriennummer')} (SIMULIERT)", "",
@@ -399,21 +468,11 @@ class AbschlussPanel(QWidget):
         # NEU: Trinkgeld-Zeile
         lines.append(f"Trinkgeld bar: {a.get('trinkgeld_bar', 0):.2f} EUR   "
                      f"Trinkgeld Karte: {a.get('trinkgeld_karte', 0):.2f} EUR")
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"Z-Bericht Nr. {a.get('nr')}")
-        fit_to_screen(dlg, 820, 560, min_w=620, min_h=420)
-        v = QVBoxLayout(dlg)
-        t = QPlainTextEdit("\n".join(lines))
-        t.setReadOnly(True)
-        t.setFont(QFont("Consolas", 9))
-        v.addWidget(t)
-        b = QDialogButtonBox(QDialogButtonBox.Close)
-        b.rejected.connect(dlg.reject)
-        b.clicked.connect(dlg.accept)
-        v.addWidget(b)
-        dlg.exec()
+        return "\n".join(lines)
 
     def _export(self, fmt):
+        if not _kv_darf(self.app, "akt_kv_export"):
+            return
         daten = self._selected()
         if not daten:
             return QMessageBox.information(self, "Hinweis",
@@ -542,18 +601,32 @@ class TerminalsPanel(QWidget):
         super().__init__()
         self.app = app
         v = QVBoxLayout(self)
-        v.addWidget(QLabel("Kartenterminals verbinden/trennen. Echte "
-                           "SumUp-Solo-Reader werden in den Einstellungen "
-                           "(SumUp-Terminals) gekoppelt; Simulation zum "
-                           "Testen:"))
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v)
+        self.e_suche = QLineEdit()
+        self.e_suche.setProperty("glasSuchfeld", True)
+        self.e_suche.setObjectName("terminalSuche")
+        self.e_suche.setAccessibleName("Kartenterminals suchen")
+        self.e_suche.setPlaceholderText("Terminal, Modell, Protokoll oder Status suchen …")
+        self.e_suche.setClearButtonEnabled(True)
+        v.addWidget(self.e_suche)
+        self._letztes_terminal = None
         self.tree = QTreeWidget()
         self.tree.setColumnCount(4)
         self.tree.setHeaderLabels(["Terminal", "Modell", "Protokoll", "Status"])
         self.tree.setAlternatingRowColors(True)
-        editable_columns(self.tree)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        from ui.responsive_tables import dynamische_spalten
+        dynamische_spalten(self.tree, mindestbreite=84)
+        self.tree.currentItemChanged.connect(self._terminal_gemerkt)
+        self.e_suche.textChanged.connect(self._filter_anwenden)
         v.addWidget(self.tree, 1)
         row = QHBoxLayout()
         self.b_toggle = QPushButton("Verbinden/Trennen")
+        self.b_toggle.setToolTip("Echte SumUp-Solo-Reader werden in Einstellungen → SumUp-Terminals gekoppelt. "
+                                 "Simulationen sind in der Terminalliste gekennzeichnet.")
+        self.e_suche.setToolTip(self.b_toggle.toolTip())
         self.b_toggle.clicked.connect(self._toggle)
         b_log = QPushButton("Transaktionslog")
         b_log.setProperty("class", "secondary")
@@ -570,10 +643,15 @@ class TerminalsPanel(QWidget):
         b_online.clicked.connect(self._sumup_abgleich_anfragen)
         row.addWidget(b_online)
         row.addStretch()
+        self._band_eigene_elemente = (self.b_toggle, b_log, b_abgleich, b_online)
+        erlaubte_bedienung = _kv_darf(self.app, "akt_kv_terminals")
+        for knopf in self._band_eigene_elemente:
+            knopf.setEnabled(erlaubte_bedienung)
         v.addLayout(row)
         self.refresh()
 
     def refresh(self):
+        from pos.terminal import SimuliertesTerminal
         self.tree.clear()
         for t in lade_terminals():
             if t.verbunden:
@@ -582,13 +660,40 @@ class TerminalsPanel(QWidget):
                 status = f"getrennt ({t.fehler})"
             else:
                 status = "getrennt"
-            node = QTreeWidgetItem([t.name, t.modell, t.protokoll, status])
+            if isinstance(t, SimuliertesTerminal):
+                status += " · Simulation"
+            texte = [t.name, t.modell, t.protokoll, status]
+            node = QTreeWidgetItem(texte)
+            for spalte, text in enumerate(texte):
+                node.setToolTip(spalte, text)
             node.setForeground(3, QColor("#4caf7d" if t.verbunden
                                          else "#e05c5c"))
             self.tree.addTopLevelItem(node)
+        self._filter_anwenden()
+
+    def _terminal_gemerkt(self, item, _vorher):
+        if item is not None and not item.isHidden():
+            self._letztes_terminal = item.text(0)
+
+    def _filter_anwenden(self, *_):
+        suchwoerter = self.e_suche.text().casefold().split()
+        auswahl = None
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            text = " ".join(item.text(i) for i in range(self.tree.columnCount())).casefold()
+            passt = all(wort in text for wort in suchwoerter)
+            item.setHidden(not passt)
+            if passt and item.text(0) == self._letztes_terminal:
+                auswahl = item
+        aktuell = self.tree.currentItem()
+        if aktuell is not None and aktuell.isHidden():
+            self.tree.clearSelection()
+            self.tree.setCurrentItem(None)
+        if auswahl is not None and self.tree.currentItem() is not auswahl:
+            self.tree.setCurrentItem(auswahl)
 
     def _sel(self):
-        sel = self.tree.selectedItems()
+        sel = [item for item in self.tree.selectedItems() if not item.isHidden()]
         if not sel:
             QMessageBox.information(self, "Hinweis",
                                     "Bitte Terminal auswählen.")
@@ -597,6 +702,8 @@ class TerminalsPanel(QWidget):
                      if t.name == sel[0].text(0)), None)
 
     def _toggle(self):
+        if not _kv_darf(self.app, "akt_kv_terminals"):
+            return
         t = self._sel()
         if not t:
             return
@@ -610,6 +717,8 @@ class TerminalsPanel(QWidget):
             self.app.kasse_tab._update_status()
 
     def _offene_kartenzahlungen(self):
+        if not _kv_darf(self.app, "akt_kv_terminals"):
+            return
         try:
             offen = ZahlungsAbgleichService().offene()
         except Exception as exc:
@@ -702,6 +811,8 @@ class TerminalsPanel(QWidget):
             'Abweichungen bitte weiterhin manuell abstimmen.')
 
     def _log(self):
+        if not _kv_darf(self.app, "akt_kv_terminals"):
+            return
         t = self._sel()
         if not t:
             return
@@ -720,32 +831,48 @@ class TerminalsPanel(QWidget):
 # Wechselgeld-Profile
 # ---------------------------------------------------------------------------
 class ProfilePanel(QWidget):
+    zustand_geaendert = Signal()
+
     def __init__(self, app):
         super().__init__()
         self.app = app
         self._updating = False
+        self._geladen = ()
         v = QVBoxLayout(self)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Profil:"))
+        auswahl_label = QLabel("Profil:")
+        row.addWidget(auswahl_label)
         self.combo = QComboBox()
+        self.combo.setPlaceholderText("Kein Profil")
+        self.combo.setToolTip("Zuerst ein neues Wechselgeld-Profil anlegen oder ein vorhandenes wählen.")
         self.combo.currentTextChanged.connect(self._load)
         row.addWidget(self.combo)
+        band_elemente = [auswahl_label, self.combo]
         for text, slot, cls in (("Neu", self._neu, "secondary"),
                                 ("Speichern", self._speichern, None),
                                 ("Löschen", self._loeschen, "danger")):
             b = QPushButton(text)
             if cls:
                 b.setProperty("class", cls)
+            b.setEnabled(_kv_darf(self.app, "akt_kv_profile"))
             b.clicked.connect(slot)
+            if slot == self._speichern:
+                self.b_speichern = b
+            elif slot == self._loeschen:
+                self.b_loeschen = b
             row.addWidget(b)
+            band_elemente.append(b)
         row.addStretch()
         self.lbl = QLabel("Summe: 0.00 EUR")
         f = QFont(); f.setBold(True)
         self.lbl.setFont(f)
-        row.addWidget(self.lbl)
+        self._band_eigene_elemente = tuple(band_elemente)
         v.addLayout(row)
         self.table = QTableWidget(len(STUECKELUNG), 2)
         self.table.setHorizontalHeaderLabels(["Stückelung", "Anzahl"])
+        self.table.verticalHeader().hide()
         editable_columns(self.table)
         for i, (label, _w) in enumerate(STUECKELUNG):
             it = QTableWidgetItem(label)
@@ -754,6 +881,10 @@ class ProfilePanel(QWidget):
             self.table.setItem(i, 1, QTableWidgetItem("0"))
         self.table.itemChanged.connect(self._calc)
         v.addWidget(self.table, 1)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        footer.addWidget(self.lbl)
+        v.addLayout(footer)
         self.refresh()
 
     def _calc(self, *_):
@@ -765,26 +896,50 @@ class ProfilePanel(QWidget):
                 total += int(self.table.item(i, 1).text() or 0) * w
             except (ValueError, AttributeError):
                 pass
-        self.lbl.setText(f"Summe: {total:.2f} EUR")
+        from core.format_de import fmt_eur
+        self.lbl.setText("Summe: " + fmt_eur(total))
+        self.b_speichern.setEnabled(self.speicherbar())
+        self.b_loeschen.setEnabled(bool(self.combo.currentText()) and _kv_darf(self.app, "akt_kv_profile"))
+        self.zustand_geaendert.emit()
+
+    def _werte(self):
+        return tuple(self.table.item(i, 1).text().strip() for i in range(len(STUECKELUNG)))
+
+    def speicherbar(self):
+        return bool(self.combo.currentText()) and _kv_darf(self.app, "akt_kv_profile") and (
+            self._werte() != self._geladen)
 
     def _load(self, name):
         p = load_profile().get(name, {})
         self._updating = True
+        bearbeitbar = bool(name) and _kv_darf(self.app, "akt_kv_profile")
         for i, (label, _w) in enumerate(STUECKELUNG):
-            self.table.item(i, 1).setText(str(p.get(label, 0)))
+            item = self.table.item(i, 1)
+            item.setText(str(p.get(label, 0)))
+            if bearbeitbar:
+                item.setFlags(item.flags() | Qt.ItemIsEditable)
+            else:
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        self._geladen = self._werte()
         self._updating = False
         self._calc()
 
     def _neu(self):
+        if not _kv_darf(self.app, "akt_kv_profile"):
+            return
         name, ok = QInputDialog.getText(self, "Neues Profil", "Name:")
         if ok and name.strip():
             p = load_profile()
+            if any(profil.casefold() == name.strip().casefold() for profil in p):
+                return QMessageBox.warning(self, "Neues Profil", "Dieser Profilname ist bereits vergeben.")
             p[name.strip()] = {}
             save_profile(p)
             self.refresh()
             self.combo.setCurrentText(name.strip())
 
     def _speichern(self):
+        if not self.speicherbar():
+            return
         name = self.combo.currentText()
         if not name:
             return
@@ -793,15 +948,22 @@ class ProfilePanel(QWidget):
             try:
                 n = int(self.table.item(i, 1).text() or 0)
             except (ValueError, AttributeError):
-                n = 0
+                return QMessageBox.warning(self, "Wechselgeld", "Bitte ganze Stückzahlen eingeben.")
+            if n < 0:
+                return QMessageBox.warning(self, "Wechselgeld", "Stückzahlen dürfen nicht negativ sein.")
             if n:
                 daten[label] = n
         p = load_profile()
+        if name not in p:
+            return QMessageBox.warning(self, "Wechselgeld", "Das gewählte Profil ist nicht mehr vorhanden.")
         p[name] = daten
         save_profile(p)
+        self._load(name)
         QMessageBox.information(self, "Profil", f"'{name}' gespeichert.")
 
     def _loeschen(self):
+        if not _kv_darf(self.app, "akt_kv_profile"):
+            return
         name = self.combo.currentText()
         if name and QMessageBox.question(
                 self, "Löschen",
@@ -819,8 +981,7 @@ class ProfilePanel(QWidget):
         self.combo.blockSignals(False)
         if cur and self.combo.findText(cur) >= 0:
             self.combo.setCurrentText(cur)
-        else:
-            self._load(self.combo.currentText())
+        self._load(self.combo.currentText())
 
 
 # ---------------------------------------------------------------------------
@@ -831,33 +992,51 @@ class KassenbuchPanel(QWidget):
         super().__init__()
         self.app = app
         v = QVBoxLayout(self)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v)
         row = QHBoxLayout()
-        b_ver = QPushButton("GoBD-Integrität prüfen (Hash-Kette)")
-        b_ver.clicked.connect(self._verify)
-        b_x = QPushButton("Export Excel")
-        b_x.setProperty("class", "secondary")
-        b_x.clicked.connect(lambda: self._export("xlsx"))
-        b_c = QPushButton("Export CSV")
-        b_c.setProperty("class", "secondary")
-        b_c.clicked.connect(lambda: self._export("csv"))
-        b_d = QPushButton("DSFinV-K-orientierter Export")
-        b_d.clicked.connect(self._export_dsfinvk)
-        row.addWidget(b_ver); row.addWidget(b_x); row.addWidget(b_c)
-        row.addWidget(b_d); row.addStretch()
+        band_elemente = []
+        for text, hilfe, handler in (
+            ("Integrität", "GoBD-Integrität der Hash-Kette prüfen. Korrekturen erfolgen durch Gegenbuchung.", self._verify),
+            ("Offene Ausgaben", "Ungeklärte Bon- und PDF-Ausgaben anzeigen; nichts erneut ausgeben.", self._ausgabestatus),
+            ("Ausgabe klären", "Nach Kontrolle als geklärt markieren; kein erneuter Druck.", self._ausgabe_pruefen),
+        ):
+            button = QPushButton(text)
+            button.setProperty("class", "secondary")
+            button.setToolTip(hilfe)
+            if text == "Integrität":
+                button.setEnabled(_kv_darf(self.app, "akt_kv_export"))
+            button.clicked.connect(handler)
+            row.addWidget(button)
+            band_elemente.append(button)
+        row.addStretch(1)
+        for text, handler in (("Export Excel", lambda: self._export("xlsx")),
+                              ("Export CSV", lambda: self._export("csv")),
+                              ("DSFinV-K-Export", self._export_dsfinvk)):
+            button = QPushButton(text)
+            button.setProperty("class", "secondary")
+            button.setToolTip(text if text != "DSFinV-K-Export" else "DSFinV-K-orientierten Export erstellen.")
+            button.setEnabled(_kv_darf(self.app, "akt_kv_export"))
+            button.clicked.connect(handler)
+            row.addWidget(button)
+            band_elemente.append(button)
+        self._band_eigene_elemente = tuple(band_elemente)
         v.addLayout(row)
-        hint = QLabel("Das Kassenbuch ist unveränderbar (append-only, "
-                      "SHA-256-Kette). Korrekturen nur durch Gegenbuchung.")
-        hint.setStyleSheet("color: #8a8a8a;")
-        v.addWidget(hint)
-        b_ausgaben = QPushButton("Ungeklärte Bon- und PDF-Ausgaben")
-        b_ausgaben.setProperty('class', 'secondary')
-        b_ausgaben.setToolTip('Offene/fehlgeschlagene Ausgaben anzeigen, keine automatische Wiederholung')
-        b_ausgaben.clicked.connect(self._ausgabestatus)
-        v.addWidget(b_ausgaben)
-        b_pruefen = QPushButton('Ausgabe nach Kontrolle als geklärt markieren')
-        b_pruefen.setToolTip('Nur Prüfvermerk, ausdrücklich KEIN erneuter Druck')
-        b_pruefen.clicked.connect(self._ausgabe_pruefen)
-        v.addWidget(b_pruefen)
+        from pos.kassen_filter import KassenFilter
+        self.vorgangsfilter = QComboBox(self)
+        self.vorgangsfilter.setProperty("glasSuchfeld", True)
+        self.vorgangsfilter.setAccessibleName("Vorgang")
+        self.vorgangsfilter.setToolTip("Nach Vorgang filtern")
+        self.vorgangsfilter.addItem("Alle Vorgänge", "")
+        self.vorgangsfilter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.vorgangsfilter.setMinimumContentsLength(14)
+        self.kassenfilter = KassenFilter(platzhalter="Buchung, Bon oder Vermerk suchen",
+                                         zusatz=self.vorgangsfilter)
+        v.addWidget(self.kassenfilter)
+        self.filterstatus = QLabel(self)
+        self.filterstatus.setWordWrap(True)
+        self.filterstatus.hide()
+        v.addWidget(self.filterstatus)
         self.tree = QTreeWidget()
         self.tree.setColumnCount(7)
         self.tree.setHeaderLabels(["Lfd.Nr", "Zeit", "Vorgang", "Betrag",
@@ -865,18 +1044,64 @@ class KassenbuchPanel(QWidget):
         self.tree.setAlternatingRowColors(True)
         editable_columns(self.tree)
         v.addWidget(self.tree, 1)
+        self._buch = []
+        self.kassenfilter.geaendert.connect(self._buch_filtern)
+        self.vorgangsfilter.currentIndexChanged.connect(self._buch_filtern)
         self.refresh()
 
     def refresh(self):
+        self._buch = load_kassenbuch()
+        vorher = self.vorgangsfilter.currentData()
+        from PySide6.QtCore import QSignalBlocker
+        with QSignalBlocker(self.vorgangsfilter):
+            self.vorgangsfilter.clear()
+            self.vorgangsfilter.addItem("Alle Vorgänge", "")
+            vorgaenge = {str(e["typ"]) for e in self._buch if e.get("typ")}
+            for vorgang in sorted(vorgaenge, key=str.casefold):
+                self.vorgangsfilter.addItem(vorgang, vorgang)
+            self.vorgangsfilter.setCurrentIndex(max(0, self.vorgangsfilter.findData(vorher)))
+        self._buch_filtern()
+
+    @staticmethod
+    def _buchung_spalten(e):
+        stk = ", ".join(f"{n}x {l}" for l, n in e.get("stueckelung", {}).items())
+        info = str(e.get("info") or "") + (f"  [{stk}]" if stk else "")
+        return [str(e.get("lfd_nr", "")), e["zeit"], e["typ"],
+                f"{e['betrag']:+.2f} EUR", f"{e['saldo']:.2f} EUR",
+                str(e.get("bon_nr") or ""), info]
+
+    def _buch_filtern(self, *_):
+        vorgang = self.vorgangsfilter.currentData()
+        # Der Filter sucht im gesamten geladenen Kassenbuch. Erst die Anzeige
+        # wird begrenzt; Integrität und Exporte verwenden weiterhin alle Daten.
+        if not (vorgang or self.kassenfilter.aktiv()):
+            anzahl = len(self._buch)
+            treffer = [(e, self._buchung_spalten(e)) for e in reversed(self._buch[-400:])]
+        else:
+            passt = self.kassenfilter.matcher()
+            treffer = []
+            anzahl = 0
+            passt = self.kassenfilter.matcher()
+            for e in reversed(self._buch):
+                if vorgang and e["typ"] != vorgang:
+                    continue
+                spalten = self._buchung_spalten(e)
+                if not passt(" ".join(spalten), e["zeit"]):
+                    continue
+                anzahl += 1
+                if len(treffer) < 400:
+                    treffer.append((e, spalten))
+        status = ""
+        if anzahl > len(treffer):
+            status = f"{len(treffer)} von {anzahl} Buchungen angezeigt."
+        elif not treffer:
+            status = ("Keine Buchungen für diese Filter."
+                      if self._buch else "Das Kassenbuch ist leer.")
+        self.filterstatus.setText(status)
+        self.filterstatus.setVisible(bool(status))
         self.tree.clear()
-        for e in reversed(load_kassenbuch()[-400:]):
-            stk = ", ".join(f"{n}x {l}"
-                            for l, n in e.get("stueckelung", {}).items())
-            info = e.get("info", "") + (f"  [{stk}]" if stk else "")
-            node = QTreeWidgetItem([str(e.get("lfd_nr", "")), e["zeit"],
-                                    e["typ"], f"{e['betrag']:+.2f} EUR",
-                                    f"{e['saldo']:.2f} EUR",
-                                    str(e.get("bon_nr") or ""), info])
+        for e, spalten in treffer:
+            node = QTreeWidgetItem(spalten)
             if e["betrag"] < 0:
                 node.setForeground(3, QColor("#e05c5c"))
             elif e["betrag"] > 0:
@@ -884,6 +1109,8 @@ class KassenbuchPanel(QWidget):
             self.tree.addTopLevelItem(node)
 
     def _ausgabestatus(self):
+        if not _kv_darf(self.app, "akt_kv_export"):
+            return
         try:
             auftraege = AusgabeAuftragService().ungeklärt()
         except Exception as exc:
@@ -941,6 +1168,8 @@ class KassenbuchPanel(QWidget):
             QMessageBox.warning(self, 'Ausgabeprüfung', str(exc))
 
     def _verify(self):
+        if not _kv_darf(self.app, "akt_kv_export"):
+            return
         result = kassenbuch_verifizieren()
         ok, nr = result[0], result[1]
         migriert = result[2] if len(result) > 2 else 0
@@ -957,6 +1186,8 @@ class KassenbuchPanel(QWidget):
                                  "Daten wurden nachträglich verändert!")
 
     def _export(self, fmt):
+        if not _kv_darf(self.app, "akt_kv_export"):
+            return
         buch = load_kassenbuch()
         if not buch:
             return QMessageBox.information(self, "Hinweis",
@@ -995,6 +1226,8 @@ class KassenbuchPanel(QWidget):
             QMessageBox.critical(self, "Fehler", str(exc))
 
     def _export_dsfinvk(self):
+        if not _kv_darf(self.app, "akt_kv_export"):
+            return
         recs = [r for r in self.app.belege_records if r.get("kasse")]
         if not recs:
             return QMessageBox.information(self, "Hinweis",
@@ -1054,79 +1287,175 @@ class SammelgruppenPanel(QWidget):
         super().__init__()
         self.app = app
         v = QVBoxLayout(self)
-        gb = QGroupBox("Neue Sammelgruppe anlegen")
-        form = QFormLayout(gb)
-        self.e_name = QLineEdit()
-        self.kunde_combo = QComboBox()
-        self.kunde_combo.setEditable(True)
-        self.methode_combo = QComboBox()
-        self.methode_combo.addItems([""] + ZAHLUNGSARTEN_GRUPPE)
-        self.cb_permanent = QCheckBox(
-            "Permanent (nach Abrechnung leeren statt löschen)")
-        form.addRow("Name:", self.e_name)
-        form.addRow("Kunde (optional):", self.kunde_combo)
-        form.addRow("Zahlungsmethode (optional):", self.methode_combo)
-        form.addRow(self.cb_permanent)
-        b_add = QPushButton("Gruppe anlegen")
-        b_add.clicked.connect(self._anlegen)
-        form.addRow(b_add)
-        v.addWidget(gb)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        from ui.stammdaten_splitview import splitter_absichern, installiere_detailfenster
+        from ui.responsive_tables import dynamische_spalten
+        from ui.context_menu import attach_keyboard_navigation, attach_standard_context_menu
+        from ui.shell import svg_icon
+        from ui.ribbon import ICONS
+        from PySide6.QtWidgets import QToolButton
+        tabellen_seitenrand(v)
+        self._gruppen = {}
         row = QHBoxLayout()
-        for text, slot, cls in (("Aktualisieren", self.refresh, "secondary"),
-                                ("Abrechnen", self._abrechnen, None),
-                                ("Kunde/Zahlung ändern", self._aendern,
-                                 "secondary"),
-                                ("Löschen", self._loeschen, "danger")):
-            b = QPushButton(text)
-            if cls:
-                b.setProperty("class", cls)
-            b.clicked.connect(slot)
-            row.addWidget(b)
+        self._aktionen = []
+        for titel, icon, slot, css in (
+                ("Neue Gruppe", "plus", self._neu, None),
+                ("Aktualisieren", "refresh", self.refresh, "secondary"),
+                ("Kunde/Zahlung ändern", "edit", self._aendern, "secondary"),
+                ("Abrechnen", "euro", self._abrechnen, "secondary"),
+                ("Löschen", "trash", self._loeschen, "danger")):
+            button = QToolButton(self)
+            button.setText(titel)
+            button.setToolTip(titel)
+            button.setAccessibleName(titel)
+            button.setIcon(svg_icon(ICONS[icon]))
+            if css:
+                button.setProperty("class", css)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+            self._aktionen.append(button)
         row.addStretch()
         self.lbl = QLabel("")
         f = QFont(); f.setBold(True)
         self.lbl.setFont(f)
-        row.addWidget(self.lbl)
         v.addLayout(row)
+        self.gruppen_suche = QLineEdit(self)
+        self.gruppen_suche.setProperty("glasSuchfeld", True)
+        self.gruppen_suche.setPlaceholderText("Gruppe, Kunde, Zahlung oder Status suchen …")
+        self.gruppen_suche.setAccessibleName("Sammelgruppen durchsuchen")
+        self.gruppen_suche.setClearButtonEnabled(True)
+        suche_zeile = QHBoxLayout()
+        suche_zeile.addWidget(self.gruppen_suche, 1)
+        self.lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        suche_zeile.addWidget(self.lbl)
+        v.addLayout(suche_zeile)
+        self._split = QSplitter(Qt.Horizontal)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(7)
-        self.tree.setHeaderLabels(["Gruppe / Position", "Kunde", "Zahlung",
-                                   "Permanent", "Erstellt", "Posten", "Summe"])
+        self.tree.setColumnCount(8)
+        self.tree.setHeaderLabels(["Gruppe", "Kunde", "Zahlung", "Permanent",
+                                   "Erstellt", "Status", "Posten", "Summe"])
+        self.tree.setRootIsDecorated(False)
         self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
         editable_columns(self.tree)
-        v.addWidget(self.tree, 1)
+        dynamische_spalten(self.tree)
+        self._split.addWidget(self.tree)
+
+        # Die Positionstabelle ist selbst die rechte Split-Seite. Damit
+        # gilt der gemeinsame Rahmen statt eines Rahmens in einem Rahmen.
+        self.posten = self.detail = QTreeWidget()
+        self.posten.setColumnCount(4)
+        self.posten.setHeaderLabels(["Position", "Menge", "Einzelpreis", "Summe"])
+        self.posten.setRootIsDecorated(False)
+        self.posten.setAlternatingRowColors(True)
+        self.posten.setAccessibleName("Posten der ausgewählten Sammelgruppe")
+        editable_columns(self.posten)
+        kopf = self.posten.header()
+        kopf.setStretchLastSection(False)
+        kopf.setSectionResizeMode(0, QHeaderView.Stretch)
+        for spalte in range(1, 4):
+            kopf.setSectionResizeMode(spalte, QHeaderView.ResizeToContents)
+        self._split.addWidget(self.detail)
+        splitter_absichern(self._split)
+        self.detail_manager = installiere_detailfenster(
+            self._split, self.tree, self.detail, titel="Sammelgruppe",
+            can_edit=lambda: self._sel_id(quiet=True) is not None)
+        self.detail_manager.set_detail_requested(False)
+        self.tree.itemSelectionChanged.connect(self._details)
+        self.tree.viewport().installEventFilter(self)
+        attach_keyboard_navigation(self.tree, on_open=self._details_oeffnen)
+        attach_standard_context_menu(self.tree)
+        v.addWidget(self._split, 1)
+        self.gruppen_suche.textChanged.connect(self._liste_anzeigen)
+        self._details()
+        self._aktionen_kompakt()
+
+    def eventFilter(self, source, event):
+        from PySide6.QtCore import QEvent
+        from shiboken6 import isValid
+        tree = getattr(self, "tree", None)
+        if tree is not None and isValid(tree) and source is tree.viewport():
+            if (event.type() == QEvent.MouseButtonPress
+                    and tree.itemAt(event.position().toPoint()) is None):
+                tree.clearSelection()
+        return super().eventFilter(source, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._aktionen_kompakt()
+
+    def _aktionen_kompakt(self):
+        if not hasattr(self, "_aktionen"):
+            return
+        stil = Qt.ToolButtonIconOnly if self.width() < 790 else Qt.ToolButtonTextBesideIcon
+        for button in self._aktionen:
+            button.setToolButtonStyle(stil)
+
+    def _details_oeffnen(self):
+        if self._sel_id(quiet=True):
+            self.detail_manager.oeffnen()
+
+    def _details(self):
+        from ui.kit import fmt_eur, fmt_menge
+        gid = self._sel_id(quiet=True)
+        gruppe = self._gruppen.get(gid)
+        darf = _kv_darf(self.app, "akt_kv_gruppen")
+        self._aktionen[0].setEnabled(darf)
+        self._aktionen[2].setEnabled(bool(darf and gruppe))
+        self._aktionen[3].setEnabled(bool(darf and gruppe and getattr(self.app, "kasse_tab", None)))
+        self._aktionen[4].setEnabled(bool(darf and gruppe))
+        self.posten.clear()
+        if gruppe:
+            self.posten.setAccessibleDescription(
+                f"{gruppe['name']} · {gruppe.get('status') or 'offen'}")
+            for it in gruppe.get("items", ()):
+                menge, preis = it["menge"], it["preis"]
+                item = QTreeWidgetItem([str(it["name"]), fmt_menge(menge),
+                                        fmt_eur(preis), fmt_eur(menge * preis)])
+                item.setToolTip(0, str(it["name"]))
+                for spalte in range(1, 4):
+                    item.setTextAlignment(spalte, Qt.AlignRight | Qt.AlignVCenter)
+                self.posten.addTopLevelItem(item)
+        else:
+            self.posten.setAccessibleDescription("")
+        self.detail_manager.set_detail_requested(bool(gruppe))
 
     def refresh(self):
-        cur = self.kunde_combo.currentText()
-        self.kunde_combo.clear()
-        self.kunde_combo.addItem("")
-        for label, daten in self._kundenoptionen().items():
-            if label:
-                self.kunde_combo.addItem(label, daten)
-        self.kunde_combo.setEditText(cur)
+        self._gruppen = {g["id"]: g for g in load_gruppen()}
+        self._liste_anzeigen()
+
+    def _liste_anzeigen(self, *_):
+        from PySide6.QtCore import QSignalBlocker
+        from ui.kit import fmt_eur
+        gid = self._sel_id(quiet=True)
+        filterwoerter = self.gruppen_suche.text().casefold().split()
+        blocker = QSignalBlocker(self.tree)
         self.tree.clear()
         total = 0.0
-        for g in load_gruppen():
-            s = gruppen_summe(g)
-            total += s
-            node = QTreeWidgetItem([g["name"], g.get("kunde", "") or "-",
-                                    g.get("zahlungsmethode", "")
-                                    or "(bei Abrechnung)",
-                                    "Ja" if g.get("permanent") else "Nein",
-                                    g.get("erstellt", ""),
-                                    str(len(g.get("items", []))),
-                                    f"{s:.2f} EUR"])
+        for g in self._gruppen.values():
+            zahlung = str(g.get("zahlungsmethode") or "Bei Abrechnung")
+            status = str(g.get("status") or "offen")
+            kunde = str(g.get("kunde") or "")
+            suchindex = " ".join((str(g["name"]), kunde, zahlung, status)).casefold()
+            if not all(wort in suchindex for wort in filterwoerter):
+                continue
+            summe = gruppen_summe(g)
+            total += summe
+            werte = [g["name"], kunde or "–", zahlung, "Ja" if g.get("permanent") else "Nein",
+                     g.get("erstellt", ""), status, str(len(g.get("items", ()))), fmt_eur(summe)]
+            node = QTreeWidgetItem(werte)
+            for spalte, wert in enumerate(werte):
+                node.setToolTip(spalte, str(wert))
             node.setData(0, Qt.UserRole, g["id"])
-            node.setForeground(6, QColor("#6fbf92"))
-            for it in g.get("items", []):
-                c = QTreeWidgetItem([f"  {it['name']}", "", "", "", "",
-                                     f"{it['menge']:g} x {it['preis']:.2f}",
-                                     f"{it['menge'] * it['preis']:.2f} EUR"])
-                for col in range(7):
-                    c.setForeground(col, QColor("#8a8a8a"))
-                node.addChild(c)
+            node.setTextAlignment(7, Qt.AlignRight | Qt.AlignVCenter)
             self.tree.addTopLevelItem(node)
-        self.lbl.setText(f"Offene Gruppen gesamt: {total:.2f} EUR")
+            if g["id"] == gid:
+                self.tree.setCurrentItem(node)
+        del blocker
+        beschriftung = "Gesamt (gefiltert)" if filterwoerter else "Gesamt"
+        self.lbl.setText(f"{beschriftung}: {fmt_eur(total)}")
+        self.lbl.setAccessibleName(f"{beschriftung}, offene Sammelgruppen: {fmt_eur(total)}")
+        self._details()
 
     def _sel_id(self, quiet=False):
         sel = self.tree.selectedItems()
@@ -1149,24 +1478,64 @@ class SammelgruppenPanel(QWidget):
                 optionen[f"{name} · {nr}"] = {"kunde": name, "kundennr": nr}
         return optionen
 
-    def _anlegen(self):
-        name = self.e_name.text().strip()
+    def _neu(self):
+        if not _kv_darf(self.app, "akt_kv_gruppen"):
+            return
+        from ui.sizing import fit_to_screen
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Neue Sammelgruppe")
+        form = QFormLayout(dialog)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        name = QLineEdit()
+        kunde = QComboBox()
+        kunde.setEditable(True)
+        optionen = self._kundenoptionen()
+        for label in optionen:
+            kunde.addItem(label)
+        methode = QComboBox()
+        methode.addItems([""] + ZAHLUNGSARTEN_GRUPPE)
+        permanent = QCheckBox("Permanent (nach Abrechnung leeren statt löschen)")
+        form.addRow("Name:", name)
+        form.addRow("Kunde (optional):", kunde)
+        form.addRow("Zahlungsmethode (optional):", methode)
+        form.addRow(permanent)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setEnabled(False)
+        name.textChanged.connect(lambda text: buttons.button(QDialogButtonBox.Save).setEnabled(bool(text.strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        fit_to_screen(dialog, 500, 300)
+        if dialog.exec() == QDialog.Accepted:
+            self._anlegen(name.text(), kunde.currentText(), methode.currentText(), permanent.isChecked())
+        dialog.deleteLater()
+
+    def _anlegen(self, name, kunde, methode, permanent):
+        if not _kv_darf(self.app, "akt_kv_gruppen"):
+            return
+        name = name.strip()
         if not name:
-            return QMessageBox.warning(self, "Fehler",
-                                       "Bitte Namen eingeben.")
-        SammelgruppenService().anlegen({"id": uuid.uuid4().hex, "name": name,
-                        **self._kundenoptionen().get(self.kunde_combo.currentText(),
-                            {"kunde": self.kunde_combo.currentText().strip(), "kundennr": ""}),
-                        "zahlungsmethode": self.methode_combo.currentText(),
+            return QMessageBox.warning(self, "Fehler", "Bitte Namen eingeben.")
+        gid = uuid.uuid4().hex
+        SammelgruppenService().anlegen({"id": gid, "name": name,
+                        **self._kundenoptionen().get(kunde, {"kunde": kunde.strip(), "kundennr": ""}),
+                        "zahlungsmethode": methode,
                         "items": [],
-                        "permanent": self.cb_permanent.isChecked(),
+                        "permanent": permanent,
                         "erstellt": datetime.now().strftime("%d.%m.%Y %H:%M"),
                         "status": "offen"})
-        self.e_name.clear()
-        self.cb_permanent.setChecked(False)
+        if self.gruppen_suche.text():
+            self.gruppen_suche.clear()
         self.refresh()
+        for i in range(self.tree.topLevelItemCount()):
+            zeile = self.tree.topLevelItem(i)
+            if zeile.data(0, Qt.UserRole) == gid:
+                self.tree.setCurrentItem(zeile)
+                break
 
     def _aendern(self):
+        if not _kv_darf(self.app, "akt_kv_gruppen"):
+            return
         gid = self._sel_id()
         if not gid:
             return
@@ -1204,12 +1573,16 @@ class SammelgruppenPanel(QWidget):
         self.refresh()
 
     def _abrechnen(self):
+        if not _kv_darf(self.app, "akt_kv_gruppen"):
+            return
         gid = self._sel_id()
         if gid and getattr(self.app, "kasse_tab", None):
             self.app.kasse_tab.gruppe_abrechnen(gid)
             self.refresh()
 
     def _loeschen(self):
+        if not _kv_darf(self.app, "akt_kv_gruppen"):
+            return
         gid = self._sel_id()
         if not gid:
             return
@@ -1239,6 +1612,8 @@ class KassenverwaltungTab(QWidget):
         super().__init__()
         self.app = app
         v = QVBoxLayout(self)
+        rand = v.contentsMargins()
+        v.setContentsMargins(0, rand.top(), 0, rand.bottom())  # Seiten besitzen ihre eigenen Raender.
         self.sub = QTabWidget()
         v.addWidget(self.sub)
         self.abschluss_panel = AbschlussPanel(app)
@@ -1258,6 +1633,14 @@ class KassenverwaltungTab(QWidget):
         self.sub.addTab(self.kassenbuch_panel, "Kassenbuch && Exporte")
         self.sub.addTab(_wrap(self.shortcuts_panel), "Shortcuts")  # NEU
         app.gruppen_tab = self.gruppen_panel  # Kompatibilität
+
+    def set_ribbon_aktiv(self, aktiv):
+        """Blendet lokale Dubletten aus, auch bei ausgelagerten Unterseiten."""
+        for panel in (self.abschluss_panel, self.gruppen_panel, self.terminals_panel,
+                      self.profile_panel, self.kassenbuch_panel, self.shortcuts_panel):
+            elemente = getattr(panel, "_band_eigene_elemente", getattr(panel, "_aktionen", ()))
+            for widget in elemente:
+                widget.setVisible(not aktiv)
 
     def refresh(self):
         self.abschluss_panel.refresh()

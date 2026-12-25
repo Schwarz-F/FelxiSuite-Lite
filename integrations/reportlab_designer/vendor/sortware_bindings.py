@@ -27,7 +27,7 @@ FIELD_GROUPS = [
         ("ort", "Ort"), ("email", "E-Mail"), ("telefon", "Telefon") ]},
     {"key": "beleg", "label": "Beleg", "fields": [
         ("titel", "Titel"), ("betreff", "Betreff (dynamisch)"), ("nummer", "Nummer"), ("nummer_label", "Nummernlabel"),
-        ("datum", "Datum"), ("bearbeiter", "Bearbeiter"), ("faellig", "Fällig am"),
+        ("datum", "Datum"), ("bearbeiter", "Issuer"), ("faellig", "Fällig am"),
         ("typ", "Dokumenttyp"), ("bestellnr", "Bestellnummer"),
         ("gesamt", "Gesamtsumme"), ("bemerkung", "Bemerkung"),
         ("intro_text", "Einleitung"), ("footer_notes", "Fußnotizen"),
@@ -103,7 +103,8 @@ def beispieldaten():
         "kunde": {"name": "Beispielkunde", "kundennr": "K-1001",
                   "adresse": "Kundenweg 9, 54321 Beispielstadt", "strasse": "Kundenweg 9",
                   "plz": "54321", "ort": "Beispielstadt", "email": "kunde@beispiel.invalid"},
-        "beleg": {"titel": "Rechnung", "nummer": "RE-2026-001", "datum": "18.10.2026",
+        "beleg": {"titel": "Rechnung", "nummer": "RE-2026-001",
+                  "nummer_label": "Rechnungs-Nr.", "datum": "18.10.2026",
                   "faellig": "01.11.2026", "typ": "Rechnung", "bestellnr": "A-2026-001",
                   "bearbeiter": "Mia Beispiel",
                   "leistungsdatum": "17.10.2026",
@@ -124,6 +125,14 @@ def beispieldaten():
     ctx["firma"]["logo_b64"] = _demo_logo_base64()
     ctx["images"] = {"zahlung.qr": _demo_girocode()}
     return ctx
+
+
+def abonnement_demo(context, dokumenttyp):
+    if str(dokumenttyp).strip().lower() not in ("abo", "abonnement"):
+        return
+    context["beleg"].update(typ="Abonnement", titel="Abonnement", nummer_label="Abo-Nr.")
+    context["custom"].update({"abo.intervall": "Monatlich", "abo.laufzeit": "12 Monate",
+                               "abo.abrechnung": "Zum Monatsbeginn"})
 
 
 from functools import lru_cache
@@ -317,7 +326,7 @@ def bild_quelle(ident, context):
     return ""
 
 
-def bind_spec(spec, context):
+def bind_spec(spec, context, *, format_erhalten=False):
     """Nichtdestruktive, rekursive Bindung für Text, Dekorationen und Tabellen.
 
     Systemfelder der Seitennummerierung {page}/{pages} bleiben erhalten.
@@ -325,16 +334,31 @@ def bind_spec(spec, context):
     ReportLab-Tabelle eine wiederholbare Positionstabelle mit Seitenumbruch.
     """
     try:
-        from .document_header import upgrade_header, CONTENT_KEYS, prepare_headers
+        from .document_header import (upgrade_header, CONTENT_KEYS, prepare_headers,
+                                      briefkopf_adresszeilen_binden,
+                                       beleginfos_in_dokument, leere_beleginfos_entfernen)
     except ImportError:
-        from document_header import upgrade_header, CONTENT_KEYS, prepare_headers
+        from document_header import (upgrade_header, CONTENT_KEYS, prepare_headers,
+                                     briefkopf_adresszeilen_binden,
+                                     beleginfos_in_dokument, leere_beleginfos_entfernen)
     spec = upgrade_header(spec)
     try:
         from .output_formats import apply_format
     except ImportError:
         from output_formats import apply_format
     record=(context.get('beleg') or {}).get('_word_record',context.get('beleg') or {})
-    spec=apply_format(spec,record.get('ausgabe') or {})
+    if spec.get('_sortware_reiseplanung_template'):
+        from pdfs.reisevergleich import reiseplanung_spec
+        from services.designer_merge import merge_document_layout
+        spec = merge_document_layout(spec, reiseplanung_spec(), reiseplanung_spec(record))
+        spec.pop('_sortware_reiseplanung_template', None)
+    output = record.get('ausgabe') or {}
+    # Document data belong to the template, even when a different output
+    # format supplies the letterhead. Legacy format copies are sanitized.
+    spec = beleginfos_in_dokument(spec)
+    if not format_erhalten:
+        spec = apply_format(spec, output)
+    briefkopf_adresszeilen_binden(spec, context)
     if spec.get("word_import"):
         try:
             from .word_bindings import binde_word_spec
@@ -344,9 +368,23 @@ def bind_spec(spec, context):
     else:
         result = copy.deepcopy(spec)
 
+    bindings = result.setdefault("_sortwareDocumentBindings", {})
+    def mark(node, slot, raw):
+        keys=list(dict.fromkeys(_PATTERN.findall(raw))) if isinstance(raw,str) else []
+        if keys and node.get("id"):
+            bindings.setdefault(node["id"], {})[slot] = keys
+
     def visit(nodes):
         for node in nodes:
             props = node.get("props") or {}
+            for key,val in props.items():
+                if key == "data" and isinstance(val,list):
+                    for ri,row in enumerate(val):
+                        if isinstance(row,list):
+                            for ci,cell in enumerate(row):
+                                mark(node,f"data:{ri}:{ci}",cell)
+                elif isinstance(val,str):
+                    mark(node,key,val)
             if node.get('type') == 'document_header':
                 record = (context.get('beleg') or {}).get('_word_record', context.get('beleg') or {})
                 props['_output'] = copy.deepcopy(record.get('ausgabe') or {})
@@ -390,10 +428,13 @@ def bind_spec(spec, context):
                     items = []
                 cols = _column_spec(props.get("sortwareColumns"), allow_custom=not bool(prefix))
                 rows = [[label for _, label in cols]]
-                for item in items[:_MAX_ROWS]:
+                for item_index,item in enumerate(items[:_MAX_ROWS]):
                     if not isinstance(item, dict):
                         continue
                     if prefix:
+                        if node.get("id"):
+                            for col,(key,_) in enumerate(cols):
+                                bindings.setdefault(node["id"],{})[f"data:{len(rows)}:{col}"]=["position."+key+":"+str(item_index)]
                         rows.append([bind_text("{{position." + key + "}}", context, row=item, xml=True)
                                      for key, _ in cols])
                     else:
@@ -427,4 +468,4 @@ def bind_spec(spec, context):
     visit(result.get("story") or [])
     for key in ("all", "first", "later"):
         visit((result.get("decorations") or {}).get(key) or [])
-    return prepare_headers(result)
+    return prepare_headers(leere_beleginfos_entfernen(result))

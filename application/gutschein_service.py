@@ -14,9 +14,22 @@ def _geld(wert):
         result = Decimal(str(wert))
     except (InvalidOperation, ValueError, TypeError):
         raise ValueError('Ungültiger Gutscheinbetrag') from None
-    if not result.is_finite() or result <= 0:
+    if not result.is_finite() or result <= 0 or result >= Decimal('1e14'):
         raise ValueError('Gutscheinbetrag muss positiv und endlich sein')
-    return result.quantize(_CENT, rounding=ROUND_HALF_UP)
+    gerundet = result.quantize(_CENT, rounding=ROUND_HALF_UP)
+    if gerundet <= 0 or result != gerundet:
+        raise ValueError('Gutscheinbetrag muss centgenau und mindestens 0,01 EUR sein')
+    return gerundet
+
+
+def _position_pruefen(item, betrag, verkauf):
+    # Historische reine Journalaufrufe ohne Positionsdaten bleiben lesbar.
+    # Reale Warenkorbzeilen dürfen jedoch niemals vom Journalbetrag abweichen.
+    if "menge" not in item and "preis" not in item:return
+    try:menge=Decimal(str(item.get("menge")));preis=Decimal(str(item.get("preis")))
+    except (InvalidOperation,TypeError,ValueError):raise ValueError("Ungültige Gutscheinposition") from None
+    if not preis.is_finite() or menge != 1 or preis != (betrag if verkauf else -betrag):
+        raise ValueError("Gutscheinposition stimmt nicht mit dem Gutscheinbetrag überein")
 
 
 class GutscheinService:
@@ -31,6 +44,7 @@ class GutscheinService:
             geaendert = False
             for item in items:
                 neu = item.get('gutschein_neu')
+                if neu and item.get('gutschein_einloesung'):raise ValueError('Gutscheinposition darf nur einen Vorgang enthalten')
                 if neu:
                     code = str(neu.get('code') or '').strip()
                     if not code:
@@ -39,6 +53,7 @@ class GutscheinService:
                            for g in alle):
                         raise ValueError('Gutscheincode ist bereits vorhanden')
                     wert = _geld(neu.get('wert'))
+                    _position_pruefen(item,wert,True)
                     alle.append({'code': code, 'wert': float(wert),
                                  'eingeloest': 0.0, 'status': 'aktiv',
                                  'verkauft_am': datum, 'beleg': beleg})
@@ -56,9 +71,10 @@ class GutscheinService:
                            for v in g.get('verlauf', [])):
                         raise ValueError('Gutschein wurde für diesen Beleg bereits eingelöst')
                     betrag = _geld(einl.get('betrag'))
+                    _position_pruefen(item,betrag,False)
                     wert = _geld(g.get('wert'))
                     verbraucht = Decimal(str(g.get('eingeloest') or 0))
-                    if not verbraucht.is_finite() or verbraucht < 0:
+                    if not verbraucht.is_finite() or verbraucht < 0 or verbraucht > wert or verbraucht != verbraucht.quantize(_CENT):
                         raise ValueError('Gutschein weist ungültigen Verbrauch auf')
                     if betrag > wert - verbraucht + Decimal('0.00001'):
                         raise ValueError('Gutscheinrestbetrag reicht nicht mehr aus')

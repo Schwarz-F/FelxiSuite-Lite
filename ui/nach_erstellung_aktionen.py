@@ -15,6 +15,7 @@ def auswahl_nach_erstellung(parent, dokumente, cfg, *, brief=False,
     selbst keine PDFs und verändert keine Datensätze.
     """
     from settings import load_settings
+    from core.mailentwurf import gemeinsamer_entwurf_aktiv, regeln_fuer
     settings = load_settings(include_secrets=False)
     ne = (cfg or {}).get('nach_erstellung') or {}
     if ne.get('ueberspringen', settings.get('nach_erstellung_ueberspringen', False)):
@@ -26,7 +27,7 @@ def auswahl_nach_erstellung(parent, dokumente, cfg, *, brief=False,
         'speichern': bool(ne.get('speichern', False)),
     }
     dlg = QDialog(parent)
-    dlg.setWindowTitle('Dokumente versenden / drucken / speichern')
+    dlg.setWindowTitle('Dokumente ausgeben')
     dlg.setModal(True)
     dlg.setMinimumWidth(530)
     layout = QVBoxLayout(dlg)
@@ -42,14 +43,22 @@ def auswahl_nach_erstellung(parent, dokumente, cfg, *, brief=False,
     content.setContentsMargins(0, 0, 0, 0)
     zeilen = []
     for d in dokumente:
-        content.addWidget(QLabel(f"{d.get('typ', '')} {d.get('rechnungsnummer', '')}:"))
+        typ = d.get("typ", "")
+        mail_nur_manuell = False
+        if gemeinsamer_entwurf_aktiv(typ):
+            regeln, _ = regeln_fuer(typ, firma=d.get("firma_snapshot"),
+                                    auftragsart=d.get("auftragsart") or "")
+            mail_nur_manuell = regeln["ausloeser"] == "manuell"
+        content.addWidget(QLabel(f"{typ} {d.get('rechnungsnummer', '')}:"))
         line = QHBoxLayout()
         cbs = {}
-        for key, label in (('email', 'E-Mail senden'),
+        for key, label in (('email', 'E-Mail-Entwurf'),
                            ('pdf', 'PDF öffnen'),
                            ('druck', 'Jetzt drucken'),
                            ('speichern', 'PDF speichern unter …')):
             if key == 'druck' and not (brief or alle_druckbar):
+                continue
+            if key == "email" and mail_nur_manuell:
                 continue
             cb = QCheckBox(label)
             cb.setChecked(start[key])

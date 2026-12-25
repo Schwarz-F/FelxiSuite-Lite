@@ -6,9 +6,12 @@ LAENDER = ["Deutschland", "Österreich", "Schweiz", "Niederlande",
            "Belgien", "Frankreich", "Polen", "Sonstiges"]
 
 
-def adresszeilen(name2, strasse, plz, ort, land):
-    plz_ort = " ".join(teil for teil in (plz, ort) if teil)
-    zeilen = [zeile for zeile in (name2, strasse, plz_ort) if zeile]
+def adresszeilen(name2, strasse, plz, ort, land, *, adresszusatz=""):
+    def clean(value):
+        return str(value or "").strip()
+    plz_ort = " ".join(teil for teil in map(clean, (plz, ort)) if teil)
+    zeilen = [zeile for zeile in map(clean, (name2, strasse, adresszusatz, plz_ort)) if zeile]
+    land = clean(land)
     if land and land != "Deutschland":
         zeilen.append(land)
     return zeilen
@@ -36,5 +39,14 @@ def adressfelder(zeilen, vorher):
         break
     if len(rest) >= 2 and not vorher.get("name2") and not (plz or ort):
         ort = rest.pop()
+    zusatz = str(vorher.get("adresszusatz") or "").strip()
+    adresszusatz = {}
+    strasse_alt = str(vorher.get("strasse") or "").strip()
+    if zusatz and len(rest) >= 2 and rest[-1] == zusatz:
+        adresszusatz["adresszusatz"] = rest.pop()
+    elif strasse_alt and len(rest) >= 2 and rest[-2] == strasse_alt and (plz or ort):
+        adresszusatz["adresszusatz"] = rest.pop()
+    elif zusatz and strasse_alt and rest and rest[-1] == strasse_alt and (plz or ort):
+        adresszusatz["adresszusatz"] = ""
     strasse = rest.pop() if rest else ""
-    return dict(name2=" ".join(rest), strasse=strasse, plz=plz, ort=ort, land=land)
+    return dict(name2=" ".join(rest), strasse=strasse, plz=plz, ort=ort, land=land, **adresszusatz)

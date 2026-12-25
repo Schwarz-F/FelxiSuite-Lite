@@ -125,7 +125,7 @@ def _engine(rec):
         from core.dokument_ausgabe_regeln import word_vorlage
         if rec.get('typ') == 'Bestellung' and rec.get('auftragsart'):
             from core.auftragstypen import auftragsart_cfg
-            if word_vorlage(auftragstyp_cfg(rec['auftragsart'])):
+            if word_vorlage(auftragsart_cfg(rec['auftragsart'])):
                 return 'word'
         elif word_vorlage(doktyp(rec.get('typ', ''))):
             return 'word'
@@ -225,6 +225,32 @@ class PdfService:
         return path
 
     def build_record_pdf(self, rec, path, *, vorhandenes_docx=None):
+        """Reguläre Dokumente erst nach vollständiger Ausgabe veröffentlichen."""
+        from core.dokument_ausgabe_regeln import original_pdf_erlaubt
+        if not original_pdf_erlaubt(rec):
+            # Kassen-/Bon-Ausgabe bleibt in ihrem eigenen unveränderten Weg.
+            return self._build_record_pdf_in_place(rec,path,vorhandenes_docx=vorhandenes_docx)
+        from pathlib import Path
+        import tempfile
+        dest=Path(path)
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        fd,temp=tempfile.mkstemp(prefix=".sortware-pdf-",suffix=".pdf",dir=dest.parent)
+        os.close(fd)
+        temp=Path(temp)
+        alter_docx=self._letztes_docx
+        try:
+            self._build_record_pdf_in_place(rec,temp if isinstance(path,os.PathLike) else str(temp),
+                                            vorhandenes_docx=vorhandenes_docx)
+            if not temp.is_file() or temp.stat().st_size==0:
+                raise RuntimeError("Die PDF-Erstellung hat keine Datei geliefert.")
+            os.replace(temp,dest)
+        except BaseException:
+            self._letztes_docx=alter_docx
+            raise
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _build_record_pdf_in_place(self, rec, path, *, vorhandenes_docx=None):
         """Beleg-PDF über die Engine des Dokumenttyps.
 
         'word' (Standard): DOCX erzeugen (documents.dispatcher —
@@ -242,6 +268,10 @@ class PdfService:
         im_hintergrund_mit_fortschritt (QThread, Niedrig-Priorität,
         Fortschrittsdialog erst nach 450 ms) — die Oberfläche bleibt
         beim Konvertieren flüssig."""
+        from core.sammelrechnung import ist_sammelbeleg
+        if ist_sammelbeleg(rec):
+            from services.sammeluebersicht_pdf import render
+            return render(rec,path)
         if _engine(rec) == "reportlab":
             from documents.dispatcher import reportlab_fuer
             try:
@@ -249,11 +279,8 @@ class PdfService:
                 # ORIGINAL-PDFs nicht in ein anderes JSON-Layout umwandeln.
                 # Alle Kassen-/TSE-Wege bleiben unverändert und dürfen
                 # diesen unabhängigen Dokumentmodus nicht betreten.
-                typ = str(rec.get('typ') or '').casefold()
-                original_erlaubt = not (typ.startswith(('kasse', 'tse'))
-                    or typ in ('z-bon', 'z-bericht', 'kassenabschluss',
-                               'kassenstorno', 'kassenrechnung')
-                    or rec.get('kasse'))
+                from core.dokument_ausgabe_regeln import original_pdf_erlaubt
+                original_erlaubt = original_pdf_erlaubt(rec)
                 raw_original = None
                 if original_erlaubt:
                     from integrations.reportlab_designer.native_pdf_session import record_pdf
@@ -359,9 +386,41 @@ class PdfService:
         """Expliziter Export darf im Gegensatz zur Vorschau ein Angebot ausgeben."""
         from core import reisevertrag
         if reisevertrag.aktiv(rec):
+            # Ein fehlgeschlagener Dateiexport darf keine neue, akzeptierbare
+            # Reisefassung hinterlassen. SQLite und die Veröffentlichung nach
+            # Möglichkeit gemeinsam zurückrollen; bestehendes PDF sichern.
             from pathlib import Path
-            angebot = reisevertrag.bereitstellen(rec)
-            Path(path).write_bytes(reisevertrag.angebot_pdf_bytes(angebot))
+            from core import storage
+            import shutil,tempfile
+            dest=Path(path)
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            fd,temp=tempfile.mkstemp(prefix=".sortware-reise-",suffix=".pdf",dir=dest.parent)
+            os.close(fd)
+            temp=Path(temp);backup=None;published=False
+            try:
+                if dest.exists():
+                    fd,name=tempfile.mkstemp(prefix=".sortware-alt-",suffix=".pdf",dir=dest.parent)
+                    os.close(fd);backup=Path(name)
+                    shutil.copyfile(dest,backup)
+                with storage.transaction():
+                    angebot=reisevertrag.bereitstellen(rec)
+                    temp.write_bytes(reisevertrag.angebot_pdf_bytes(angebot))
+                    if temp.stat().st_size==0:
+                        raise RuntimeError("Die Reisefassung konnte nicht geschrieben werden.")
+                    os.replace(temp,dest);published=True
+            except BaseException:
+                if published:
+                    if backup is not None:
+                        # Sollte Windows die Wiederherstellung blockieren,
+                        # die Sicherungsdatei niemals im finally vernichten.
+                        sicherung=backup;backup=None
+                        os.replace(sicherung,dest)
+                    else:
+                        dest.unlink(missing_ok=True)
+                raise
+            finally:
+                temp.unlink(missing_ok=True)
+                if backup is not None:backup.unlink(missing_ok=True)
             return
         self.build_record_pdf(rec, path)
 

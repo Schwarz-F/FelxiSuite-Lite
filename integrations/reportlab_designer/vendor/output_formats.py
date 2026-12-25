@@ -5,21 +5,76 @@ import math
 import re
 try:
     from .sortware_library import Bibliothek, VorlagenFehler, blank_spec, _lock
-    from .document_header import DEFAULTS, DEFAULT_DETAILS_TEXT, LEGACY_DETAILS_TEXT
+    from .document_header import DEFAULTS, CONTENT_KEYS, _info_lines, _info_var
 except ImportError:
     from sortware_library import Bibliothek, VorlagenFehler, blank_spec, _lock
-    from document_header import DEFAULTS, DEFAULT_DETAILS_TEXT, LEGACY_DETAILS_TEXT
+    from document_header import DEFAULTS, CONTENT_KEYS, _info_lines, _info_var
 
 
 def format_spec(name='Neuer Ausgabetyp', *, art='digital', umschlag='din-lang'):
     spec=blank_spec(name)
     spec['output_format']={'art':art, 'umschlag':umschlag, 'brief_form':'B', 'positions':{},'styles':{}}
     spec['decorations']['all']=[{'id':'output_header','type':'document_header',
-        'props':deepcopy(DEFAULTS),'children':[]}]
+        'props':{k: deepcopy(v) for k, v in DEFAULTS.items() if k != 'details_text'},'children':[]}]
     return spec
 
 
+_FORMAT_TOKEN = re.compile(r"\{\{\s*([#/]?)\s*([\w.]+)\s*\}\}")
+_FORMAT_BLOCK = re.compile(r"\{\{\s*#\s*([\w.]+)\s*\}\}[\s\S]*?\{\{\s*/\s*\1\s*\}\}")
+
+
+def _beleg_variable(key):
+    return bool(_info_var(key) or key.lower().startswith(("beleg.", "position.", "item."))
+                or key.lower() in {"titel", "typ", "betreff", "bemerkung", "zahlung_zeilen",
+                                   "summe_brutto", "summe_netto", "zahlbetrag"})
+
+
+def _ohne_belegvariablen(value):
+    """Preserve branding; remove whole labels that only describe a document field."""
+    if not isinstance(value, str) or not any(_beleg_variable(key) for _, key in _FORMAT_TOKEN.findall(value)):
+        return value
+    lines = []
+    for line in _info_lines(value):
+        keys = [key for _, key in _FORMAT_TOKEN.findall(line)]
+        if keys and all(_beleg_variable(key) for key in keys):
+            continue
+        line = _FORMAT_BLOCK.sub(lambda m: "" if _beleg_variable(m[1]) else m[0], line)
+        line = _FORMAT_TOKEN.sub(lambda m: "" if _beleg_variable(m[2]) else m[0], line)
+        line = line.strip(" \t·|–")
+        if line:
+            lines.append(line)
+    return "<br/>".join(lines)
+
+
+def _format_ohne_belegdaten(spec):
+    result = deepcopy(spec)
+    has_note = False
+
+    def visit(nodes):
+        nonlocal has_note
+        for node in nodes:
+            props = node.get('props') or {}
+            for key in (*CONTENT_KEYS, 'text', 'title', 'subtitle', 'caption'):
+                if key in props:
+                    props[key] = _ohne_belegvariablen(props[key])
+            if node.get('type') == 'document_header':
+                if props.get('details_text'):
+                    has_note = True
+                else:
+                    props.pop('details_text', None)
+            visit(node.get('children') or [])
+    for nodes in (result.get('decorations') or {}).values():
+        visit(nodes)
+    config = result.get("output_format") or {}
+    if not has_note:
+        for key in ("positions", "styles"):
+            if isinstance(config.get(key), dict):
+                config[key].pop("details_text", None)
+    return result
+
+
 def validate_format(spec):
+    spec = _format_ohne_belegdaten(spec)
     config=spec.get('output_format')
     if not isinstance(config,dict) or config.get('art') not in ('digital','brief'):
         raise VorlagenFehler('Bitte einen digitalen Ausgabetyp oder einen Brief wählen.')
@@ -94,17 +149,8 @@ class Ausgabetypen(Bibliothek):
     def _defaults(self):
         entries = [(self._read_builtin(meta), meta) for meta in self.liste(include_archived=True)]
         keys = {key for key, _ in entries}
-        # Unveränderte mitgelieferte Kopfzeilen erhalten eine neue Revision.
-        # Individuelle Änderungen und gebundene Beleg-Snapshots bleiben unangetastet.
-        for key, meta in entries:
-            if not key or meta.get('archiviert') or meta['revision'] != 1:
-                continue
-            spec = self.hole(meta['id'])['spec']
-            header = next((node for node in spec['decorations']['all']
-                           if node.get('id') == 'output_header'), None)
-            if header and header['props'].get('details_text') == LEGACY_DETAILS_TEXT:
-                header['props']['details_text'] = DEFAULT_DETAILS_TEXT
-                self.speichern(meta['id'], spec, erwartet=1)
+        # Older revisions stay available in the catalog. At read/render time
+        # validate_format strips document data without revising custom layouts.
         defaults=[('digital','Digital','digital','din-lang'),
                   ('brief-din-lang','Brief (DIN lang (Fenster links))','brief','din-lang'),
                   ('brief-c6-5','Brief (C6/5 (Fenster oben))','brief','c6-5'),

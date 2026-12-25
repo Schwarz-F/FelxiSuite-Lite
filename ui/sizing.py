@@ -149,7 +149,8 @@ def enable_high_dpi():
 _ICON_CACHE = None
 
 
-def compact_display(widget, width=None, *, breakpoint=1400):
+def compact_display(widget, width=None, *, breakpoint=1400,
+                    min_width=1400, min_screen_height=850, min_window_height=760):
     """Qt uses logical pixels: 1920x1080 at 150% is only 1280x720.
 
     Both the actual content width and the available screen height matter.
@@ -159,9 +160,9 @@ def compact_display(widget, width=None, *, breakpoint=1400):
     screen = widget.screen() or QGuiApplication.primaryScreen()
     area = screen.availableGeometry() if screen else None
     window = widget.window()
-    return (width < max(1400, breakpoint)
-            or (area is not None and area.height() < 850)
-            or (window.isVisible() and window.height() < 760))
+    return (width < max(min_width, breakpoint)
+            or (area is not None and area.height() < min_screen_height)
+            or (window.isVisible() and window.height() < min_window_height))
 
 
 def app_icon():

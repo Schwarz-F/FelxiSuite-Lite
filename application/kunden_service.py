@@ -27,6 +27,20 @@ class KundenService:
         if not kunde["name"]:
             raise ValueError("Bitte Empfänger-Namen eingeben.")
         with storage.transaction():
+            aktuell = None
+            if original_nummer:
+                vorher, aktuell = self.repository.hole(original_nummer)
+                if vorher is None:
+                    raise DatensatzKonflikt("Der ursprüngliche Kunde existiert nicht mehr.")
+                if erwartet is not None and erwartet != aktuell:
+                    raise DatensatzKonflikt("Der Kunde wurde in einem anderen Fenster geändert. Bitte neu laden.")
+                # Teilupdates (z.B. Import) müssen vor der Namensprüfung
+                # die tatsächliche, bestehende Firmenzuordnung übernehmen.
+                kunde = {**vorher, **kunde}
+                if vorher.get("id"):
+                    kunde["id"] = vorher["id"]
+                if not kunde.get("kundennr"):
+                    kunde["kundennr"] = original_nummer
             gleiche = getattr(self.repository, 'gleicher_name', None)
             alle = None if callable(gleiche) else self.repository.alle()
             kandidaten = gleiche(kunde['name']) if callable(gleiche) else alle
@@ -36,14 +50,6 @@ class KundenService:
                    for x in kandidaten):
                 raise ValueError("Ein anderer Kunde mit diesem Namen ist bereits gespeichert.")
             if original_nummer:
-                vorher, aktuell = self.repository.hole(original_nummer)
-                if vorher is None:
-                    raise DatensatzKonflikt("Der ursprüngliche Kunde existiert nicht mehr.")
-                if erwartet is not None and erwartet != aktuell:
-                    raise DatensatzKonflikt("Der Kunde wurde in einem anderen Fenster geändert. Bitte neu laden.")
-                kunde = {**vorher, **kunde}
-                if not kunde.get("kundennr"):
-                    kunde["kundennr"] = original_nummer
                 self.repository.aendern(original_nummer, kunde, aktuell)
             else:
                 if not kunde.get("kundennr"):

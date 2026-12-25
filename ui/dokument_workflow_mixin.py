@@ -14,6 +14,9 @@ class DokumentWorkflowMixin:
         """Speicherfehler sichtbar machen statt sie im Qt-Slot zu verlieren."""
         if getattr(self, "_speichern_laeuft", False):
             return
+        from ui.designer_host_security import validate_editor_write
+        if not validate_editor_write(self):
+            return
         self._speichern_laeuft = True
         self.btn_ok.setEnabled(False)
         try:
@@ -39,6 +42,13 @@ class DokumentWorkflowMixin:
 
 
     def _speichern(self):
+        if getattr(self, "_vertragsmodus", False):
+            if self._reisevertragsmodus:
+                return self._reisevertrag_oeffnen()
+            if self._vertragsentwurf_speichern():
+                return self.accept()
+            return
+        vertragsfolge = getattr(self, "_vertrags_folge", None)
         from ui.positions_dates import invalid_rows
         invalid = invalid_rows(self)
         if invalid:
@@ -120,9 +130,16 @@ class DokumentWorkflowMixin:
                     and not 0 < wert <= 100:
                 return QMessageBox.information(self, "Rabatt",
                                                "1–100 % erlaubt.")
-            if self.rabatt_einheit.currentText() == "EUR" and wert <= 0:
+            from math import isfinite
+            if self.rabatt_einheit.currentText() != "%" and (not isfinite(wert) or wert <= 0):
                 return QMessageBox.information(
                     self, "Rabatt", "Der Rabattbetrag muss > 0 sein.")
+            from core.berechnung import nachlass_betrag, brutto_summe
+            try:
+                nachlass_betrag(brutto_summe([it for it in self.items if not str(it.get("name", "")).startswith("Rabatt")]),
+                                wert,self.rabatt_einheit.currentText())
+            except ValueError as exc:
+                return QMessageBox.information(self,"Rabatt",str(exc))
             self._rabatt_sync()      # Rabattzeile final einrechnen
         if self.typ == "Bestellung":
             return self._speichern_bestellung()
@@ -163,19 +180,41 @@ class DokumentWorkflowMixin:
         if nachweis:
             from core.doktypen import load_doktypen
             typen = load_doktypen()
-            if aenderungstyp not in typen or not typen[aenderungstyp].get("aktiv", True) or aenderungstyp in ("Bestellung", "Storno", "Abbruch"):
+            ziel_cfg = typen.get(aenderungstyp)
+            if (not ziel_cfg or not ziel_cfg.get("aktiv", True)
+                    or ziel_cfg.get("art") == "vertrag"
+                    or aenderungstyp in ("Bestellung", "Storno", "Abbruch")):
                 return QMessageBox.warning(self, "Änderungsdokument", "Bitte in Dokumente & Vorlagen einen aktiven Änderungsdokumenttyp mit Vorlage wählen.")
 
         nummer = self.e_nummer.text().strip()
+        eigener_entwurf_fertig = bool(
+            entwurf_bearbeiten and not ist_entwurf and self.typ != "Reiseplanung"
+            and self.cfg.get("status_neu", "ausgestellt") != "entwurf")
+        if eigener_entwurf_fertig and nummer.endswith("-ENTWURF"):
+            basisnummer = nummer.removesuffix("-ENTWURF")
+            if not basisnummer or any(
+                    x.get("id") != original.get("id") and x.get("rechnungsnummer") == basisnummer
+                    for x in self.app.belege_records):
+                return QMessageBox.warning(self, "Belegnummer",
+                                           "Bitte eine freie Belegnummer für die Ausgabe eingeben.")
+            nummer = basisnummer
         if ist_entwurf and not nummer.endswith("-ENTWURF"):
             nummer += "-ENTWURF"
-        rec = self._build_record(self.typ, nummer, zahlung)
+        try:
+            rec = self._build_record(self.typ, nummer, zahlung)
+        except ValueError as exc:
+            if not (vertragsfolge or (original or {}).get("vertragsbezug")):
+                raise
+            return QMessageBox.warning(self, "Vertragsbezug", str(exc))
         if original and not mit_storno:
             # Identität, Zahlungen, Mahnungen und Verknüpfungen bleiben bestehen.
             rec = {**original, **rec}
             for key in ("id", "rechnungsnummer", "datum", "uhrzeit", "faellig", "bezahlter_betrag", "mahnungen", "mahnstufe", "beleg_richtung", "buchungsart"):
-                if key in original:
+                if (key in original and not (eigener_entwurf_fertig and key == "rechnungsnummer")
+                        and not (entwurf_bearbeiten and key == "faellig")):
                     rec[key] = deepcopy(original[key])
+            if eigener_entwurf_fertig:
+                rec.pop("entwurf", None)
             # Mahngebühren sind eigenständige Mahnkosten und dürfen nicht
             # erneut in den Betrag der ursprünglichen Rechnung einfließen.
             if original.get("status") in ("bezahlt", "teilweise", "ausstehend", "zu bezahlen"):
@@ -196,6 +235,15 @@ class DokumentWorkflowMixin:
             from core.reise_status import reiseentwurf_fertigstellen
             reiseentwurf_fertigstellen(
                 rec, self.app.belege_records, self.cfg.get("status_neu", "ausgestellt"))
+        if original and not mit_storno:
+            alt = str(original.get("rechnungsnummer") or "").strip()
+            neu = str(rec.get("rechnungsnummer") or "").strip()
+            if alt != neu and QMessageBox.question(
+                    self, "Dokumentnummer ändern",
+                    f"Die Dokumentnummer ändert sich von „{alt or 'ohne Nummer'}“ "
+                    f"zu „{neu or 'ohne Nummer'}“. Unter der neuen Nummer speichern?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
         # Bestehende Zuordnungen beim Bearbeiten nicht verlieren
         for _k in ("rechnung_fuer", "reise_rueckmeldung"):
             if not rec.get(_k) and (self.rec or {}).get(_k):
@@ -286,7 +334,7 @@ class DokumentWorkflowMixin:
                                     f"ist fehlgeschlagen: {exc}")
         # Nach-Erstellung-Dialog auch für einfache Dokumente (E-Mail/
         # PDF/Druck/Etikett) — bei Entwürfen nicht.
-        if (not ist_entwurf and not self.cfg.get("bon_only")
+        if (not getattr(self, "_reiseplanungs_host", None) and not ist_entwurf and not self.cfg.get("bon_only")
                 and not (self.typ == 'Rechnung' and ist_eingang(rec))):
             try:
                 self._nach_erstellung_dialog([rec])
@@ -332,9 +380,14 @@ class DokumentWorkflowMixin:
         if self.rec and self.rec in self.app.belege_records:
             batch.entfernen(self.rec)
 
-        best = self._build_record(
-            "Bestellung", nummer, zahlung,
-            status_override="offen" if vollstaendig else "entwurf")
+        try:
+            best = self._build_record(
+                "Bestellung", nummer, zahlung,
+                status_override="offen" if vollstaendig else "entwurf")
+        except ValueError as exc:
+            if not (getattr(self, "_vertrags_folge", None) or (self.rec or {}).get("vertragsbezug")):
+                raise
+            return QMessageBox.warning(self, "Vertragsbezug", str(exc))
         best["bestellnr"] = nummer
         best["entwurf"] = not vollstaendig
         best["auftragsart"] = (self.auftragsart.currentText()
@@ -345,12 +398,13 @@ class DokumentWorkflowMixin:
             best["inhalt_art"] = self.leistung_art.currentText()
         best.pop("rechnung_fuer", None)
         if _art_wiederkehrend(best["auftragsart"]):
-            best["abo"] = {"intervall": self.abo_intervall.currentText(),
-                           "ende": self.e_abo_ende.text().strip() or None,
-                           "abrechnung_tag": (self.e_abo_tag.value()
-                               if self.e_abo_tag.value() > 0 else None),
-                           "letzte_rechnung": (datetime.now().strftime(
-                               "%d.%m.%Y") if vollstaendig else None)}
+            from application.abo_verwaltung import abo_plan_beim_speichern
+            best["abo"] = abo_plan_beim_speichern(self.rec, {
+                "intervall": self.abo_intervall.currentText(),
+                "ende": self.e_abo_ende.text().strip() or None,
+                "abrechnung_tag": (self.e_abo_tag.value()
+                    if self.e_abo_tag.value() > 0 else None),
+            }, vollstaendig=vollstaendig, heute=datetime.now().date())
         best["verlauf"] = list((self.rec or {}).get("verlauf", []))
         best["verlauf"].append({
             "zeit": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
@@ -364,7 +418,9 @@ class DokumentWorkflowMixin:
         # erfolgreichen Commit sichtbar, nicht schon während der Signierung.
         angebot_rec = batch.suchen(typ="Angebot", nummer=getattr(self, "_angebot_fuer", ""))
         if angebot_rec is not None:
-            batch.bearbeiten(angebot_rec)["bestellung_fuer"] = nummer
+            angenommen = batch.bearbeiten(angebot_rec)
+            angenommen["bestellung_fuer"] = nummer
+            angenommen["angebots_status"] = "angenommen"
 
         erzeugt = []
         if vollstaendig:
@@ -394,7 +450,7 @@ class DokumentWorkflowMixin:
                         f"{auto_typ} konnte nicht signiert werden: {exc}")
                 batch.hinzufuegen(doc)
                 batch.verlauf(nummer, f"{auto_typ} {doc['rechnungsnummer']} "
-                                    "automatisch erstellt")
+                                    "automatisch erstellt", bezug=best)
                 erzeugt.append(doc)
 
             # Auch Lieferschein/Leistungsnachweis werden vor der einen
@@ -412,7 +468,7 @@ class DokumentWorkflowMixin:
                 batch.hinzufuegen(aushang)
                 batch.verlauf(nummer,
                     f"{aushang['typ']} {aushang['rechnungsnummer']} "
-                    f"automatisch erstellt (Art: {art_wahl})")
+                    f"automatisch erstellt (Art: {art_wahl})", bezug=best)
 
         # Sämtliche Dokumente, der Auftragsverlauf und die Angebotsreferenz
         # werden einmalig als EIN Geschäftsfall gespeichert. Bei SQL-Fehlern
@@ -517,7 +573,7 @@ class DokumentWorkflowMixin:
                         f'fehlgeschlagen: {exc}')
             if cb_mail:
                 try:
-                    self.app._email_for_record(d)
+                    self.app._email_for_record(d, ausloeser="nach_erstellung")
                 except Exception as exc:
                     QMessageBox.warning(
                         self, "E-Mail",
@@ -568,7 +624,7 @@ class DokumentWorkflowMixin:
             batch.hinzufuegen(aushang)
             batch.verlauf(best.get('bestellnr') or best.get('rechnungsnummer'),
                          f"{aushang['typ']} {aushang['rechnungsnummer']} "
-                         f"automatisch erstellt (Art: {art_wahl})")
+                         f"automatisch erstellt (Art: {art_wahl})", bezug=best)
         if neu:
             batch.commit()
         return neu

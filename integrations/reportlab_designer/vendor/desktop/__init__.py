@@ -1,17 +1,15 @@
-"""Desktop-Shell des ReportLab Document Designers (PySide6).
+"""Historische Desktop-Ressourcen/Icons und Kompatibilitäts-Einstieg.
 
-Elektron-artige Bauweise: die vorhandene Weboberfläche läuft in einer
-Chromium-Ansicht (``QWebEngineView``), drumherum ein natives Python-Shell mit
-Menüleiste, Statusleiste, nativen Dateidialogen und Download-Verwaltung.
-
-Start: ``python -m desktop`` oder ``python -m desktop.main``.
+Der Start führt ausschließlich zum nativen Editor. Die Web-Shell wurde entfernt.
 """
-
 __all__ = ["main"]
 
 
 def main(argv=None) -> int:
-    """Anwendung starten (späte Importe halten die Paketimport billig)."""
-    from .main import main as _main
-
-    return _main(argv)
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[4]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from integrations.reportlab_designer.native.__main__ import main as native_main
+    return native_main(argv)

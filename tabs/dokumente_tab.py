@@ -113,13 +113,14 @@ def _designer_vorlage_pdf_erzeugen(auftrag, ziel):
     """
     from pathlib import Path
     from integrations.reportlab_designer.vendor.sortware_library import Bibliothek, spec_pruefen
-    from integrations.reportlab_designer.vendor.sortware_bindings import beispieldaten, bind_spec
+    from integrations.reportlab_designer.vendor.sortware_bindings import beispieldaten, bind_spec, abonnement_demo
     from integrations.reportlab_designer.vendor.app.spec import load_spec
     from integrations.reportlab_designer.vendor.app.render import render_pdf
 
     lib = Bibliothek(auftrag["bibliothek"])
     eintrag = lib.hole(auftrag["template_id"])
-    spec = eintrag["spec"]
+    from integrations.reportlab_designer.vendor.document_header import stock_bearbeiter_field, unedited_system_doc
+    spec = stock_bearbeiter_field(eintrag["spec"]) if unedited_system_doc(eintrag) else eintrag["spec"]
     demo = beispieldaten()
     typ = str(eintrag.get("meta", {}).get("dokumenttyp") or "").strip()
     if typ:
@@ -128,8 +129,20 @@ def _designer_vorlage_pdf_erzeugen(auftrag, ziel):
         demo["beleg"]["typ"] = titel
         # The designer previously always injected invoice demo fields, so a
         # letter/offer could appear headed 'Rechnung' in its live preview.
-        demo["beleg"]["nummer"] = PV_META.get(typ.lower(), ("Nr.", "X-000001"))[1]
-    bound = bind_spec(spec_pruefen(spec), demo)
+        demo["beleg"]["nummer_label"], demo["beleg"]["nummer"] = PV_META.get(
+            typ.lower(), ("Beleg-Nr.", "X-000001"))
+        abonnement_demo(demo, typ)
+    from integrations.reportlab_designer.contract_templates import DIENST, REISE
+    if typ in (DIENST, REISE):
+        from integrations.reportlab_designer.vendor import vertrags_demo
+        if typ == DIENST:
+            bound = vertrags_demo.ausgabe_spec(spec, vertrags_demo.beispielwerte(),
+                                              demo["firma"], empfaenger=demo["kunde"])
+        else:
+            bound = vertrags_demo.briefkopf_spec(spec_pruefen(spec), demo["firma"], demo["kunde"], {},
+                                                 custom=vertrags_demo.reise_beispielwerte())
+    else:
+        bound = bind_spec(spec_pruefen(spec), demo)
     target = Path(ziel)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(render_pdf(load_spec(bound)))
@@ -252,32 +265,17 @@ class DokumenttypenPanel(QWidget):
         v.addWidget(self.table, 1)
 
         # ---- Inline-Editor (unter der Tabelle, als Tabs gegliedert) ----
-        self.editor = QGroupBox("Neuer Dokumenttyp")
+        from ui.registry_form_layout import RegistryEditorInhalt, RegistryTabWidget
+        self.editor = RegistryEditorInhalt("Neuer Dokumenttyp")
         self.editor.setObjectName("registryEditorGroup")
-        self.editor.setStyleSheet("""
-            QGroupBox#registryEditorGroup {
-                border: 0px; background: transparent;
-                margin-top: 20px; padding: 0px;
-            }
-            QGroupBox#registryEditorGroup::title {
-                subcontrol-origin: margin; left: 0px;
-                padding: 0px; color: #6fbf92;
-            }
-            QGroupBox#registryEditorGroup QTableWidget::item:selected {
-                background: #217346; color: #ffffff;
-            }
-            QGroupBox#registryEditorGroup QPushButton:default {
-                background: #217346; color: #ffffff;
-            }
-        """)
         ev = QVBoxLayout(self.editor)
-        ev.setContentsMargins(10, 8, 10, 8)
-        self.editor_tabs = QTabWidget()
+        ev.setContentsMargins(0, 0, 0, 0)
+        self.editor_tabs = RegistryTabWidget()
         self.editor_tabs.setDocumentMode(False)
         self.editor_tabs.setStyleSheet(TAB_QSS)
         ev.addWidget(self.editor_tabs)
         from ui.formular_designer import FormularDesigner
-        self.formular_designer = FormularDesigner()
+        self.formular_designer = FormularDesigner(inline_formular=True)
         self.formular_designer.regelnGeaendert.connect(self._formular_vorlage_synchronisieren)
         self.editor_tabs.addTab(self.formular_designer, "Formular & Variablen")
         self.w_workflow = QWidget()
@@ -322,7 +320,8 @@ class DokumenttypenPanel(QWidget):
 
         # Eine einzige Vorlagenzuordnung im Tab Allgemein.
         self.ausgabe_art = QComboBox()
-        self.ausgabe_art.addItem("Dokument (PDF/Word und optional Bon)", "dokument")
+        self.ausgabe_art.addItem("Dokument und Bondruck", "dokument_bon")
+        self.ausgabe_art.addItem("Dokument ohne Bon", "dokument")
         self.ausgabe_art.addItem("Nur Bon (keine Dokumentvorlage)", "bon")
         form.addRow("Ausgabeformat:", self.ausgabe_art)
         self.ausgabe_art.currentIndexChanged.connect(self._bon_only_gewechselt)
@@ -341,9 +340,11 @@ class DokumenttypenPanel(QWidget):
         self.ausgabetyp_standard.currentIndexChanged.connect(self._typ_vorschau_laden)
         self.lbl_ausgabetyp = QLabel("Automatischer Ausgabetyp:")
         form.addRow(self.lbl_ausgabetyp, self.ausgabetyp_standard)
-        self.b_vorlage_design = QPushButton("Im Dokumentendesigner bearbeiten …")
-        self.b_vorlage_design.clicked.connect(self._vorlage_im_designer_bearbeiten)
-        form.addRow("", self.b_vorlage_design)
+        from ui.registry_form_layout import registry_symbolknopf
+        self.b_vorlage_design = registry_symbolknopf(
+            self.vorlagen_selector, "edit", "Im Dokumentendesigner bearbeiten",
+            self._vorlage_im_designer_bearbeiten)
+        self.vorlagen_selector.vorlagenaktion(self.b_vorlage_design)
         # Doppelklick-Ansicht je Typ: unabhängig von der Druck-Freigabe.
         self.vorschau_pdf = QCheckBox("PDF")
         self.vorschau_bon = QCheckBox("Bon")
@@ -358,9 +359,24 @@ class DokumenttypenPanel(QWidget):
         preview_row.addWidget(QLabel("Doppelklick:"))
         preview_row.addWidget(self.vorschau_standard)
         preview_row.addStretch()
-        form.addRow("Erlaubte Vorschauen:", preview_controls)
+        self.vorschau_controls = preview_controls
+        self.vorschau_label = QLabel("Erlaubte Vorschauen:")
+        form.addRow(self.vorschau_label, preview_controls)
         self.vorschau_pdf.toggled.connect(self._vorschau_optionen_ui)
         self.vorschau_bon.toggled.connect(self._vorschau_optionen_ui)
+        self.anbieterliste_allgemein = QComboBox(w_allg)
+        self.anbieterliste_allgemein.setAccessibleName("Anbieterliste")
+        self.anbieterliste_oeffnen = QPushButton("Liste bearbeiten", w_allg)
+        self.anbieterliste_oeffnen.setProperty("class", "secondary")
+        self.anbieterliste_oeffnen.clicked.connect(self._anbieterliste_oeffnen)
+        self.anbieterliste_zeile = QWidget(w_allg)
+        anbieterzeile = QHBoxLayout(self.anbieterliste_zeile)
+        anbieterzeile.setContentsMargins(0, 0, 0, 0)
+        anbieterzeile.addWidget(self.anbieterliste_allgemein, 1)
+        anbieterzeile.addWidget(self.anbieterliste_oeffnen)
+        self.anbieterliste_form = form
+        form.addRow("Anbieterliste:", self.anbieterliste_zeile)
+        form.setRowVisible(self.anbieterliste_zeile, False)
         self.b_wordvariablen = QPushButton("Word-Platzhalter vorschlagen …")
         self.b_wordvariablen.setToolTip(
             "Unbekannte Platzhalter aus der gewählten Word-Vorlage zur Feldzuordnung vorschlagen.")
@@ -382,7 +398,8 @@ class DokumenttypenPanel(QWidget):
                 "border-color: #329768; color: white; }")
             return chip
         chips_widget, self.folge_chips = folgetypen_raster(
-            [n for n in sorted(load_doktypen()) if n != "Kassenbon"], _chip_fuer_folge)
+            [n for n, cfg in sorted(load_doktypen().items())
+             if n != "Kassenbon" and cfg.get("art") != "vertrag"], _chip_fuer_folge)
         self.workflow_form.addRow("Erstellbare Folgetypen:", chips_widget)
 
         self.editor_tabs.addTab(w_allg, "Allgemein")
@@ -436,8 +453,6 @@ class DokumenttypenPanel(QWidget):
                                    "(% / EUR, wie im POS)")
         fv.addRow(self.cb_rabatt)
 
-        self.cb_bon = QCheckBox("Bondruck (reduzierte Form) erlaubt")
-        self.cb_bon.setChecked(True)
         
 
         self.cb_storno = QCheckBox(
@@ -459,9 +474,9 @@ class DokumenttypenPanel(QWidget):
             "automatisch eine PDF; ein späterer manueller Export bleibt möglich.")
         self.workflow_form.addRow(self.cb_storno_pdf)
 
-        self.cb_storno_pflicht = QCheckBox(
-            "Vor dem Löschen muss der Beleg erst storniert werden "
-            "(aus = sofort löschen erlaubt)")
+        self.cb_storno_pflicht = QCheckBox("Stornierung vor dem Löschen verlangen")
+        self.cb_storno_pflicht.setToolTip(
+            "Ist die Option aus, darf der Beleg ohne vorherige Stornierung gelöscht werden.")
         self.cb_storno_pflicht.setChecked(True)
         self.workflow_form.addRow(self.cb_storno_pflicht)
 
@@ -469,6 +484,7 @@ class DokumenttypenPanel(QWidget):
         # den Auftragstab, das Dokumentfenster und alle Datenansichten.
         self.auftrag_folgen = QGroupBox("Unterdokumente bei Auftraegen")
         folgen_form = QFormLayout(self.auftrag_folgen)
+        folgen_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.auftrag_abbruch_folge = QComboBox()
         self.auftrag_abbruch_folge.addItem(
             "Ausgestellte Dokumente stornieren, Entwuerfe entfernen (Standard)", "stornieren")
@@ -487,6 +503,11 @@ class DokumenttypenPanel(QWidget):
         self.auftrag_folgen.setToolTip(
             "Storno-, Abbruch- und Zahlungsnachweise werden niemals automatisch geloescht. "
             "Ausgestellte Unterdokumente bleiben standardmaessig erhalten.")
+        for combo in (self.auftrag_abbruch_folge, self.auftrag_loeschen_folge):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(16)
+            for i in range(combo.count()):
+                combo.setItemData(i, combo.itemText(i), Qt.ToolTipRole)
         self.workflow_form.addRow(self.auftrag_folgen)
 
         self.beleg_richtung = QComboBox()
@@ -498,6 +519,8 @@ class DokumenttypenPanel(QWidget):
         self.cb_aenderungsdokument = QCheckBox("Bei Bearbeiten Änderungsdokument erstellen")
         self.workflow_form.addRow(self.cb_aenderungsdokument)
         self.aenderungs_typ = QComboBox()
+        self.aenderungs_typ.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.aenderungs_typ.setMinimumContentsLength(15)
         self.workflow_form.addRow("Änderungsdokument (Typ / dessen Vorlage):", self.aenderungs_typ)
         self.cb_aenderungsdokument.toggled.connect(self.aenderungs_typ.setEnabled)
 
@@ -512,7 +535,7 @@ class DokumenttypenPanel(QWidget):
         self.editor_tabs.addTab(self.w_workflow, "Workflow")
 
         # ===== Nach-Erstellung (dieser Dokumenttyp) =====
-        ne = QGroupBox("Nach dem Erstellen (dieser Dokumenttyp)")
+        ne = QWidget()
         nv = QFormLayout(ne)
         nv.setHorizontalSpacing(14)
         nv.setVerticalSpacing(8)
@@ -524,21 +547,17 @@ class DokumenttypenPanel(QWidget):
             "vorbelegt ist. 'Brief ohne Fenster' bietet das Adressetikett "
             "an (kein Brief-Fensterdruck).")
         nv.addRow("Ausgabe vorbelegen:", self.ne_ausgabe)
-        self.ne_email = QCheckBox("Nach-Erstellung-Dialog: 'E-Mail "
-                                  "senden' vorselektieren")
+        nv.addRow(QLabel("Vorauswahl im Abschlussdialog"))
+        self.ne_email = QCheckBox("E-Mail senden")
         self.ne_email.setChecked(True)
         nv.addRow(self.ne_email)
-        self.ne_pdf = QCheckBox("Nach-Erstellung-Dialog: 'PDF öffnen' "
-                                "vorselektieren")
+        self.ne_pdf = QCheckBox("PDF öffnen")
         nv.addRow(self.ne_pdf)
-        self.ne_speichern = QCheckBox("Nach-Erstellung-Dialog: 'PDF speichern unter' "
-                                      "vorselektieren")
+        self.ne_speichern = QCheckBox("PDF speichern unter")
         nv.addRow(self.ne_speichern)
-        self.ne_druck = QCheckBox("Nach-Erstellung-Dialog: 'Jetzt "
-                                  "drucken' vorselektieren")
+        self.ne_druck = QCheckBox("Jetzt drucken")
         nv.addRow(self.ne_druck)
-        self.ne_skip = QCheckBox("Nach-Erstellung-Dialog überspringen "
-                                 "(nichts tun)")
+        self.ne_skip = QCheckBox("Abschlussdialog überspringen")
         nv.addRow(self.ne_skip)
         self.nach_erstellung_tab = ne
         self.editor_tabs.addTab(ne, "Nach-Erstellung")
@@ -560,8 +579,8 @@ class DokumenttypenPanel(QWidget):
             w_bon = QWidget()
             fb = QVBoxLayout(w_bon)
             fb.setContentsMargins(0, 4, 0, 0)
-            fb.addWidget(self.cb_bon)
             fb.addWidget(self.bon_designer)
+            self.bon_tab = w_bon
             self.editor_tabs.addTab(w_bon, "Bon-Druck")
         except Exception as exc:      # Qt-Extras fehlen (Tests): ohne Bon
             self.bon_designer = None
@@ -587,14 +606,20 @@ class DokumenttypenPanel(QWidget):
         btns.addWidget(b_close)
         btns.addWidget(b_del)
         btns.addWidget(b_save)
-        ev.addLayout(btns)
 
         from ui.typ_email_editor import TypEmailEditor
-        self.email_editor = TypEmailEditor()
-        self.editor_tabs.addTab(self.email_editor, "E-Mail-Vorlage")
+        self.email_editor = TypEmailEditor(kompakt=True)
+        self.editor_tabs.addTab(self.email_editor, "E-Mail & Rückmeldungen")
+        from ui.reise_anbieterlisten_editor import ReiseAnbieterlistenEditor
+        self.anbieterlisten_editor = ReiseAnbieterlistenEditor()
+        listen_index = self.editor_tabs.addTab(self.anbieterlisten_editor, "Listen")
+        self.editor_tabs.setTabVisible(listen_index, False)
+        self.editor_tabs.currentChanged.connect(self._anbieterlisten_aktualisieren)
+        self.anbieterliste_allgemein.currentTextChanged.connect(self._anbieterliste_fokus)
+        self.anbieterlisten_editor.liste.currentTextChanged.connect(self._anbieterliste_spiegeln)
         tab_reihenfolge(self.editor_tabs, ["Allgemein", "Formular & Variablen",
-            "Workflow", "Verhalten", "Nach-Erstellung",
-            "E-Mail-Vorlage", "Bon-Druck"])
+            "Listen", "Workflow", "Verhalten", "Nach-Erstellung",
+            "E-Mail & Rückmeldungen", "Bon-Druck"])
         kompakte_formulare(self.editor_tabs)
         from ui.pdf_render import PdfPreviewWidget
         self._typ_preview = QWidget()
@@ -610,7 +635,7 @@ class DokumenttypenPanel(QWidget):
         self._bon_preview_scroll.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
         self._bon_preview_image = QLabel()
         self._bon_preview_image.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
-        self._bon_preview_image.setStyleSheet("background: #303030; padding: 8px;")
+        self._bon_preview_image.setStyleSheet("background: palette(base); padding: 8px;")
         self._bon_preview_scroll.setWidget(self._bon_preview_image)
         self._bon_preview_box = QWidget()
         bon_preview_layout = QVBoxLayout(self._bon_preview_box)
@@ -627,11 +652,15 @@ class DokumenttypenPanel(QWidget):
         self._vorschau_stack.addWidget(self._bon_preview_box)
         preview_layout.addWidget(self._vorschau_stack, 1)
         self._typ_preview.hide()
-        self.preview_toggle = QPushButton("Vorschau in eigenem Fenster öffnen")
+        self.preview_toggle = QPushButton("Vorschau öffnen")
+        self.preview_toggle.setProperty("class", "secondary")
+        self.preview_toggle.setToolTip("Vorschau in eigenem Fenster öffnen")
         self.preview_toggle.clicked.connect(self._vorschau_popup_oeffnen)
         btns.insertWidget(0, self.preview_toggle)
         self._editor_dialog = editor_dialog_einsetzen(
-            self, self.editor, self.editor_tabs, preview=self._typ_preview)
+            self, self.editor, self.editor_tabs, preview=self._typ_preview, aktionen=btns,
+            feste_register=True)
+        self._editor_dialog.platzGeaendert.connect(self._vorschau_layout_aktualisieren)
         self.editor_tabs.currentChanged.connect(self._vorschau_layout_aktualisieren)
         self.word_layout.currentIndexChanged.connect(self._typ_vorschau_laden)
         self.pdf_engine.currentIndexChanged.connect(self._typ_vorschau_laden)
@@ -707,7 +736,8 @@ class DokumenttypenPanel(QWidget):
             except (OSError, ValueError) as exc:
                 QMessageBox.warning(self, "Alte Word-Vorlage", str(exc))
         self._edit_name = name
-        self.email_editor.laden(name)
+        self._anbieterlisten_setzen(name, cfg)
+        self.email_editor.laden(name, cfg=cfg)
         self.email_editor.rechnungsanlage_laden(cfg)
         self.email_editor.rueckmeldung_laden(cfg)
         self.formular_designer.set_typ_name(name)
@@ -743,8 +773,8 @@ class DokumenttypenPanel(QWidget):
         self.cb_betrag.setChecked(cfg.get("zaehlt_betrag", True))
         self.cb_bezahlt.setChecked(cfg.get("gilt_als_bezahlt", False))
         self.cb_rabatt.setChecked(cfg.get("rabatt_erlaubt", False))
-        self.cb_bon.setChecked(cfg.get("bon_druck", True))
-        self.ausgabe_art.setCurrentIndex(1 if cfg.get("bon_only", False) else 0)
+        modus = "bon" if cfg.get("bon_only") else ("dokument_bon" if cfg.get("bon_druck", True) else "dokument")
+        self.ausgabe_art.setCurrentIndex(self.ausgabe_art.findData(modus))
         self._bon_only_gewechselt()
         self.cb_ocr_anhaenge.setChecked(bool(cfg.get("ocr_anhaenge", False)))
         self.cb_storno.setChecked(cfg.get("stornierbar", False))
@@ -764,11 +794,14 @@ class DokumenttypenPanel(QWidget):
         self._ausgabetypen_befuellen(cfg.get("ausgabetyp_standard"))
         from core.beleg_vorschau_optionen import vorschau_optionen
         opts = vorschau_optionen({"typ": name}, cfg)
-        self.vorschau_pdf.setChecked(opts["pdf"])
-        self.vorschau_bon.setChecked(opts["bon"])
+        with QSignalBlocker(self.vorschau_pdf), QSignalBlocker(self.vorschau_bon):
+            self.vorschau_pdf.setChecked(bool(cfg.get("vorschau_pdf", True)))
+            self.vorschau_bon.setChecked(bool(cfg.get("vorschau_bon", True)))
+            if not (self.vorschau_pdf.isChecked() or self.vorschau_bon.isChecked()):
+                self.vorschau_pdf.setChecked(True)
         self._vorschau_optionen_ui()
         self.vorschau_standard.setCurrentIndex(max(0,
-            self.vorschau_standard.findData(opts["standard"])))
+            self.vorschau_standard.findData(cfg.get("vorschau_standard") or opts["standard"])))
         # Nach-Erstellung-Optionen dieses Typs
         from settings import load_settings
         global_options = load_settings(include_secrets=False)
@@ -797,7 +830,7 @@ class DokumenttypenPanel(QWidget):
         self._editor_dialog.setWindowTitle(self.editor.title())
         self.editor.show()
         self._vorschau_layout_aktualisieren()
-        QTimer.singleShot(0, self._editor_dialog._sortware_resize)
+        self._editor_dialog._sortware_resize()
         self._typ_vorschau_laden()
         self._editor_dialog.exec()
 
@@ -813,12 +846,18 @@ class DokumenttypenPanel(QWidget):
         self.b_wordvariablen.setVisible(not nur_bon and self.vorlagen_selector.auswahl()[1] == "word")
         self.reportlab_feldinfo.setVisible(not nur_bon and self.vorlagen_selector.auswahl()[1] == "reportlab")
         if hasattr(self, "nach_erstellung_tab"):
-            i = self.editor_tabs.indexOf(self.nach_erstellung_tab)
-            if i >= 0:
-                self.editor_tabs.setTabVisible(i, not nur_bon)
-        if nur_bon:
-            self.cb_bon.setChecked(True)
-        self.cb_bon.setEnabled(not nur_bon)
+            for i in range(self.editor_tabs.count()):
+                seite = self.editor_tabs.widget(i)
+                formular = seite.widget() if isinstance(seite, QScrollArea) else seite
+                if formular is self.nach_erstellung_tab:
+                    self.editor_tabs.setTabVisible(i, not nur_bon)
+                    break
+        selbst_bon = self.ausgabe_art.currentData() != "dokument"
+        if getattr(self, "bon_tab", None) is not None:
+            self.editor_tabs.setTabVisible(self.editor_tabs.indexOf(self.bon_tab), selbst_bon)
+        beide = selbst_bon and not nur_bon
+        self.vorschau_controls.setVisible(beide)
+        self.vorschau_label.setVisible(beide)
         # Auch das vorbelegte Ausgabeformat und die Word-Hilfen richten sich
         # nach der aktuellen Ausgabeart, nicht nur nach dem Engine-Wechsel.
         self._formular_vorlage_synchronisieren()
@@ -916,29 +955,63 @@ class DokumenttypenPanel(QWidget):
         self.vorlagen_selector.setzen(schluessel, engine)
         self._formular_vorlage_synchronisieren()
 
-    def _vorschau_layout_aktualisieren(self, *_):
-        """Rechts nur auf großen Displays und nur auf Allgemein/Bon-Druck.
+    def _anbieterlisten_setzen(self, name, cfg):
+        sichtbar = name == "Reiseplanung"
+        self.editor_tabs.setTabVisible(self.editor_tabs.indexOf(self.anbieterlisten_editor), sichtbar)
+        self.anbieterliste_form.setRowVisible(self.anbieterliste_zeile, sichtbar)
+        if sichtbar:
+            self.anbieterlisten_editor.laden(cfg)
+            self._anbieterliste_spiegeln()
 
-        Auf kleineren Displays bleibt der komplette Formularbereich erhalten;
-        die Vorschau ist dort per Button im eigenen Fenster zugänglich.
-        """
-        from PySide6.QtWidgets import QApplication
-        screen = self._editor_dialog.screen() or QApplication.primaryScreen()
-        available = screen.availableGeometry() if screen else None
-        gross = available is not None and available.width() >= 1450
+    def _anbieterliste_spiegeln(self, *_):
+        quelle = self.anbieterlisten_editor.liste
+        ziel = self.anbieterliste_allgemein
+        daten = [quelle.itemText(i) for i in range(quelle.count())]
+        with QSignalBlocker(ziel):
+            if daten != [ziel.itemText(i) for i in range(ziel.count())]:
+                ziel.clear()
+                ziel.addItems(daten)
+            ziel.setCurrentText(quelle.currentText())
+
+    def _anbieterliste_fokus(self, name):
+        if self._edit_name == "Reiseplanung":
+            self.anbieterlisten_editor.liste.setCurrentText(name)
+
+    def _anbieterliste_oeffnen(self):
+        if self._edit_name != "Reiseplanung":
+            return
+        self.editor_tabs.setCurrentWidget(self.anbieterlisten_editor)
+        self.anbieterlisten_editor.eintraege.setFocus()
+
+    def _anbieterlisten_aktualisieren(self, *_):
+        if self._edit_name != "Reiseplanung":
+            return
+        if self.editor_tabs.currentIndex() not in (
+                0, self.editor_tabs.indexOf(self.anbieterlisten_editor)):
+            return
+        try:
+            cfg = self.formular_designer.konfiguration()
+        except ValueError:
+            return  # Unvollständige Formularänderungen erst beim Speichern prüfen.
+        self.anbieterlisten_editor.gruppen_aktualisieren(cfg)
+        self._anbieterliste_spiegeln()
+
+    def _vorschau_layout_aktualisieren(self, *_):
+        """Gleicher Fensterrahmen; Vorschau folgt nur dem verfügbaren Platz."""
         register = self.editor_tabs.tabText(self.editor_tabs.currentIndex())
-        geeignet = (register == "Bon-Druck" or
-                    (register == "Allgemein" and self.ausgabe_art.currentData() != "bon"))
-        sichtbar = gross and geeignet
-        self._vorschau_stack.setCurrentWidget(
-            self._bon_preview_box if register == "Bon-Druck" else self._typ_pdf_box)
+        bon = register == "Bon-Druck"
+        geeignet = bon or (register != "Formular & Variablen"
+                            and self.ausgabe_art.currentData() != "bon")
+        sichtbar = geeignet and self._editor_dialog.width() >= 1050 and register in ("Allgemein", "Bon-Druck")
+        war_sichtbar = not self._typ_preview.isHidden()
+        vorher = self._vorschau_stack.currentWidget()
+        self._vorschau_stack.setCurrentWidget(self._bon_preview_box if bon else self._typ_pdf_box)
         self._typ_preview.setVisible(sichtbar)
-        self.preview_toggle.setVisible(geeignet and not gross)
-        if sichtbar and register == "Bon-Druck":
+        self.preview_toggle.setVisible(geeignet and not sichtbar)
+        if sichtbar and bon:
             self._bon_vorschau_aktualisieren()
-        elif sichtbar and register == "Allgemein":
+        elif sichtbar and (not war_sichtbar or vorher is not self._typ_pdf_box):
             self._typ_vorschau_laden()
-        QTimer.singleShot(0, self._editor_dialog._sortware_resize)
 
     def _bon_vorschau_aktualisieren(self):
         if self.bon_designer is None:
@@ -1002,26 +1075,42 @@ class DokumenttypenPanel(QWidget):
             key, engine = self._vorlage_wahl()
             typ = self._edit_name or self.e_name.text().strip() or "Dokument"
             spec = None
+            data = beispieldaten()
+            data["beleg"].update(typ=typ, titel=typ)
+            ausgabe_id = self.ausgabetyp_standard.currentData()
+            from services.vorlagen_preview import (reise_typvorschau_pdf,
+                reise_typvorschau_daten, vorschau_ausgabe)
+            ausgabe = {}
+            if engine == "reportlab":
+                from settings import load_settings
+                from ui.ausgabetypen_dialog import output_library
+                ausgabe = vorschau_ausgabe(
+                    output_library(), ausgabe_id, self.ne_ausgabe.currentText(),
+                    load_settings(include_secrets=False).get("ausgabe_vorbelegung"))
             if engine == "reportlab" and self._edit_name:
                 from pathlib import Path
                 from core.storage import data_dir
                 from integrations.reportlab_designer.document_output import quellvorlage
                 company = self.app.get_company_data().get("name", "")
+                demo = {}
+                if typ == "Reiseplanung" and key == "reiseplanung":
+                    demo, meta = reise_typvorschau_daten(typ, data, ausgabe)
                 spec = quellvorlage(Path(data_dir()) / "vorlagen" / "reportlab_designer",
-                                   typ, company, {}, key)
-            if spec is None:
-                spec = systemvorlage(key)
-                if typ == "Rechnungskorrektur" and key == "rechnung_kompakt":
-                    spec = korrektur_layout(spec)
-            data = beispieldaten()
-            data["beleg"].update(typ=typ, titel=typ)
-            ausgabe_id = self.ausgabetyp_standard.currentData()
-            if engine == "reportlab" and ausgabe_id and ausgabe_id != "Digital":
-                from ui.ausgabetypen_dialog import output_library
-                from integrations.reportlab_designer.vendor.output_formats import output_choice
-                data["beleg"]["_word_record"] = {
-                    "ausgabe": output_choice(output_library().hole(ausgabe_id))}
-            self._typ_vorschau_bytes = render_pdf(load_spec(bind_spec(spec, data)))
+                                   typ, company, demo, key)
+                if demo and spec and spec.get("_sortware_reiseplanung") and not spec.get("_sortware_reiseplanung_template"):
+                    data["beleg"].update(meta, _word_record=demo)
+            reise_pdf = (reise_typvorschau_pdf(key, typ, data, ausgabe)
+                         if engine == "reportlab" and spec is None else None)
+            if reise_pdf is not None:
+                self._typ_vorschau_bytes = reise_pdf
+            else:
+                if spec is None:
+                    spec = systemvorlage(key)
+                    if typ == "Rechnungskorrektur" and key == "rechnung_kompakt":
+                        spec = korrektur_layout(spec)
+                if ausgabe:
+                    data["beleg"].setdefault("_word_record", {})["ausgabe"] = ausgabe
+                self._typ_vorschau_bytes = render_pdf(load_spec(bind_spec(spec, data)))
             self._typ_preview_pdf.load(self._typ_vorschau_bytes)
             self._typ_preview_info.setText(f"{typ} · Vorschau mit Beispieldaten"
                 + (" · Word-Layout angenähert" if engine == "word" else ""))
@@ -1033,6 +1122,7 @@ class DokumenttypenPanel(QWidget):
 
     def _neu(self):
         self._edit_name = None
+        self._anbieterlisten_setzen(None, {})
         self.email_editor.laden("Neuer Dokumenttyp")
         self.email_editor.rechnungsanlage_laden({})
         self.email_editor.rueckmeldung_laden({})
@@ -1059,7 +1149,6 @@ class DokumenttypenPanel(QWidget):
         self.cb_betrag.setChecked(True)
         self.cb_bezahlt.setChecked(False)
         self.cb_rabatt.setChecked(False)
-        self.cb_bon.setChecked(True)
         self.ausgabe_art.setCurrentIndex(0)
         self._bon_only_gewechselt()
         self.cb_storno.setChecked(False)
@@ -1085,6 +1174,7 @@ class DokumenttypenPanel(QWidget):
             self.bon_designer._typ_gewechselt()
         self.editor_tabs.setCurrentIndex(0)
         self._editor_dialog.setWindowTitle(self.editor.title())
+        self._editor_dialog._sortware_resize()
         self.editor.show()
         self._vorschau_layout_aktualisieren()
         self.e_name.setFocus()
@@ -1133,7 +1223,8 @@ class DokumenttypenPanel(QWidget):
         self.aenderungs_typ.clear()
         self.aenderungs_typ.addItem("Bitte Dokumenttyp mit Vorlage auswählen", "")
         for typ, konfig in sorted(load_doktypen().items()):
-            if konfig.get("aktiv", True) and typ not in ("Bestellung", "Storno", "Abbruch"):
+            if (konfig.get("aktiv", True) and konfig.get("art") != "vertrag"
+                    and typ not in ("Bestellung", "Storno", "Abbruch")):
                 self.aenderungs_typ.addItem(f"{typ} · {konfig.get('word_layout') or 'Standardvorlage'}", typ)
         self.aenderungs_typ.setCurrentIndex(max(0, self.aenderungs_typ.findData(cfg.get("aenderungsdokument_typ", ""))))
         self.aenderungs_typ.setEnabled(self.cb_aenderungsdokument.isChecked())
@@ -1146,6 +1237,10 @@ class DokumenttypenPanel(QWidget):
         name = self._name_final()
         if not name:
             return
+        try:
+            self.email_editor.pruefen(nur_aenderungen=True)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "E-Mail & Rückmeldungen", str(exc))
         if self.cb_aenderungsdokument.isChecked() and not self.aenderungs_typ.currentData():
             return QMessageBox.warning(self, "Änderungsdokument", "Bitte einen Dokumenttyp und dessen Vorlage auswählen.")
         try:
@@ -1179,7 +1274,7 @@ class DokumenttypenPanel(QWidget):
             "status_neu": self.e_status.text().strip() or "ausgestellt",
             "unterschrift": self.cb_unterschrift.isChecked(),
             "preise_anzeigen": self.cb_preise.isChecked(),
-            "bon_druck": self.cb_bon.isChecked() or self.ausgabe_art.currentData() == "bon",
+            "bon_druck": self.ausgabe_art.currentData() != "dokument",
             "bon_only": self.ausgabe_art.currentData() == "bon",
             "ocr_anhaenge": self.cb_ocr_anhaenge.isChecked(),
             "rabatt_erlaubt": self.cb_rabatt.isChecked(),
@@ -1194,8 +1289,8 @@ class DokumenttypenPanel(QWidget):
             "aenderungsdokument_erstellen": self.cb_aenderungsdokument.isChecked(),
             "aenderungsdokument_typ": self.aenderungs_typ.currentData() or "",
             "folgetypen": folge,
-            "word_layout": "" if self.ausgabe_art.currentData() == "bon" else self._vorlage_wahl()[0],
-            "pdf_engine": "" if self.ausgabe_art.currentData() == "bon" else self._vorlage_wahl()[1],
+            "word_layout": self._vorlage_wahl()[0],
+            "pdf_engine": self._vorlage_wahl()[1],
             "vorschau_pdf": self.vorschau_pdf.isChecked(),
             "vorschau_bon": self.vorschau_bon.isChecked(),
             "vorschau_standard": self.vorschau_standard.currentData() or "pdf",
@@ -1203,8 +1298,7 @@ class DokumenttypenPanel(QWidget):
                 self.email_editor.rechnungsanlage.currentData() or "normal"
                 if name == "Rechnung" else cfg.get("email_rechnung_anlage", "normal")),
             "ausgabetyp_standard": (self.ausgabetyp_standard.currentData()
-                if self.ausgabe_art.currentData() != "bon" and
-                   self.pdf_engine.currentData() == "reportlab" else None),
+                if self.pdf_engine.currentData() == "reportlab" else None),
             # Formularbereiche besitzen nur eine Quelle: formular_tabs.
             "nach_erstellung": {
                 "ausgabe": self.ne_ausgabe.currentText(),
@@ -1212,11 +1306,16 @@ class DokumenttypenPanel(QWidget):
                 "pdf": self.ne_pdf.isChecked(),
                 "speichern": self.ne_speichern.isChecked(),
                 "druck": self.ne_druck.isChecked(),
-                "ueberspringen": self.ne_skip.isChecked() or self.ausgabe_art.currentData() == "bon",
+                "ueberspringen": self.ne_skip.isChecked(),
             },
         })
         cfg.update(formular_cfg)
         if name == "Reiseplanung":
+            listen = self.anbieterlisten_editor.konfiguration()
+            if listen:
+                cfg[self.anbieterlisten_editor.SCHLUESSEL] = listen
+            else:
+                cfg.pop(self.anbieterlisten_editor.SCHLUESSEL, None)
             try:
                 cfg.update(self.email_editor.rueckmeldung_einstellungen())
             except ValueError as exc:
@@ -1494,7 +1593,7 @@ class AuftragstypenPanel(QWidget):
         self.editor_tabs.addTab(self.workflow_editor, "Workflow")
 
         # ===== Nach-Erstellung (diese Auftragsart) =====
-        ne2 = QGroupBox("Nach dem Erstellen (diese Auftragsart)")
+        ne2 = QWidget()
         nv2 = QFormLayout(ne2)
         nv2.setHorizontalSpacing(14)
         nv2.setVerticalSpacing(8)
@@ -1506,17 +1605,15 @@ class AuftragstypenPanel(QWidget):
             "vorbelegt ist. 'Brief ohne Fenster' bietet das Adressetikett "
             "an.")
         nv2.addRow("Ausgabe vorbelegen:", self.art_ne_ausgabe)
-        self.art_ne_email = QCheckBox(
-            "'E-Mail senden' vorselektieren")
+        nv2.addRow(QLabel("Vorauswahl im Abschlussdialog"))
+        self.art_ne_email = QCheckBox("E-Mail senden")
         self.art_ne_email.setChecked(True)
         nv2.addRow(self.art_ne_email)
-        self.art_ne_pdf = QCheckBox("'PDF öffnen' vorselektieren")
+        self.art_ne_pdf = QCheckBox("PDF öffnen")
         nv2.addRow(self.art_ne_pdf)
-        self.art_ne_druck = QCheckBox(
-            "'Jetzt drucken' vorselektieren (bei Brief)")
+        self.art_ne_druck = QCheckBox("Jetzt drucken (bei Brief)")
         nv2.addRow(self.art_ne_druck)
-        self.art_ne_skip = QCheckBox(
-            "Nach-Erstellung-Dialog überspringen")
+        self.art_ne_skip = QCheckBox("Abschlussdialog überspringen")
         nv2.addRow(self.art_ne_skip)
         self.editor_tabs.addTab(ne2, "Nach-Erstellung")
 
@@ -1556,10 +1653,10 @@ class AuftragstypenPanel(QWidget):
 
         from ui.typ_email_editor import TypEmailEditor
         self.email_editor = TypEmailEditor()
-        self.editor_tabs.addTab(self.email_editor, "E-Mail-Vorlage")
+        self.editor_tabs.addTab(self.email_editor, "E-Mail & Rückmeldungen")
         tab_reihenfolge(self.editor_tabs, ["Allgemein", "Formular & Variablen",
             "Workflow", "Verhalten", "Nach-Erstellung",
-            "E-Mail-Vorlage", "Bon-Druck"])
+            "E-Mail & Rückmeldungen", "Bon-Druck"])
         kompakte_formulare(self.editor_tabs)
         self._editor_dialog = editor_dialog_einsetzen(self, self.editor, self.editor_tabs)
         self._editor_dialog.finished.connect(self._dialog_beendet)
@@ -1755,6 +1852,10 @@ class AuftragstypenPanel(QWidget):
             return
         name = self._edit_name
         try:
+            self.email_editor.pruefen(nur_aenderungen=True)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "E-Mail & Rückmeldungen", str(exc))
+        try:
             faellig = (int(self.e_faellig.text())
                        if self.e_faellig.text().strip() else None)
         except ValueError:
@@ -1938,13 +2039,15 @@ class DesignVorlagenPanel(QWidget):
             # abgeleiteten editierbaren Gegenstücke ersetzen den gleichnamigen
             # eingebauten ReportLab-Eintrag, damit nichts doppelt erscheint.
             try:
-                eigene = bibliothek._bibliothek.liste()
+                from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
+                eigene = bibliothek.sichtbare_eintraege()
             except (OSError, ValueError):
                 eigene = []
             gegenstuecke = {m.get("word_counterpart") for m in eigene}
             for meta in eigene:
-                records.append(("reportlab", meta["id"], meta.get("name") or meta["id"],
-                                "ReportLab", meta.get("dokumenttyp") or "–",
+                typ = meta.get("dokumenttyp") or "-"
+                records.append(("reportlab", meta["id"], meta.get("anzeigename") or meta.get("name") or meta["id"],
+                                "ReportLab", VERTRAGSTYPEN.get(typ, typ),
                                 meta.get("status") or "Eigene Vorlage"))
             try:
                 for key, titel in registrierte_vorlagen("reportlab").items():
@@ -2123,6 +2226,8 @@ class DesignVorlagenPanel(QWidget):
                 'In Word öffnen' if word else 'Für Dokumenttyp aktivieren')
             chosen = getattr(self, '_vorlagen_auswahl', None)
             enabled = bool(chosen and chosen[0] != 'reportlab_builtin')
+            if enabled and chosen[0] == "reportlab":
+                enabled = self._reportlab_bibliothek.vorlage_bearbeitbar(chosen[1])
             self._vorlage_aktivieren.setEnabled(enabled)
             self._vorlage_bearbeiten.setEnabled(enabled)
         # Bibliotheks-Refresh erfolgt beim Öffnen/Wechsel der Liste, nicht
@@ -2385,16 +2490,10 @@ class DesignVorlagenPanel(QWidget):
         word_col = QVBoxLayout(word_host)
         word_col.setContentsMargins(8, 8, 8, 8)
         word_col.setSpacing(8)
-        word_col.addWidget(QLabel(
-            "Die ausgewählte DOCX-Datei ist die verbindliche Vorlage für "
-            "Word und die PDF-Ausgabe. Öffne sie in Word, um Layout, "
-            "Logo, Farben, Tabellen und Texte zu bearbeiten."))
-        word_col.addWidget(QLabel(
-            "Platzhalter wie {{nummer}}, {{empfaenger.name}}, "
-            "{{summe_brutto}} und Positionsblöcke bleiben beim Erstellen "
-            "dynamisch und werden mit den Belegdaten gefüllt."))
+        from ui.bedienhinweise import als_kurzinfo
         word_actions = QHBoxLayout()
         b_help = QPushButton("Platzhalter anzeigen")
+        als_kurzinfo(b_help, "Platzhalter und Positionsblöcke werden mit den Belegdaten gefüllt.")
         b_help.clicked.connect(self._platzhalter_anzeigen)
         word_actions.addWidget(b_help)
         b_edit = QPushButton("Ausgewählte DOCX in Word bearbeiten")
@@ -2412,23 +2511,8 @@ class DesignVorlagenPanel(QWidget):
         # Dokumenttypen-/Auftragstypen-Editors gepflegt (eine Quelle,
         # ein Editor). Hier nur noch ein Hinweis, wo das geht.
         self.bon_designer = None
-        gb_bon = QGroupBox(
-            "Bon zu diesem Dokument (Kassenbondruck je Typ)")
-        bv = QVBoxLayout(gb_bon)
-        bv.setContentsMargins(8, 6, 8, 6)
-        bon_hinweis = QLabel(
-            "Das Bon-Design wird pro Dokumenttyp bzw. Auftragsart im "
-            "Editor gepflegt:\n\n"
-            "Dokumenttypen → Typ auswählen → Bearbeiten → Tab \"Bon-Druck\"\n"
-            "Auftragstypen → Art auswählen → Bearbeiten → Tab \"Bon-Druck\"\n\n"
-            "Dort lassen Bon-Elemente (Text, Trennlinie, Positionen-Block "
-            "usw.) je Typ festlegen — die Änderungen werden beim Speichern "
-            "des Typs übernommen und beim Bondruck des Belegs verwendet. "
-            "Ohne eigenes Design druckt der Beleg den Standard-Bon.")
-        bon_hinweis.setWordWrap(True)
-        bv.addWidget(bon_hinweis)
-        gb_bon.setMaximumHeight(170)
-        word_col.addWidget(gb_bon, 0)
+        als_kurzinfo(word_host, "Bon-Design je Dokumenttyp bzw. Auftragsart unter Bearbeiten → Bon-Druck. "
+                     "Ohne eigenes Design wird der Standard-Bon verwendet.")
         word_col.addStretch()
 
         # ---- Obere Tabs: ReportLab | Word ----
@@ -2441,13 +2525,6 @@ class DesignVorlagenPanel(QWidget):
         rl_col = QVBoxLayout(rl_host)
         rl_col.setContentsMargins(8, 8, 8, 8)
         rl_col.setSpacing(8)
-        rl_info = QLabel(
-            "ReportLab-Vorlagen direkt hier verwalten: Erstellen, bearbeiten, "
-            "duplizieren, aktivieren und frühere Versionen wiederherstellen. "
-            "Nur zum visuellen Gestalten öffnet sich ein eigenes Designer-Fenster.")
-        rl_info.setWordWrap(True)
-        rl_info.setStyleSheet("color:#a8bcb2;")
-        rl_col.addWidget(rl_info)
         from ui.reportlab_bibliothek_dialog import ReportLabBibliothekDialog
         self._reportlab_bibliothek = ReportLabBibliothekDialog(
             self.app, rl_host, eingebettet=True)
@@ -2468,6 +2545,7 @@ class DesignVorlagenPanel(QWidget):
         filter_bar = QHBoxLayout()
         filter_bar.addWidget(QLabel("Vorlagen anzeigen:"))
         self.vorlagen_filter = QComboBox()
+        self.vorlagen_filter.setProperty("glasSuchfeld", True)
         self.vorlagen_filter.addItem("Alle", "alle")
         self.vorlagen_filter.addItem("Word", "word")
         self.vorlagen_filter.addItem("ReportLab", "reportlab")
@@ -2475,15 +2553,18 @@ class DesignVorlagenPanel(QWidget):
         filter_bar.addWidget(self.vorlagen_filter)
         filter_bar.addWidget(QLabel("Kategorie:"))
         self.vorlagen_kategorie_filter = QComboBox()
+        self.vorlagen_kategorie_filter.setProperty("glasSuchfeld", True)
         self.vorlagen_kategorie_filter.currentIndexChanged.connect(self._vorlagen_liste_aktualisieren)
         filter_bar.addWidget(self.vorlagen_kategorie_filter)
         b_vor_kat = QPushButton("Zuordnen …")
         b_vor_kat.clicked.connect(self._vorlage_kategorie_zuordnen)
         filter_bar.addWidget(b_vor_kat)
-        b_vor_kat_neu = QPushButton("+ Kategorie")
-        b_vor_kat_neu.clicked.connect(self._vorlage_kategorie_anlegen)
+        from ui.registry_form_layout import registry_symbolknopf
+        b_vor_kat_neu = registry_symbolknopf(
+            links, "plus", "Neue Vorlagenkategorie anlegen", self._vorlage_kategorie_anlegen)
         filter_bar.addWidget(b_vor_kat_neu)
         self.vorlagen_suche = QLineEdit()
+        self.vorlagen_suche.setProperty("glasSuchfeld", True)
         self.vorlagen_suche.setPlaceholderText("Vorlagen durchsuchen …")
         self.vorlagen_suche.textChanged.connect(self._vorlagen_liste_aktualisieren)
         filter_bar.addWidget(self.vorlagen_suche, 1)
@@ -3409,7 +3490,7 @@ class DesignVorlagenPanel(QWidget):
             ident = (auswahl[1] if auswahl and auswahl[0] == "reportlab" else None)
             if ident:
                 return {"engine": "designer", "template_id": ident,
-                        "bibliothek": str(bibliothek._bibliothek.root),
+                        "bibliothek": str(bibliothek.bibliothek_fuer(ident).root),
                         "tse_demo": tse_demo}
             return {"engine": "reportlab", "name": name,
                     "firma": firma, "empfaenger": empf, "items": items,
@@ -3593,7 +3674,7 @@ class WorkflowsPanel(QWidget):
                         "Abbruch"}
             return sorted(n for n, cfg in load_doktypen().items()
                           if ist_aktiv(n) and not ist_intern(n)
-                          and n not in ausnahme)
+                          and cfg.get("art") != "vertrag" and n not in ausnahme)
         except Exception:
             return ["Bestellbestätigung"]
 
@@ -3730,22 +3811,27 @@ class DokumenteTab(QWidget):
         self.ribbon_buttons = {}  # Band liegt zentral in ui.ribbon.RibbonShell.
 
         v = QVBoxLayout(self)
-        v.setContentsMargins(8, 6, 8, 8)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(v, oben=6, unten=8)
         v.setSpacing(8)
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Typen anzeigen:"))
         self.typ_filter = QComboBox()
+        self.typ_filter.setProperty("glasSuchfeld", True)
         self.typ_filter.addItem("Alle Typen", "alle")
         self.typ_filter.addItem("Nur Dokumenttypen", "dokument")
         self.typ_filter.addItem("Nur Auftragsarten", "auftrag")
+        self.typ_filter.addItem("Nur Verträge", "vertrag")
         self.typ_filter.currentIndexChanged.connect(self.refresh)
         filter_row.addWidget(self.typ_filter)
         filter_row.addWidget(QLabel("Kategorie:"))
         self.kat_filter = QComboBox()
+        self.kat_filter.setProperty("glasSuchfeld", True)
         self.kat_filter.currentIndexChanged.connect(self.refresh)
         filter_row.addWidget(self.kat_filter)
         self.suche = QLineEdit()
-        self.suche.setPlaceholderText("Dokument- und Auftragstypen durchsuchen …")
+        self.suche.setProperty("glasSuchfeld", True)
+        self.suche.setPlaceholderText("Dokument-, Auftrags- und Vertragstypen durchsuchen …")
         self._suche_timer = QTimer(self)
         self._suche_timer.setSingleShot(True)
         self._suche_timer.setInterval(180)
@@ -3823,22 +3909,22 @@ class DokumenteTab(QWidget):
                 self.table.setRowCount(len(zeilen))
                 auswahl = -1
                 for row, e in enumerate(zeilen):
-                    name, art, cfg = e["name"], e["kategorie"], e["cfg"]
+                    name, art, cfg = e["name"], e.get("art", e["kategorie"]), e["cfg"]
                     self.table.setItem(row, 0, QTableWidgetItem(name))
                     self.table.setItem(row, 1, QTableWidgetItem(
-                        "Dokument" if art == "dokument" else "Auftrag"))
+                        {"dokument": "Dokument", "auftrag": "Auftrag", "vertrag": "Vertrag"}[art]))
                     self.table.setItem(row, 2, QTableWidgetItem(
-                        kategorie(name, art=art)))
+                        kategorie(name, art=e["kategorie"])))
                     self.table.setItem(row, 3, QTableWidgetItem(
                         f"{cfg.get('pdf_engine', 'reportlab').title()} · "
                         f"{cfg.get('word_layout') or 'standard'}"))
-                    aktiv = (cfg.get("aktiv", True) if art == "dokument"
+                    aktiv = (cfg.get("aktiv", True) if art in ("dokument", "vertrag")
                              else not cfg.get("intern", False))
                     status = QTableWidgetItem("Aktiv" if aktiv else "Intern")
                     status.setForeground(QColor("#4caf7d" if aktiv else "#9ca3af"))
                     self.table.setItem(row, 4, status)
                     folge = (", ".join(cfg.get("folgetypen") or [])
-                             if art == "dokument" else
+                             if art == "dokument" else "Vertragsakte" if art == "vertrag" else
                              "Wiederkehrend" if cfg.get("wiederkehrend")
                              else "Workflow im Editor")
                     self.table.setItem(row, 5, QTableWidgetItem(folge))
@@ -3856,7 +3942,7 @@ class DokumenteTab(QWidget):
         row = self.table.currentRow()
         if row >= 0 and row < len(self._zeilen):
             e = self._zeilen[row]
-            self._aktuell = (e["kategorie"], e["name"])
+            self._aktuell = (e.get("art", e["kategorie"]), e["name"])
         else:
             self._aktuell = None
         # Der gemeinsame Ribbon wertet 'dokumente.auswahl' aus; kein
@@ -3869,16 +3955,23 @@ class DokumenteTab(QWidget):
         if row < 0 or row >= len(self._zeilen):
             return
         e = self._zeilen[row]
-        self._panel(e["kategorie"])._editor_oeffnen(e["name"])
+        self._editor_oeffnen(e.get("art", e["kategorie"]), e["name"])
         self.refresh()
 
     def _bearbeiten_aktuell(self):
         if self._aktuell:
-            self._panel(self._aktuell[0])._editor_oeffnen(self._aktuell[1])
+            self._editor_oeffnen(*self._aktuell)
             self.refresh()
 
+    def _editor_oeffnen(self, art, name):
+        if art == "vertrag":
+            from ui.vertragstyp_dialog import VertragstypDialog
+            VertragstypDialog(self.app, name, self).exec()
+        else:
+            self._panel(art)._editor_oeffnen(name)
+
     def _duplizieren_aktuell(self):
-        if not self._aktuell:
+        if not self._aktuell or self._aktuell[0] == "vertrag":
             return
         import copy
         art, name = self._aktuell
@@ -3921,7 +4014,7 @@ class DokumenteTab(QWidget):
         self.refresh()
 
     def _loeschen_aktuell(self):
-        if not self._aktuell:
+        if not self._aktuell or self._aktuell[0] == "vertrag":
             return
         art, name = self._aktuell
         panel = self._panel(art)

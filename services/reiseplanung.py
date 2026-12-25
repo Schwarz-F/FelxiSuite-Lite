@@ -246,7 +246,9 @@ def hotel_option(url, foto_url=None, reisedaten=None, *, browser_pruefung=False)
         # inserted rate metadata, but is not a bot-protection bypass.
         try:
             from services.reiseangebot_browser import js_seite_laden
-            rendered_html, browser_url = js_seite_laden(original)
+            rendered_html, browser_url = (js_seite_laden(original, nachinstallieren=False)
+                                          if browser_pruefung == 'installiert'
+                                          else js_seite_laden(original))
             rendered = angebot_aus_html(rendered_html, browser_url, effektive_reisedaten)
             current_tariffs = (parsed or {}).get('tarife') or []
             if (len(rendered.get('tarife') or []) > len(current_tariffs)
@@ -374,15 +376,8 @@ def _preis(obj):
 def _naechte(reisedaten):
     if not isinstance(reisedaten, dict): return None
     start, end = reisedaten.get('reise.beginn'), reisedaten.get('reise.ende')
-    for fmt in ('%d.%m.%Y', '%Y-%m-%d'):
-        try:
-            start_date = datetime.strptime(str(start), fmt).date()
-            end_date = datetime.strptime(str(end), fmt).date()
-        except (TypeError, ValueError):
-            continue
-        nights = (end_date - start_date).days
-        return nights if 0 < nights <= 365 else None
-    return None
+    from core.reisevergleich import _hotel_nights
+    return _hotel_nights(start, end, None)[1]
 
 
 def angebot_aus_metadaten(blocks, reisedaten=None):
@@ -419,44 +414,25 @@ def angebot_aus_metadaten(blocks, reisedaten=None):
 def reiseentwurf(werte):
     """Create an editable itinerary proposal, using only supplied facts."""
     from datetime import timedelta
-    def date(value):
-        for fmt in ('%d.%m.%Y','%Y-%m-%d'):
-            try:
-                return datetime.strptime(str(value), fmt).date()
-            except ValueError:
-                pass
-        return None
-    start, end = date(werte.get('reise.beginn')), date(werte.get('reise.ende'))
+    from core.reisevergleich import _date, hotelangebote
+    from core.reisegesamtpreis import hotelgesamtpreis
+    start, end = _date(werte.get('reise.beginn')), _date(werte.get('reise.ende'))
     options = []
-    from core.reiseoptionen import hotel_ids
-    for number, i in enumerate(hotel_ids(werte), 1):
-        name = werte.get(f'hotel{i}.name') or f'Hoteloption {number}'
-        total = werte.get(f'hotel{i}.gesamtpreis') or ''
-        night = werte.get(f'hotel{i}.preis_pro_nacht') or ''
-        compact_price = werte.get(f'hotel{i}.preis_wert') or ''
-        compact_type = werte.get(f'hotel{i}.preis_typ') or ''
-        room = werte.get(f'hotel{i}.zimmer') or ''
-        tarif = werte.get(f'hotel{i}.tarif') or ''
-        link = werte.get(f'hotel{i}.link') or 'Hotel-Link noch offen'
-        badges = []
-        meal = werte.get(f'hotel{i}.verpflegung') or ''
-        if meal and meal != 'Ohne Verpflegung': badges.append(meal)
-        elif werte.get(f'hotel{i}.fruehstueck'): badges.append('Frühstück')
-        if werte.get(f'hotel{i}.kostenlose_stornierung'): badges.append('kostenlose Stornierung')
-        if werte.get(f'hotel{i}.spaeter_zahlen'): badges.append('später zahlen')
-        if werte.get(f'hotel{i}.jetzt_zahlen'): badges.append('jetzt zahlen')
+    for offer in hotelangebote(werte):
         offer_lines = []
-        if room: offer_lines.append('Zimmer: ' + room)
-        if tarif: offer_lines.append('Tarif: ' + tarif)
-        if compact_price and compact_type:
-            offer_lines.append(f'{compact_type}: {compact_price}')
-        else:
-            if total: offer_lines.append('Gesamtpreis: ' + total)
-            if night: offer_lines.append('Preis pro Nacht: ' + night)
-        if badges: offer_lines.append('Leistungen: ' + ', '.join(badges))
-        if not offer_lines:
+        if offer['zimmer']: offer_lines.append('Zimmer: ' + offer['zimmer'])
+        if offer['tarif']: offer_lines.append('Tarif: ' + offer['tarif'])
+        price = hotelgesamtpreis(werte, offer)
+        if price['betrag'] is not None:
+            offer_lines.append('Gesamtpreis: ' + price['anzeige'])
+        for key, label in (('nachtpreis', 'Preis pro Nacht'), ('personenpreis', 'Preis pro Person'),
+                           ('referenzpreis', 'Referenzpreis')):
+            if offer[key]: offer_lines.append(label + ': ' + str(offer[key]))
+        if offer['badges']: offer_lines.append('Leistungen: ' + ', '.join(offer['badges']))
+        if price['betrag'] is None:
             offer_lines.append('Preis und Leistungen noch prüfen')
-        options.append(f'Option {number}: {name}\n' + '\n'.join(offer_lines) + f'\nQuelle: {link}')
+        link = offer['link'] or 'Hotel-Link noch offen'
+        options.append(f"Option {offer['number']}: {offer['name']}\n" + '\n'.join(offer_lines) + f'\nQuelle: {link}')
     if not options:
         return {}
     if start and end and 0 <= (end-start).days <= 30:

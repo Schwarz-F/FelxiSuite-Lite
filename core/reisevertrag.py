@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -24,6 +25,10 @@ from core.reisevertrag_formular import BETRAG, KEINE, PROZENT, VERBINDLICH, VOLL
 BETREFF = 'Sortware-Reisevertrag'
 MAX_MAIL_BYTES = 512 * 1024
 _MONEY = Decimal('0.01')
+
+
+class ReiseangebotsdatenFehlen(ValueError):
+    """Fehlende oder ungültige Daten blockieren Ausgabe, nicht Layoutvorschau."""
 
 
 def aktiv(record):
@@ -117,44 +122,92 @@ def _zahl(wert, label):
         raise ValueError(f'{label} ist ungültig.') from exc
 
 
-def _bedingungen(record, profil, adresse):
+def _angebotsdaten(record, profil, adresse):
+    """Gemeinsame Prüfung ohne PDF-Erzeugung oder Änderungen an der Ablage."""
     werte = record.get('formular_werte') or {}
+    from core.reisevertrag_formular import VERBINDLICH, pauschalreise_angaben
+    fehler = []
+
+    def pruefe(funktion, *args):
+        try:
+            return funktion(*args)
+        except ValueError as exc:
+            fehler.append(str(exc))
+            return None
+
+    if record.get('typ') != 'Reiseplanung':
+        fehler.append('Nur eine Reiseplanung kann als Reisevertrag bereitgestellt werden.')
+    if record.get('status') in ('storniert', 'abgebrochen') or record.get('historische_fassung'):
+        fehler.append('Stornierte, abgebrochene oder historische Reiseplanungen können nicht neu ausgegeben werden.')
+    if werte.get('vertrag.modus') != VERBINDLICH:
+        fehler.append('Unter „Allgemein“, direkt unter dem Dokumenttyp, die Angebotsart „Verbindliches Reiseangebot“ wählen.')
     leistung = str(werte.get('vertrag.leistung') or '').strip()
     if not leistung:
-        raise ValueError('Bitte die verbindlichen Reiseleistungen und Bedingungen im Vertragsregister angeben.')
+        fehler.append('Verbindliche Reiseleistungen und Bedingungen eintragen.')
     try:
         gueltig = datetime.strptime(str(werte.get('vertrag.gueltig_bis') or ''), '%d.%m.%Y').date()
         endet = datetime.combine(gueltig + timedelta(days=1), time.min).astimezone(timezone.utc)
-    except (ValueError, OverflowError) as exc:
-        raise ValueError('Bitte ein gültiges Angebotsdatum „Gültig bis“ eintragen.') from exc
-    preis = _zahl(werte.get('vertrag.preis'), 'Gesamtpreis')
+    except (ValueError, OverflowError):
+        fehler.append('Ein gültiges Angebotsdatum „Gültig bis“ eintragen.')
+        gueltig = endet = None
+    if endet is not None and datetime.now(timezone.utc) >= endet:
+        fehler.append('Das Angebot ist bereits abgelaufen. Bitte die Angebotsfrist aktualisieren.')
+
+    preis = pruefe(_zahl, werte.get('vertrag.preis'), 'Gesamtpreis')
     waehrung = str(werte.get('vertrag.waehrung') or 'EUR')
     if waehrung not in {'EUR', 'USD', 'GBP', 'CHF', 'CZK'}:
-        raise ValueError('Bitte eine unterstützte Vertragswährung wählen.')
+        fehler.append('Eine unterstützte Vertragswährung wählen.')
     modus = werte.get('vertrag.vorauszahlung') or KEINE
     anzahlung, anteil, frist = Decimal(0), None, None
     if modus == VOLL:
         anzahlung = preis
     elif modus == PROZENT:
-        anteil = _zahl(werte.get('vertrag.anteil'), 'Teilzahlung in Prozent')
-        if anteil >= 100:
-            raise ValueError('Für eine Teilzahlung bitte weniger als 100 Prozent angeben.')
-        anzahlung = (preis * anteil / 100).quantize(_MONEY, rounding=ROUND_HALF_UP)
+        anteil = pruefe(_zahl, werte.get('vertrag.anteil'), 'Teilzahlung in Prozent')
+        if anteil is not None and anteil >= 100:
+            fehler.append('Für eine Teilzahlung bitte weniger als 100 Prozent angeben.')
+        elif anteil is not None and preis is not None:
+            anzahlung = (preis * anteil / 100).quantize(_MONEY, rounding=ROUND_HALF_UP)
+        else:
+            anzahlung = None
     elif modus == BETRAG:
-        anzahlung = _zahl(werte.get('vertrag.festbetrag'), 'Teilzahlung als Festbetrag')
+        anzahlung = pruefe(_zahl, werte.get('vertrag.festbetrag'), 'Teilzahlung als Festbetrag')
     elif modus != KEINE:
-        raise ValueError('Bitte eine gültige Vorauszahlungsart wählen.')
-    if modus in (PROZENT, BETRAG) and not 0 < anzahlung < preis:
-        raise ValueError('Die Teilzahlung muss mindestens eine Währungsuntereinheit betragen und unter dem Gesamtpreis liegen.')
-    if anzahlung:
-        frist = _zahl(werte.get('vertrag.zahlungsfrist'), 'Vorauszahlungsfrist')
-        if frist != frist.to_integral_value() or not 1 <= frist <= 365:
-            raise ValueError('Bitte die Vorauszahlungsfrist in ganzen Tagen angeben (1 bis 365).')
-        frist = int(frist)
-    kunde = record.get('empfaenger') or {}
+        fehler.append('Eine gültige Vorauszahlungsart wählen.')
+    if (modus in (PROZENT, BETRAG) and preis is not None and anzahlung is not None
+            and not 0 < anzahlung < preis and not (anteil is not None and anteil >= 100)):
+        fehler.append('Die Teilzahlung muss mindestens eine Währungsuntereinheit betragen und unter dem Gesamtpreis liegen.')
+    if modus in (VOLL, PROZENT, BETRAG):
+        frist = pruefe(_zahl, werte.get('vertrag.zahlungsfrist'), 'Vorauszahlungsfrist')
+        if frist is not None:
+            if frist != frist.to_integral_value() or not 1 <= frist <= 365:
+                fehler.append('Die Vorauszahlungsfrist in ganzen Tagen angeben (1 bis 365).')
+            else:
+                frist = int(frist)
+    pauschal = pruefe(pauschalreise_angaben, werte)
     nummer = str(record.get('rechnungsnummer') or '')
     if not nummer or not record.get('id'):
-        raise ValueError('Bitte die Reiseplanung zuerst speichern.')
+        fehler.append('Die Reiseplanung zuerst speichern.')
+    if profil is None:
+        fehler.append('Der Reiseplanung ein gespeichertes Unternehmen zuordnen.')
+    elif not adresse:
+        fehler.append('Im Firmenprofil das Postfach für Reiseverträge einrichten.')
+    kunde = record.get('empfaenger') or {}
+    if not str(kunde.get('name') or '').strip():
+        fehler.append('Den Namen des Empfängers eintragen.')
+    try:
+        _adresse(kunde.get('email'))
+    except ValueError:
+        fehler.append('Eine gültige E-Mail-Adresse beim Empfänger eintragen.')
+    if fehler:
+        raise ReiseangebotsdatenFehlen('Für „Reisevertrag aus Reiseplanung“ bitte Folgendes prüfen:\n\n'
+                         + '\n'.join('• ' + meldung for meldung in fehler))
+    return werte, pauschal, leistung, gueltig, endet, preis, waehrung, modus, anzahlung, anteil, frist, nummer
+
+
+def _bedingungen(record, profil, adresse):
+    (werte, pauschal, leistung, gueltig, endet, preis, waehrung, modus, anzahlung,
+     anteil, frist, nummer) = _angebotsdaten(record, profil, adresse)
+    kunde = record.get('empfaenger') or {}
     # Die Vertrags-PDF wird bereits bei der Ausstellung vollständig eingefroren.
     # Reiseinhalte, Empfängerdaten und Briefkopf müssen deshalb aus genau dem
     # ausgestellten Beleg stammen, nicht aus einer später geänderten Planung.
@@ -187,9 +240,13 @@ def _bedingungen(record, profil, adresse):
                 firma_adresse=copy.deepcopy(firma_snapshot.get('adresse_zeilen') or []),
                 kunde=str(kunde.get('name') or ''),
                 kunde_mail=_adresse(kunde.get('email')), antwortadresse=adresse,
-                reise_snapshot={'formular_werte': copy.deepcopy(werte),
+                reise_snapshot={'formular_werte': copy.deepcopy({
+                    k: v for k, v in werte.items() if pauschal or
+                    (k != 'vertrag.reiseart' and not k.startswith('vertrag.pauschal.'))}),
                                 'ausgabe': copy.deepcopy(record.get('ausgabe') or {})},
-                firma_snapshot=firma_snapshot, kunde_snapshot=kunde_snapshot)
+                firma_snapshot=firma_snapshot, kunde_snapshot=kunde_snapshot,
+                **({'pauschalreise': [{'label': label, 'text': text} for label, text in pauschal]}
+                   if pauschal else {}))
 
 
 def geld(wert, waehrung):
@@ -226,31 +283,55 @@ def angebot_pdf_bytes(angebot):
     return base64.b64decode(angebot['pdf'], validate=True)
 
 
-def bereitstellen(record):
+def vorschau_aus_planung(record):
+    return bereitstellen(record, speichern=False)
+
+
+def bereitstellen(record, *, speichern=True, vorschau=None):
     """Gleiche Konditionen immer mit demselben Code und exakt derselben PDF ausgeben."""
     profile = storage.load_profiles()
     name = beleg_profilname(record, firmenprofil_index(profile))
     profil = next((p for p in profile if p['profil_name'] == name), None)
-    if profil is None:
-        raise ValueError('Der Reiseplanung muss ein gespeichertes Unternehmen zugeordnet sein.')
     with storage.transaction():
-        daten = _daten(profil)
-        adresse = postfach(profil).get('adresse')
-        if not adresse:
-            raise ValueError('Bitte beim Firmenprofil zuerst das Postfach für Reiseverträge einrichten.')
+        adresse = postfach(profil).get('adresse') if profil is not None else None
         basis = _bedingungen(record, profil, adresse)
+        daten = _daten(profil)
         jetzt = datetime.now(timezone.utc)
-        if jetzt >= datetime.fromisoformat(basis['endet_utc']):
-            raise ValueError('Das Angebot ist bereits abgelaufen. Bitte die Angebotsfrist aktualisieren.')
         bisher = daten.setdefault('angebote', [])
         for version in reversed(bisher):
             if all(version.get(k) == wert for k, wert in basis.items()):
+                if vorschau is not None and version['pdf_sha256'] != vorschau['pdf_sha256']:
+                    raise ValueError('Eine andere Reisefassung wurde inzwischen ausgegeben. Bitte neue Vorschau öffnen.')
                 return version
-        version = dict(basis, code=secrets.token_hex(20), erstellt_utc=jetzt.isoformat())
-        from pdfs.reisevertrag import render_angebot
-        pdf = render_angebot(version)
-        version['pdf'] = base64.b64encode(pdf).decode('ascii')
-        version['pdf_sha256'] = hashlib.sha256(pdf).hexdigest()
+        from services.vertragsakte import reisevorlage_fuer
+        _, vorlage = reisevorlage_fuer(profil)
+        # Zentrale Designvorlage oder aktive Firmenvariante: schon die
+        # erste ausgewählte Fassung ist eine echte ReportLab-Vertragsvorlage.
+        digest = hashlib.sha256(json.dumps(
+            vorlage["spec"], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        vorlagenstand = [vorlage["meta"]["id"], vorlage["revision"], vorlage.get("basis_id"),
+                        vorlage.get("basis_revision"), digest]
+        if vorschau is not None:
+            if (not speichern or vorschau.get("vorlagenstand") != vorlagenstand
+                    or any(vorschau.get(k) != wert for k, wert in basis.items())
+                    or not 0 <= (jetzt - datetime.fromisoformat(vorschau['erstellt_utc'])).total_seconds() <= 600):
+                raise ValueError('Reiseplanung, Vorlage oder Vorschau ist nicht mehr aktuell. Bitte neue Vorschau öffnen.')
+            pdf = angebot_pdf_bytes(vorschau)
+            if hashlib.sha256(pdf).hexdigest() != vorschau.get('pdf_sha256'):
+                raise ValueError('Die PDF-Vorschau konnte nicht geprüft werden.')
+            version = vorschau.copy()
+        else:
+            version = dict(basis, code=secrets.token_hex(20), erstellt_utc=jetzt.isoformat(),
+                           vorlagenstand=vorlagenstand)
+            from pdfs.reisevertrag import entwurf_spec
+            from integrations.reportlab_designer.vendor.app.render import render_pdf
+            from integrations.reportlab_designer.vendor.app.spec import load_spec
+
+            pdf = render_pdf(load_spec(entwurf_spec(vorlage["spec"], version)))
+            version['pdf'] = base64.b64encode(pdf).decode('ascii')
+            version['pdf_sha256'] = hashlib.sha256(pdf).hexdigest()
+        if not speichern:
+            return version
         bisher.append(version)
         storage.save_document(_pfad(profil), daten)
         return version
@@ -304,7 +385,8 @@ def _annahme_mime(raw, version):
     # Nur die vollständige, unveränderte Erklärung als Annahme übernehmen.
     # Ein standardmäßig abgetrennter Mail-Signaturblock darf folgen.
     text = text.replace('\r\n', '\n').split('\n-- \n', 1)[0]
-    if text.strip() != annahmetext(version):
+    # Mailprogramme dürfen die Erklärung umbrechen; Inhalt und Code müssen identisch bleiben.
+    if re.sub(r'[ \t\n]+', ' ', text.strip()) != annahmetext(version).replace('\n', ' '):
         return None
     return sender[0].addr_spec, str(msg.get('Message-ID') or '')
 

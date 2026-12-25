@@ -177,6 +177,65 @@ class LagerbewegungService:
                           nach_name or orte[nach], benutzer, ort_id=nach, quelle=von)
             return art
 
+    def zaehlung_buchen(self, name, ort_id, soll, ist, *, typ="Inventur",
+                        grund="", artikel_id=None, benutzer="System"):
+        """Absolute Zählung gegen ursprünglichen Sollbestand, ohne Fremdbuchung zu verlieren."""
+        soll = _zahl(soll, "Sollbestand")
+        ist = _zahl(ist, "Istbestand")
+        if min(soll, ist) < 0:
+            raise ValueError("Bestand darf nicht negativ sein")
+        _speicherbare_menge(ist)
+        with storage.transaction():
+            orte = self._orte()
+            ort_id = self._ort_pruefen(orte, ort_id)
+            art, _ = self._artikel(name, artikel_id)
+            if art is None:
+                raise DatensatzKonflikt("Artikel wurde gelöscht")
+            bo = self._bestand(art, orte)
+            if bo is None:
+                raise ValueError("Artikel ist nicht bestandsgeführt")
+            if bo.get(ort_id, Decimal(0)) != soll:
+                raise DatensatzKonflikt("Bestand wurde zwischenzeitlich geändert. Bitte neu zählen.")
+            if ist == soll:
+                return False
+            self.bewegung(name, _speicherbare_menge(ist - soll), ort_id,
+                          typ=typ, info=f"Soll {soll:g} -> Ist {ist:g} – {grund}",
+                          artikel_id=artikel_id, benutzer=benutzer)
+            return True
+
+    def lagerort_entfernen(self, ort_id, *, umbuchung_erlaubt=False, benutzer="System"):
+        """Entfernt einen Lagerort samt Verteilung atomar, auch wenn er Hauptlager ist."""
+        with storage.transaction():
+            liste = storage._load(storage.WWS_PATH, "lagerorte", [])
+            orte = self._orte()
+            ort_id = self._ort_pruefen(orte, ort_id)
+            rest = [o for o in liste if str(o["id"]) != ort_id]
+            if not rest:
+                raise ValueError("Mindestens ein Lagerort muss bleiben")
+            ziel = str(rest[0]["id"])
+            for gruppe in storage.load_gruppen():
+                if any(it.get("reserviert_lagerort_id") == ort_id for it in gruppe.get("items",[])):
+                    raise ValueError("Lagerort enthält noch Reservierungen offener Sammelgruppen")
+            for art in self.repository.alle():
+                bo = self._bestand(art, orte)
+                if bo is None:
+                    continue
+                if ort_id not in bo:
+                    continue
+                menge = bo.pop(ort_id)
+                if menge:
+                    if not umbuchung_erlaubt:
+                        raise ValueError("Lagerort enthält noch Bestand. Umbuchung bestätigen.")
+                    self._delta(bo, ziel, menge)
+                aktuell, rev = self._artikel(art["name"], art.get("id"))
+                self._bestand_setzen(aktuell, bo)
+                self._aendern(aktuell, rev)
+                if menge:
+                    self._journal("Umlagerung", aktuell, menge, Decimal(0),
+                                  f"Lagerort entfernt: {orte[ort_id]} -> {orte[ziel]}",
+                                  orte[ziel], benutzer, ort_id=ziel, quelle=ort_id)
+            storage._save(storage.WWS_PATH, "lagerorte", rest)
+
     def _positionen_buchen(self, items, ort_id, *, typ, info, benutzer, nur_bestand=False):
         storno = typ == "Storno"
         with storage.transaction():
@@ -208,12 +267,13 @@ class LagerbewegungService:
                 if nur_bestand and bo is None:
                     continue
                 delta = menge if storno else -menge
+                zeilenort=self._ort_pruefen(orte,item.get("reserviert_lagerort_id") or ort_id) if storno else ort_id
                 if bo is not None:
-                    self._delta(bo, ort_id, delta)
+                    self._delta(bo, zeilenort, delta)
                     self._bestand_setzen(art, bo)
                     self._aendern(art, rev)
                 self._journal(typ, art, delta,
-                              ek, info, orte[ort_id], benutzer, ort_id=ort_id)
+                              ek, info, orte[zeilenort], benutzer, ort_id=zeilenort)
                 if art["name"] not in aktualisiert:
                     aktualisiert.append(art["name"])
             return aktualisiert

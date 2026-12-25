@@ -3,7 +3,7 @@
 Die Logik zum Speichern der jeweiligen Registry bleibt in den Panels.
 Dieses Modul behandelt nur die Darstellung und Bedienung.
 """
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QFormLayout, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QDialog,
@@ -61,28 +61,148 @@ def editor_zeigen(splitter):
     splitter.setSizes([listen_hoehe, max(390, hoehe - listen_hoehe)])
 
 
-def editor_dialog_einsetzen(parent, editor, tabs, *, preview=None):
+from ui.literal_tabs import LiteralTabWidget
+
+
+class RegistryTabWidget(LiteralTabWidget):
+    sichtbarkeitGeaendert = Signal(int, bool)
+
+    def setTabVisible(self, index, sichtbar):
+        was_sichtbar = self.isTabVisible(index)
+        super().setTabVisible(index, sichtbar)
+        if was_sichtbar != bool(sichtbar):
+            self.sichtbarkeitGeaendert.emit(index, bool(sichtbar))
+
+
+def _durchgehende_registerleiste(dialog, tabs, layout):
+    from PySide6.QtWidgets import QTabBar
+    leiste = QTabBar(dialog)
+    leiste.setObjectName("registryEditorRegister")
+    leiste.setDocumentMode(True)
+    leiste.setUsesScrollButtons(True)
+    leiste.setExpanding(False)
+    leiste.setDrawBase(False)
+    leiste.setStyleSheet(tabs.styleSheet())
+    for i in range(tabs.count()):
+        titel = tabs.tabText(i)
+        leiste.addTab(titel.replace("&", "&&"))
+        leiste.setTabToolTip(i, titel)
+        leiste.setTabVisible(i, tabs.isTabVisible(i))
+        leiste.setTabEnabled(i, tabs.isTabEnabled(i))
+    leiste.setCurrentIndex(tabs.currentIndex())
+    leiste.currentChanged.connect(tabs.setCurrentIndex)
+    tabs.currentChanged.connect(leiste.setCurrentIndex)
+    tabs.sichtbarkeitGeaendert.connect(leiste.setTabVisible)
+    tabs.tabBar().hide()
+    layout.insertWidget(0, leiste)
+    dialog.registerleiste = leiste
+
+
+class RegistryEditorDialog(QDialog):
+    platzGeaendert = Signal()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.property("festeRegister"):
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, self, self._fensterrahmen_begrenzen)
+
+    def _fensterrahmen_begrenzen(self):
+        if not self.isVisible():
+            return
+        arbeitsflaeche = self.screen().availableGeometry().adjusted(10, 10, -10, -10)
+        rahmen = self.frameGeometry()
+        ränder_x = max(0, rahmen.width() - self.width())
+        ränder_y = max(0, rahmen.height() - self.height())
+        self.resize(min(self.width(), arbeitsflaeche.width() - ränder_x),
+                    min(self.height(), arbeitsflaeche.height() - ränder_y))
+        rahmen = self.frameGeometry()
+        x = max(arbeitsflaeche.left(), min(rahmen.left(), arbeitsflaeche.right() - rahmen.width() + 1))
+        y = max(arbeitsflaeche.top(), min(rahmen.top(), arbeitsflaeche.bottom() - rahmen.height() + 1))
+        self.move(x, y)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.platzGeaendert.emit()
+
+
+class RegistryEditorInhalt(QWidget):
+    """Titel für den Fensterrahmen ohne zweite, mitscrollende Überschrift."""
+    def __init__(self, titel, parent=None):
+        super().__init__(parent)
+        self._titel = titel
+
+    def title(self):
+        return self._titel
+
+    def setTitle(self, titel):
+        self._titel = titel
+
+
+def _formularseiten_scrollen(tabs):
+    from PySide6.QtCore import QSignalBlocker
+    with QSignalBlocker(tabs):
+        vorher = tabs.currentIndex()
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            form = page.layout()
+            if not isinstance(form, QFormLayout):
+                continue  # Formular-Designer, Listen und Mail haben eigene Größenlogik.
+            form.setContentsMargins(16, 14, 16, 12)
+            form.setHorizontalSpacing(16)
+            form.setVerticalSpacing(7)
+            form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+            # Die Dropdownliste darf breite Einträge vollständig zeigen,
+            # aber der geschlossene Picker darf insbesondere bei breiten
+            # Systemschriftmetriken die ganze Formularseite nicht aufspreizen.
+            from PySide6.QtWidgets import QComboBox
+            for combo in page.findChildren(QComboBox):
+                if combo.minimumWidth() != combo.maximumWidth():
+                    policy = combo.sizePolicy()
+                    policy.setHorizontalPolicy(QSizePolicy.Ignored)
+                    combo.setSizePolicy(policy)
+                    combo.setMinimumWidth(max(100, combo.minimumWidth()))
+                    combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                    combo.setMinimumContentsLength(8)
+            name = tabs.tabText(i)
+            tabs.removeTab(i)
+            scroll = QScrollArea()
+            scroll.setObjectName("registryEditorPageScroll")
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            tabs.insertTab(i, scroll, name)
+        tabs.setCurrentIndex(vorher)
+
+
+def editor_dialog_einsetzen(parent, editor, tabs, *, preview=None, aktionen=None,
+                            feste_register=False):
     """Eigenständiges modales Editorfenster statt eingeklemmtem Splitter.
 
     Die bereits aufgebauten Formularseiten behalten ihren Widgetbaum und
     Signalverbindungen; nur ihr äußerer Container wird in den Dialog gehängt.
     """
     from ui.sizing import fit_to_screen
-    dialog = QDialog(parent)
+    dialog = RegistryEditorDialog(parent)
     dialog.setObjectName("registryEditorDialog")
     dialog.setModal(True)
     layout = QVBoxLayout(dialog)
     layout.setContentsMargins(8, 8, 8, 8)
     layout.setSpacing(0)
-    scroller = QScrollArea(dialog)
-    scroller.setObjectName("registryEditorAdaptiveScroll")
-    scroller.setFrameShape(QFrame.NoFrame)
-    scroller.setWidgetResizable(True)
-    scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-    scroller.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-    scroller.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-    scroller.setMinimumSize(0, 0)
-    scroller.setWidget(editor)
+    if feste_register:
+        dialog.setProperty("festeRegister", True)
+        _formularseiten_scrollen(tabs)
+        scroller = editor
+    else:
+        scroller = QScrollArea(dialog)
+        scroller.setObjectName("registryEditorAdaptiveScroll")
+        scroller.setFrameShape(QFrame.NoFrame)
+        scroller.setWidgetResizable(True)
+        scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroller.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroller.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        scroller.setMinimumSize(0, 0)
+        scroller.setWidget(editor)
     if preview is None:
         layout.addWidget(scroller, 1)
     else:
@@ -94,6 +214,10 @@ def editor_dialog_einsetzen(parent, editor, tabs, *, preview=None):
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([850, 470])
         layout.addWidget(splitter, 1)
+    if aktionen is not None:
+        # Der Dialogfuß ist niemals Teil der scrollbaren Formulare.
+        layout.setSpacing(6)
+        layout.addLayout(aktionen)
     tabs.setDocumentMode(True)
     tabs.setUsesScrollButtons(True)
     tabs.setElideMode(Qt.ElideNone)
@@ -101,6 +225,39 @@ def editor_dialog_einsetzen(parent, editor, tabs, *, preview=None):
     tabs.tabBar().setDrawBase(False)
     for i in range(tabs.count()):
         tabs.setTabToolTip(i, tabs.tabText(i))
+    if feste_register:
+        _durchgehende_registerleiste(dialog, tabs, layout)
+
+        def auf_arbeitsflaeche():
+            fit_to_screen(dialog, 1240, 770, min_w=540, min_h=400)
+            for i in range(tabs.count()):
+                page = tabs.widget(i)
+                if isinstance(page, QScrollArea):
+                    page.verticalScrollBar().setValue(0)
+                    page.horizontalScrollBar().setValue(0)
+
+        dialog._sortware_resize = auf_arbeitsflaeche
+        auf_arbeitsflaeche()
+        editor.hide()
+        return dialog
+
+    if aktionen is not None:
+        # Auf diesem Dialog ändern weder Seitenminimum noch PDF/Bon den
+        # Fensterrahmen. Nur beim Öffnen auf die aktuelle Arbeitsfläche passen.
+        def auf_arbeitsflaeche():
+            fit_to_screen(dialog, 1260, 750, min_w=540, min_h=400)
+            scroller.horizontalScrollBar().setValue(0)
+            scroller.verticalScrollBar().setValue(0)
+
+        dialog._sortware_resize = auf_arbeitsflaeche
+        def scroll_position_zuruecksetzen(*_):
+            scroller.horizontalScrollBar().setValue(0)
+            scroller.verticalScrollBar().setValue(0)
+        tabs.currentChanged.connect(scroll_position_zuruecksetzen)
+        auf_arbeitsflaeche()
+        editor.hide()
+        return dialog
+
     # Breite und Höhe richten sich nach der aktiven Seite – kurze
     # Stammdatenmasken belegen nicht mehr die gesamte Arbeitsfläche.
     from PySide6.QtWidgets import QApplication
@@ -159,6 +316,7 @@ def kompakte_formulare(tabs, breite=860):
             continue
         formular.setContentsMargins(22, 22, 22, 16)
         formular.setHorizontalSpacing(20)
+        formular.setRowWrapPolicy(QFormLayout.WrapLongRows)
         formular.setVerticalSpacing(12)
         formular.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         formular.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -171,22 +329,89 @@ def kompakte_formulare(tabs, breite=860):
     tabs.setCurrentIndex(0)
 
 
+def registry_symbolknopf(parent, symbol, beschriftung, aktion):
+    from PySide6.QtCore import QSize
+    from PySide6.QtWidgets import QPushButton
+    from ui.ribbon import ICONS
+    from ui.shell import svg_icon
+
+    knopf = QPushButton(parent)
+    knopf.setProperty("class", "secondary")
+    knopf.setIcon(svg_icon(ICONS[symbol], "#72ad92", 18))
+    knopf.setIconSize(QSize(18, 18))
+    knopf.setFixedSize(32, 32)
+    knopf.setToolTip(beschriftung)
+    knopf.setAccessibleName(beschriftung)
+    knopf.setAutoDefault(False)
+    knopf.clicked.connect(aktion)
+    return knopf
+
+
 def folgetypen_raster(namen, erzeugen, spalten=4):
-    """Breite Chip-Reihen vermeiden, damit Dialoge auch schmal nutzbar sind."""
-    from PySide6.QtWidgets import QGridLayout
+    """Erreichbare Chips in Zeilen nach verfügbarer Breite statt fixer Spalten."""
+    from PySide6.QtCore import QRect, QSize
+    from PySide6.QtWidgets import QLayout
+
+    class ChipLayout(QLayout):
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.items = []
+            self.setContentsMargins(0, 0, 0, 0)
+            self.setSpacing(7)
+
+        def addItem(self, item):
+            self.items.append(item)
+
+        def count(self):
+            return len(self.items)
+
+        def itemAt(self, index):
+            return self.items[index] if 0 <= index < len(self.items) else None
+
+        def takeAt(self, index):
+            return self.items.pop(index) if 0 <= index < len(self.items) else None
+
+        def hasHeightForWidth(self):
+            return True
+
+        def minimumSize(self):
+            return QSize(max((i.minimumSize().width() for i in self.items), default=0),
+                         max((i.minimumSize().height() for i in self.items), default=0))
+
+        def sizeHint(self):
+            minimum = self.minimumSize()
+            breite = min(660, minimum.width() * spalten + self.spacing() * (spalten - 1))
+            return QSize(breite, self.heightForWidth(breite))
+
+        def setGeometry(self, rect):
+            super().setGeometry(rect)
+            self._ordnen(rect, True)
+
+        def heightForWidth(self, breite):
+            return self._ordnen(QRect(0, 0, breite, 0), False)
+
+        def _ordnen(self, rect, anwenden):
+            x = y = h = 0
+            abstand = self.spacing()
+            for item in self.items:
+                w, zeilenhoehe = item.sizeHint().width(), item.sizeHint().height()
+                if x and x + w > rect.width():
+                    y += h + abstand
+                    x = h = 0
+                if anwenden:
+                    item.setGeometry(QRect(rect.x() + x, rect.y() + y, w, zeilenhoehe))
+                x += w + abstand
+                h = max(h, zeilenhoehe)
+            return y + h
+
     raster_widget = QWidget()
-    raster = QGridLayout(raster_widget)
-    raster.setContentsMargins(0, 0, 0, 0)
-    raster.setHorizontalSpacing(7)
-    raster.setVerticalSpacing(7)
+    raster = ChipLayout(raster_widget)
     result = {}
-    for i, name in enumerate(namen):
+    for name in namen:
         chip = erzeugen(name)
-        # Keine kachelbreiten, die sich mit der gesamten Dialogbreite
-        # aufblasen. Der Workflow bleibt bewusst eine kompakte Chip-Auswahl.
         chip.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         chip.setToolTip(f"{name} als Folgedokument erlauben")
-        raster.addWidget(chip, i // spalten, i % spalten, Qt.AlignLeft)
+        raster.addWidget(chip)
         result[name] = chip
     return raster_widget, result
 

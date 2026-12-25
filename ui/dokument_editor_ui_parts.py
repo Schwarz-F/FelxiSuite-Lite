@@ -4,10 +4,10 @@ Die Komponenten erhalten ausschliesslich den bereits initialisierten Editor.
 Fachlogik (Speichern, Nummern, Rendern, Zahlungen) bleibt in den
 zugehörigen Mixins. Alle Widget-Attribute und Signals bleiben identisch.
 """
-from PySide6.QtCore import Qt, QMargins, QTimer, QSignalBlocker
+from PySide6.QtCore import Qt, QMargins, QSize, QTimer, QSignalBlocker
 from PySide6.QtGui import QFont, QStandardItemModel
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QTableWidget, QVBoxLayout, QWidget,
 )
@@ -18,6 +18,21 @@ from core.doktypen import erstellbare_typen
 
 from core.girocode import girocode_aktiv
 from ui.positionen_toolbar import positionen_werkzeug
+
+
+def _kopf_empfaenger_spalten(*formen):
+    """Gemeinsame natürliche Beschriftungsbreite, auch für ausgeblendete Zeilen."""
+    labels = []
+    for form in formen:
+        for i in range(form.rowCount()):
+            item = form.itemAt(i, QFormLayout.ItemRole.LabelRole)
+            label = item.widget() if item is not None else None
+            if isinstance(label, QLabel):
+                label.ensurePolished()
+                labels.append(label)
+    breite = max((label.sizeHint().width() for label in labels), default=0)
+    for label in labels:
+        label.setMinimumWidth(breite)
 
 
 class _KundennrEdit(QLineEdit):
@@ -39,6 +54,325 @@ class _KundennrEdit(QLineEdit):
 class DokumentEditorUiMixin:
     """Separate Oberfläche für Standardfelder, Aktionen und Vorschau."""
 
+    def _baue_server_entwurf(self, context):
+        """Derselbe native Editor, nur die tatsächlich angebundenen Bereiche."""
+        from ui.sizing import fit_to_screen
+        from ui.kit import fmt_eur
+        from PySide6.QtWidgets import QAbstractItemView
+        self._server_draft_context = context
+        self.data = {}
+        self.setWindowTitle("Auftragsentwurf " + ("bearbeiten" if context.revision else "erstellen"))
+        self.setModal(True)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
+        data = context.data
+        self.gb_e = QGroupBox("Empfänger")
+        form = QFormLayout(self.gb_e)
+        self.customer = self.name_combo = self._server_picker(context.customers,
+            (data.get("customer_id"),data.get("customer_revision")),data.get("customer_snapshot"))
+        self.customer.setAccessibleName("Kunde für Auftragsentwurf")
+        form.addRow("Kunde", self.customer)
+        self.note = QPlainTextEdit(str(data.get("note", "")))
+        self.note.setMaximumHeight(90)
+        form.addRow("Notiz", self.note)
+        outer.addWidget(self.gb_e)
+        self.gb_p = QGroupBox("Positionen")
+        hp = QHBoxLayout(self.gb_p)
+        hp.setSpacing(8)
+        tools = QVBoxLayout()
+        positionen_werkzeug(tools, "+", "Artikel hinzufügen", lambda: self._server_add_line(), cls=None)
+        positionen_werkzeug(tools, "−", "Markierte Position entfernen", self._server_remove_line)
+        tools.addStretch()
+        hp.addLayout(tools)
+        vp = QVBoxLayout()
+        labels=["Artikel / Preis (brutto)", "Menge"]
+        if context.allow_line_kind:labels.append("Art")
+        self.table = QTableWidget(0,len(labels))
+        self.table.setHorizontalHeaderLabels(labels)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setMinimumHeight(180)
+        vp.addWidget(self.table, 1)
+        for line in data.get("lines", []):
+            self._server_add_line(line)
+        if not self.table.rowCount():
+            self._server_add_line()
+        totals=data.get("totals") or {}
+        self.total = QLabel("Gespeicherte Serverberechnung: " + (fmt_eur(totals["gross"])+" brutto" if "gross" in totals else "noch nicht berechnet"))
+        self.total.setWordWrap(True)
+        self.total.setToolTip("Die angezeigte Summe ist die zuletzt gespeicherte Serverberechnung, keine Live-Vorschau.")
+        vp.addWidget(self.total)
+        hp.addLayout(vp, 1)
+        outer.addWidget(self.gb_p, 1)
+        self.error = QLabel("")
+        self.error.setWordWrap(True)
+        self.error.hide()
+        outer.addWidget(self.error)
+        footer = QHBoxLayout()
+        self.btn_cancel = QPushButton("Abbrechen")
+        self.btn_cancel.setProperty("class", "secondary")
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton("Entwurf speichern")
+        self.btn_ok.clicked.connect(self.accept)
+        footer.addWidget(QLabel("Unverbindlicher Entwurf · keine Dokumentausgabe"),1)
+        footer.addWidget(self.btn_cancel)
+        footer.addWidget(self.btn_ok)
+        outer.addLayout(footer)
+        fit_to_screen(self,830,620,min_w=500,min_h=410)
+
+    def _baue_server_bestaetigten_auftrag(self,context):
+        """Derselbe native Auftragsdialog, unveränderlicher interner Snapshot."""
+        from ui.sizing import fit_to_screen
+        from ui.kit import fmt_eur
+        from PySide6.QtWidgets import QAbstractItemView,QTableWidgetItem
+        self._server_draft_context=context;self.data={}
+        self.setWindowTitle("Interner Serverauftrag – nur lesen");self.setModal(True)
+        data=context.data
+        outer=QVBoxLayout(self);outer.setContentsMargins(8,8,8,8);outer.setSpacing(8)
+        self._server_order_number_label=QLabel("Interne Server-Auftragsnummer: "+context.number)
+        self._server_order_number_label.setTextFormat(Qt.PlainText);outer.addWidget(self._server_order_number_label)
+        self.gb_e=QGroupBox("Empfänger");form=QFormLayout(self.gb_e)
+        company=data["company_profile_snapshot"]
+        self._server_company_label=QLabel("\n".join([company["name"],*company["adresse_zeilen"]]));self._server_company_label.setTextFormat(Qt.PlainText);self._server_company_label.setWordWrap(True)
+        form.addRow("Gespeichertes Firmenprofil",self._server_company_label)
+        customer=data["customer_snapshot"]
+        self.customer=self.name_combo=QComboBox();self.customer.addItem(customer["kundennr"]+" · "+customer["name"]);self.customer.setEnabled(False)
+        form.addRow("Kunde",self.customer)
+        self.note=QPlainTextEdit(str(data.get("note","")));self.note.setReadOnly(True);self.note.setMaximumHeight(90);form.addRow("Notiz",self.note)
+        outer.addWidget(self.gb_e)
+        self.gb_p=QGroupBox("Positionen");layout=QVBoxLayout(self.gb_p)
+        self.table=QTableWidget(len(data["lines"]),4)
+        self.table.setHorizontalHeaderLabels(["Artikel","Menge","MwSt.","Brutto"])
+        self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for i,line in enumerate(data["lines"]):
+            product=line["product_snapshot"]
+            for col,value in enumerate((product.get("artikelnr","")+" · "+product.get("name",""),line["quantity"],product.get("tax_rate","")+" %",fmt_eur(line["gross"]))):
+                self.table.setItem(i,col,QTableWidgetItem(value))
+        layout.addWidget(self.table,1)
+        self.total=QLabel("Gespeicherte Serverberechnung: "+fmt_eur(data["totals"]["gross"])+" brutto")
+        layout.addWidget(self.total);outer.addWidget(self.gb_p,1)
+        self.error=QLabel("Intern bestätigt · keine Rechnung, Zahlung, Lagerbuchung oder externe Ausstellung")
+        self.error.setWordWrap(True);outer.addWidget(self.error)
+        footer=QHBoxLayout();footer.addStretch();close=QPushButton("Schließen");close.setProperty("class","secondary");close.clicked.connect(self.reject);footer.addWidget(close);outer.addLayout(footer)
+        fit_to_screen(self,830,620,min_w=500,min_h=410)
+
+    def _baue_server_folgebeleg(self,context):
+        """Known server document types in the existing native document editor."""
+        from ui.sizing import fit_to_screen
+        from ui.kit import fmt_eur
+        from PySide6.QtWidgets import QAbstractItemView,QTableWidgetItem
+        self._server_draft_context=context;self.data={}
+        self.setWindowTitle("Neues Dokument – Entwurf" if context.create else "Folgebelegentwurf – bearbeiten" if context.edit else "Folgebelegentwurf – lesen")
+        self.setModal(True)
+        outer=QVBoxLayout(self);outer.setContentsMargins(8,8,8,8)
+        self.gb_e=QGroupBox("Allgemein");form=QFormLayout(self.gb_e)
+        self.typ_combo=QComboBox(self)
+        for kind in context.options:self.typ_combo.addItem(kind,kind)
+        self.typ_combo.setEnabled(context.create)
+        if context.create:form.addRow("Dokumenttyp",self.typ_combo)
+        else:
+            self.typ_combo.hide()
+            self._server_type_label=QLabel(self.typ_combo.currentText())
+            self._server_type_label.setTextFormat(Qt.PlainText)
+            form.addRow("Dokumenttyp",self._server_type_label)
+        self._server_order_number_label=QLabel(context.number);self._server_order_number_label.setTextFormat(Qt.PlainText)
+        form.addRow("Zugehöriger Auftrag",self._server_order_number_label)
+        data=context.data
+        self._server_company_label=QLabel(data["company_profile_snapshot"]["name"]);self._server_company_label.setTextFormat(Qt.PlainText)
+        form.addRow("Firma",self._server_company_label)
+        self.customer=self.name_combo=QComboBox(self);self.customer.addItem(data["customer_snapshot"]["kundennr"]+" | "+data["customer_snapshot"]["name"])
+        self.customer.setEnabled(False);self.customer.hide()
+        self._server_recipient_label=QLabel(self.customer.currentText());self._server_recipient_label.setTextFormat(Qt.PlainText)
+        self._server_recipient_label.setWordWrap(True);form.addRow("Empfänger",self._server_recipient_label)
+        self.note=QPlainTextEdit();self.note.setReadOnly(not context.editable);self.note.setMaximumHeight(65)
+        outer.addWidget(self.gb_e)
+        self._followup_fields={};self._followup_pages={}
+        if context.allow_details:
+            from PySide6.QtWidgets import QTabWidget
+            from ui.formular_zeitfelder import VertragsDatumEingabe
+            from ui.sizing import wrap_in_scroll
+            from server.followup_details import COMMON,TYPED,DATE_FIELDS,LABELS
+            limits=dict(COMMON)
+            for typed in TYPED.values():limits.update(typed)
+            self._followup_tabs=QTabWidget(self);outer.addWidget(self._followup_tabs)
+            def fields(keys,parent):
+                form=QFormLayout(parent);form.setContentsMargins(8,8,8,8)
+                for key in keys:
+                    if key=="note":field=self.note
+                    elif key in DATE_FIELDS:field=VertragsDatumEingabe(parent)
+                    else:field=QLineEdit(parent)
+                    if isinstance(field,QLineEdit):
+                        field.setMaxLength(limits[key])
+                    if key=="note":field.setPlainText(context.details.get(key,""))
+                    else:field.setText(context.details.get(key,""))
+                    field.setReadOnly(not context.editable)
+                    if isinstance(field,QLineEdit):
+                        for action in field.actions():action.setEnabled(context.editable)
+                    self._followup_fields[key]=field
+                    if key=="delivery_name":
+                        address_label=QLabel("Abweichende Lieferadresse")
+                        address_label.setProperty("class","title")
+                        form.addRow(address_label)
+                    if key=="delivery_postcode":continue
+                    if key=="delivery_city":
+                        place=QWidget(parent);row=QHBoxLayout(place);row.setContentsMargins(0,0,0,0);row.setSpacing(6)
+                        postal=self._followup_fields["delivery_postcode"];postal.setMaximumWidth(110)
+                        postal.setPlaceholderText("PLZ");field.setPlaceholderText("Ort")
+                        row.addWidget(postal);row.addWidget(field,1);form.addRow("PLZ / Ort",place)
+                    else:form.addRow(LABELS[key],field)
+                return form
+            general=QWidget();fields(("subject","document_date","customer_reference","note"),general)
+            self._followup_tabs.addTab(wrap_in_scroll(general),"Dokumentdaten")
+            # Construct separate type-specific pages; only the selected type is visible/serialized.
+            for kind,keys in TYPED.items():
+                if kind not in context.options:continue
+                page=QWidget();fields(tuple(keys),page)
+                self._followup_pages[kind]=wrap_in_scroll(page)
+        else:self.note.setVisible(False)
+        self.gb_p=QGroupBox("Positionen");layout=QVBoxLayout(self.gb_p)
+        self.table=QTableWidget(0,3);self.table.setHorizontalHeaderLabels(["Artikel","Menge","Art"])
+        self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        layout.addWidget(self.table,1);outer.addWidget(self.gb_p,1)
+        self.total=QLabel();layout.addWidget(self.total)
+        self.error=QLabel("Nur unverbindlicher Entwurf. Keine Ausstellung, Bestandsbuchung oder Zahlung.")
+        if context.unknown:self.error.setText(self.error.text()+" Für Lieferschein/Leistungsnachweis fehlt die Positionsart bei "+str(context.unknown)+" Position(en).")
+        self.error.setWordWrap(True);outer.addWidget(self.error)
+        def render():
+            if self._server_draft_context is None:return
+            kind=self.typ_combo.currentData()
+            if context.allow_details:
+                if self._followup_tabs.count()>1:self._followup_tabs.removeTab(1)
+                page=self._followup_pages.get(kind)
+                if page is not None:self._followup_tabs.addTab(page,{"Bestellbestätigung":"Termin","Lieferschein":"Lieferdaten","Leistungsnachweis":"Leistungsdaten"}[kind])
+            lines=[data["lines"][i-1] for i in context.options[kind]] if context.create else data["lines"]
+            self.table.setRowCount(len(lines))
+            for i,line in enumerate(lines):
+                prod=line["product_snapshot"]
+                for col,value in enumerate((prod["artikelnr"]+" | "+prod["name"],line["quantity"],line.get("art","Nicht zugeordnet"))):
+                    self.table.setItem(i,col,QTableWidgetItem(value))
+            self.total.setText(fmt_eur(data["totals"]["gross"])+" brutto" if kind=="Bestellbestätigung" else "")
+        self.typ_combo.currentIndexChanged.connect(render);render()
+        footer=QHBoxLayout();footer.addStretch()
+        close=QPushButton("Abbrechen" if context.editable else "Schließen");close.setProperty("class","secondary");close.clicked.connect(self.reject);footer.addWidget(close)
+        if context.editable:
+            self.btn_ok=QPushButton("Entwurf speichern");self.btn_ok.clicked.connect(self.accept);footer.addWidget(self.btn_ok)
+        outer.addLayout(footer)
+        fit_to_screen(self,900,740,min_w=500,min_h=450)
+
+    def _server_followup_values(self,kind):
+        from server.followup_details import COMMON,TYPED,normalize_details
+        if not self._server_draft_context.allow_details:return {}
+        values={}
+        for key in (*COMMON,*TYPED[kind]):
+            field=self._followup_fields[key]
+            values[key]=field.toPlainText() if key=="note" else field.text()
+        return normalize_details(kind,values)
+
+    @staticmethod
+    def _server_picker(records, selected, snapshot=None):
+        from ui.kit import fmt_eur
+        box = QComboBox()
+        box.addItem("Auswählen", None)
+        for reference, label in records.items():
+            text = f"{label[0]} · {label[1]}"
+            if len(label)>2:
+                text += " · " + fmt_eur(label[2])
+            box.addItem(text, reference)
+            if reference == selected:
+                box.setCurrentIndex(box.count()-1)
+        if selected[0] and selected not in records:
+            # Alte Stände niemals stillschweigend aktualisieren oder als
+            # gültige Auswahl speichern. Nutzer überprüft die neuen Daten.
+            snapshot = snapshot or {}
+            box.setItemText(0, f"{snapshot.get('name','Älterer Stand')} · bitte neu auswählen")
+        return box
+
+    def _server_add_line(self, line=None):
+        if self.table.rowCount() >= 100:
+            return
+        line = line or {}
+        i = self.table.rowCount()
+        self.table.insertRow(i)
+        product = self._server_picker(self._server_draft_context.products,
+            (line.get("product_id"),line.get("product_revision")),line.get("product_snapshot"))
+        product.setAccessibleName("Artikel")
+        quantity = QLineEdit(str(line.get("quantity","1")))
+        quantity.setAccessibleName("Menge")
+        self.table.setCellWidget(i,0,product)
+        self.table.setCellWidget(i,1,quantity)
+        if self._server_draft_context.allow_line_kind:
+            art=QComboBox()
+            art.addItem("Nicht zugeordnet",None)
+            for value in ("Ware","Dienstleistung"):art.addItem(value,value)
+            art.setCurrentIndex(max(0,art.findData(line.get("art"))))
+            self.table.setCellWidget(i,2,art)
+
+    def _server_remove_line(self):
+        if self.table.currentRow()>=0:
+            self.table.removeRow(self.table.currentRow())
+
+    def _server_entwurf_uebernehmen(self):
+        context = self._server_draft_context
+        if context is None or not context.valid_host(self.app):
+            self.force_close_server_draft()
+            return False
+        customer = self.customer.currentData()
+        try:
+            if not customer:
+                raise ValueError("Bitte aktuell freigegebenen Kunden auswählen.")
+            lines = []
+            for i in range(self.table.rowCount()):
+                product = self.table.cellWidget(i,0).currentData()
+                if not product:
+                    raise ValueError(f"Position {i+1}: aktuellen Artikel auswählen.")
+                line={"product_id":product[0],"product_revision":product[1],
+                      "quantity":self.table.cellWidget(i,1).text().strip().replace(",",".")}
+                if context.allow_line_kind:
+                    art=self.table.cellWidget(i,2).currentData()
+                    if art is not None:line["art"]=art
+                lines.append(line)
+            values = {"customer_id":customer[0], "customer_revision":customer[1],
+                      "lines":lines, "note":self.note.toPlainText().strip()}
+            context.prepare_save(values) # Allowlist und Referenzen prüfen.
+            self.data = values
+        except (ValueError, PermissionError) as exc:
+            self.error.setText(str(exc)); self.error.show()
+            return False
+        return True
+
+    def force_close_server_draft(self):
+        """Bei Lock/Ablauf auch Kataloge und bereits eingegebene Daten löschen."""
+        if not getattr(self,"_is_server_draft",False) or self._server_draft_context is None:
+            return
+        self.data.clear()
+        self._server_draft_context = None
+        if hasattr(self,"_followup_fields"):
+            for dialog in self.findChildren(QDialog):
+                if dialog.isVisible():QDialog.reject(dialog)
+        self.customer.clear(); self.note.clear(); self.table.setRowCount(0)
+        if hasattr(self,"typ_combo"):self.typ_combo.clear()
+        for field in getattr(self,"_followup_fields",{}).values():field.clear()
+        self.total.clear(); self.error.clear()
+        for name in ("_server_order_number_label","_server_company_label","_server_type_label","_server_recipient_label"):
+            label=getattr(self,name,None)
+            if label is not None:label.clear()
+        if self.isVisible():
+            QDialog.reject(self)
+
+    def _kopfgruppen_titel(self, basis):
+        kontext = getattr(self, "_vertrags_folge", None) or {}
+        gespeicherter_link = (getattr(self, "rec", None) or {}).get("vertragsbezug") or {}
+        nummer = kontext.get("anzeige_vertragsnummer") or gespeicherter_link.get("vertragsnummer") or ""
+        if nummer:
+            return f"{basis} (Vertrag {str(nummer).replace('&', '&&')})"
+        if self.bestellnr:
+            return f"{basis} (Auftrag {self.bestellnr})"
+        return basis
+
     def _baue_kopf_empfaenger(self, left, rec, auftragsarten, abo_intervalle):
         # ---------------- Kopf ----------------
         # Typ direkt in der Gruppenüberschrift (kein separates Typ-Feld)
@@ -46,9 +380,7 @@ class DokumentEditorUiMixin:
         # Bestellungen/Aufträgen 'Auftrag' – wechselt NICHT mit der
         # Auftragsart.
         gb_titel = "Auftrag" if self.typ == "Bestellung" else "Dokument"
-        self.gb_k = QGroupBox(gb_titel
-                              + (f" (Auftrag {self.bestellnr})"
-                                 if self.bestellnr else ""))
+        self.gb_k = QGroupBox(self._kopfgruppen_titel(gb_titel))
         gb_k = self.gb_k
         fk = QFormLayout(gb_k)
         fk.setHorizontalSpacing(12)
@@ -64,8 +396,20 @@ class DokumentEditorUiMixin:
             arten = list(dict.fromkeys(
                 (load_settings(include_secrets=False).get("auftragsarten") or auftragsarten)
                 + konfig_arten))
-            self.auftragsart.addItems([a for a in arten
-                                      if a not in ("Reiseplanung", "Reiseauftrag")])
+            from core.vertragstypen import allgemeine_vertragstypen
+            from ui.dokument_auftragsvertrag_mixin import VERTRAG, DIENSTLEISTUNGSVERTRAG, REISEVERTRAG
+            vertragsnamen = {VERTRAG, DIENSTLEISTUNGSVERTRAG, REISEVERTRAG,
+                             *allgemeine_vertragstypen(nur_aktive=False)}
+            gesperrte_namen = {name.casefold() for name in vertragsnamen | {"Reiseplanung", "Reiseauftrag"}}
+            arten = [a for a in arten if a.casefold() not in gesperrte_namen]
+            altart = (rec or {}).get("auftragsart")
+            if altart and altart not in arten:
+                # Bestandsaufträge behalten ihren ursprünglichen Typ; er
+                # ist für neue Aufträge oder unberechtigte Nutzende kein Bypass.
+                arten.append(altart)
+            if getattr(self, "_vertragsanlage", False):
+                arten.append(VERTRAG)
+            self.auftragsart.addItems(arten)
             fk.addRow("Auftragsart:", self.auftragsart)
 
             # ----- Ausgabe: digital oder Brief (umschlagoptimiert) -----
@@ -113,13 +457,20 @@ class DokumentEditorUiMixin:
             self.e_abo_tag.setSpecialValueText("Auftragsdatum")
             self.e_abo_tag.setFixedWidth(140)
             abo_tag_row.addWidget(self.e_abo_tag)
-            self.lbl_abo_tag_hinweis = QLabel(
-                "(0 = am Tag des Auftragsdatums abrechnen; in "
-                "kürzeren Monaten zum Monatsende)")
-            abo_tag_row.addWidget(self.lbl_abo_tag_hinweis, 1)
+            abrechnungshilfe = ("Bei „Auftragsdatum“ gilt dessen Kalendertag. "
+                               "In kürzeren Monaten wird am Monatsende abgerechnet.")
+            for widget in (self.e_abo_tag, self.lbl_abo_tag):
+                widget.setToolTip(abrechnungshilfe)
+            self.e_abo_tag.setAccessibleDescription(abrechnungshilfe)
             fk.addRow(self.lbl_abo_tag, abo_tag_row)
 
             def _art_changed(t):
+                if getattr(self, "_vertragsseite", None) is not None:
+                    if t == VERTRAG:
+                        self._vertragsart_gewechselt()
+                        return
+                    if self._vertragsmodus:
+                        self._vertragsmodus_wechseln(False)
                 # Intervall/Laufzeit/Abrechnungstag nur bei wiederkehrenden
                 # Auftragsarten (Registry, Standard: 'Abonnement')
                 if getattr(self, "form_tabs", None) is not None:
@@ -134,7 +485,6 @@ class DokumentEditorUiMixin:
                 self.e_abo_ende.setVisible(vis)
                 self.lbl_abo_tag.setVisible(vis)
                 self.e_abo_tag.setVisible(vis)
-                self.lbl_abo_tag_hinweis.setVisible(vis)
                 # Benutzerdefinierte Kopfbereiche pro Auftragsart.
                 # Pflichtfelder Auftragsart und Nummer bleiben immer sichtbar.
                 kopffelder = self._aktive_formular_cfg().get("auftrag_kopffelder") or {}
@@ -150,7 +500,6 @@ class DokumentEditorUiMixin:
                 self.e_abo_ende.setVisible(vis and kopffelder.get("intervall", True))
                 self.lbl_abo_tag.setVisible(vis and kopffelder.get("abrechnungstag", True))
                 self.e_abo_tag.setVisible(vis and kopffelder.get("abrechnungstag", True))
-                self.lbl_abo_tag_hinweis.setVisible(vis and kopffelder.get("abrechnungstag", True))
                 # Button/Vorschau an die Auftragsart anpassen
                 if getattr(self, "btn_ok", None):
                     self.btn_ok.setText(f"{t} erstellen")
@@ -178,6 +527,9 @@ class DokumentEditorUiMixin:
         self.typ_combo = None
         if self.typ != "Bestellung":
             erlaubt = erstellbare_typen(mit_auftrag=bool(self.bestellnr))
+            if getattr(self, "_vertrags_folge", None):
+                from services.vertragsfolgen import dokumenttypen
+                erlaubt = [typ for typ in erlaubt if typ in dokumenttypen()]
             if self.typ not in erlaubt:
                 erlaubt = sorted(erlaubt + [self.typ])
             else:
@@ -248,6 +600,7 @@ class DokumentEditorUiMixin:
         fe = QFormLayout(gb_e)
         fe.setHorizontalSpacing(12)
         nrow = QHBoxLayout()
+        nrow.setProperty("responsiveAlignedField", True)
         nrow.setSpacing(8)
         self.name_combo = QComboBox()
         self._kunden_name_model = QStandardItemModel(self.name_combo)
@@ -271,15 +624,37 @@ class DokumentEditorUiMixin:
             lambda _i: self._kunde_laden(self.name_combo.currentText()))
         nrow.addWidget(self.name_combo, 1)
         b_kunde = QPushButton("Auswählen …")
+        self.b_empfaenger_auswaehlen = b_kunde
         b_kunde.setProperty("class", "secondary")
         b_kunde.setAutoDefault(False)
         b_kunde.clicked.connect(self._kunde_waehlen)
-        nrow.addWidget(b_kunde)
+        # Zusammen halten, auch wenn eine schmale Maske die Namenszeile umbricht.
+        empfaenger_aktionen = QWidget(gb_e)
+        aktionen = QHBoxLayout(empfaenger_aktionen)
+        aktionen.setProperty("responsiveFixedRow", True)
+        aktionen.setContentsMargins(0, 0, 0, 0)
+        aktionen.setSpacing(6)
+        aktionen.addWidget(b_kunde)
+        from ui.shell import svg_icon
+
+        self.b_kundendaten_speichern = QPushButton()
+        self.b_kundendaten_speichern.setProperty("class", "secondary")
+        self.b_kundendaten_speichern.setAutoDefault(False)
+        self.b_kundendaten_speichern.setFixedSize(32, 30)
+        self.b_kundendaten_speichern.setIconSize(QSize(16, 16))
+        self.b_kundendaten_speichern.setStyleSheet("padding: 2px;")
+        self.b_kundendaten_speichern.setIcon(svg_icon(
+            '<circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4m3 4 2 2 5-5"/>',
+            "#6fbf92", 16))
+        self.b_kundendaten_speichern.setToolTip("Kundendaten speichern")
+        self.b_kundendaten_speichern.setAccessibleName("Kundendaten speichern")
+        session = getattr(self.app, "session", None)
+        self.b_kundendaten_speichern.setEnabled(
+            not gesperrt and (session is None or session.darf("akt_kunden_bearbeiten")))
+        self.b_kundendaten_speichern.clicked.connect(self._kundendaten_speichern)
+        aktionen.addWidget(self.b_kundendaten_speichern)
+        nrow.addWidget(empfaenger_aktionen)
         fe.addRow("Name:", nrow)
-        # Kein Dropdown-Pfeil am Namensfeld (Eingabe + Completer genügt)
-        self.name_combo.setStyleSheet(
-            "QComboBox::drop-down { border: none; width: 0px; }"
-            "QComboBox::down-arrow { image: none; }")
         krow = QHBoxLayout()
         self.e_kundennr = _KundennrEdit(self._kunde_suchen)
         self.e_kundennr.setPlaceholderText(
@@ -295,14 +670,7 @@ class DokumentEditorUiMixin:
         fe.addRow("E-Mail:", self.e_email)
         self.e_telefon = QLineEdit()
         fe.addRow("Telefon:", self.e_telefon)
-        self.b_kundendaten_speichern = QPushButton("Kundendaten speichern")
-        self.b_kundendaten_speichern.setProperty("class", "secondary")
-        self.b_kundendaten_speichern.setAutoDefault(False)
-        session = getattr(self.app, "session", None)
-        self.b_kundendaten_speichern.setEnabled(
-            not gesperrt and (session is None or session.darf("akt_kunden_bearbeiten")))
-        self.b_kundendaten_speichern.clicked.connect(self._kundendaten_speichern)
-        fe.addRow("", self.b_kundendaten_speichern)
+        _kopf_empfaenger_spalten(fk, fe)
         left.addWidget(gb_e)
         self._perf_phase("Kopf und Empfaenger")
 
@@ -532,7 +900,9 @@ class DokumentEditorUiMixin:
             "identischem Logo, Steuerblock und Seitenaufbau öffnen; "
             "Text und Bilder lassen sich dort punktuell bearbeiten. "
             "Die globale Vorlage wird nicht verändert.")
-        self.b_reportlab_dokument.clicked.connect(self._im_reportlab_dokument_editor)
+        self._reportlab_normaltext = self.b_reportlab_dokument.text()
+        self._reportlab_normalhinweis = self.b_reportlab_dokument.toolTip()
+        self.b_reportlab_dokument.clicked.connect(self._passenden_dokumenteditor_oeffnen)
         self._word_button_aktualisieren()
         b_ok = QPushButton("Speichern" if rec
                            else f"{titel_typ} erstellen")
@@ -562,6 +932,8 @@ class DokumentEditorUiMixin:
 
         # ---------------- Vorschau (rechts) ----------------
         right_host = QWidget()
+        right_host.setObjectName("glasDokumentVorschau")
+        right_host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         right_host.setMinimumWidth(240)
         right_host.setMinimumHeight(0)
         self._designer_right_host = right_host
@@ -587,18 +959,8 @@ class DokumentEditorUiMixin:
             self.preview = None
         else:
             try:
-                from PySide6.QtPdf import QPdfDocument
-                from PySide6.QtPdfWidgets import QPdfView
-                self._pdf_doc = QPdfDocument(self)
-                self.pdf_view = QPdfView()
-                self.pdf_view.setObjectName("documentPdfPreview")
-                self.pdf_view.setDocument(self._pdf_doc)
-                self.pdf_view.verticalScrollBar().setTracking(True)
-                self.pdf_view.setPageMode(QPdfView.PageMode.MultiPage)
-                self.pdf_view.setZoomMode(QPdfView.ZoomMode.FitInView)
-                # QtPdf adds its margins to the fitted document size.
-                self.pdf_view.setDocumentMargins(QMargins())
-                self.pdf_view.setPageSpacing(0)
+                from ui.native_pdf_view import native_pdf_view
+                self._pdf_doc,self.pdf_view=native_pdf_view(self)
                 self._pdf_doc.pageCountChanged.connect(self._vorschau_seitenabstand)
                 right.addWidget(self.pdf_view, 1)
                 self.preview = None

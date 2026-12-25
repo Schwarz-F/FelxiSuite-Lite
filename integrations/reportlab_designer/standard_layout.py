@@ -8,7 +8,40 @@ TEMPLATES = Path(__file__).resolve().parents[2] / 'documents' / 'templates'
 
 
 def ist_systemquelle(source, key):
-    return bool(source and Path(source).resolve() == TEMPLATES / f'{key}.docx')
+    if not source:
+        return False
+    candidate = Path(source).resolve()
+    builtin = TEMPLATES / f'{key}.docx'
+    if candidate == builtin:
+        return True
+    # A byte-identical copy in the profile is still a stock layout. No
+    # filename-based recognition, which could mistake edited user templates.
+    try:
+        from hashlib import sha256
+        return sha256(candidate.read_bytes()).digest() == sha256(builtin.read_bytes()).digest()
+    except OSError:
+        return False
+
+
+def ist_standard_reiseplanung(source):
+    """Recognize shipped travel layouts, even when copied into the user profile."""
+    if not source:
+        return False
+    if ist_systemquelle(source, 'reiseplanung'):
+        return True
+    from hashlib import sha256
+    builtin = TEMPLATES / 'reiseplanung.docx'
+    try:
+        # Only audited stock files; never use filename or visible text alone.
+        digest = sha256(Path(source).read_bytes()).hexdigest()
+        return digest in {
+            '886499bc360cd70eac7d828ecd29774319cb71fecb09fadefa717a4faa9c58c0',
+            '33b5b6e1dd133e0a8e3f8b668ee1383463b64cf927bca64cd991b643e3c4371f',
+            '1f536d0975ca6c11da79620292a02556b6e394b62217a33def44341e5b6444be',
+            sha256(builtin.read_bytes()).hexdigest(),
+        }
+    except OSError:
+        return False
 
 
 def _document_header(spec):
@@ -32,8 +65,6 @@ def kompakter_systemstil(spec, key):
                 'table', 'spacer', 'table', 'table', 'spacer', 'paragraph']:
             del story[:6]
             story.insert(0, _title())
-        elif key == 'reiseplanung' and story and story[0]['type'] == 'table':
-            del story[0]  # Old company/logo row.
         elif key == 'reisekostenabrechnung':
             while story and '{{empfaenger.' in story[0]['props'].get('text', ''):
                 del story[0]
@@ -41,7 +72,7 @@ def kompakter_systemstil(spec, key):
             '{{#nummer}}{{nummer_label}}: {{nummer}}{{/nummer}}'
             '{{#datum}}<br/>Datum: {{datum}}{{/datum}}'
             '{{#empfaenger.kundennr}}<br/>Kundennummer: {{empfaenger.kundennr}}{{/empfaenger.kundennr}}'
-            '{{#bearbeiter}}<br/>Bearbeiter: {{bearbeiter}}{{/bearbeiter}}'
+            '{{#bearbeiter}}<br/>Issuer: {{bearbeiter}}{{/bearbeiter}}'
             '{{#referenz}}<br/>Referenz: {{referenz}}{{/referenz}}'
             '{{#leistungsinfo}}<br/>{{leistungsinfo}}{{/leistungsinfo}}'
             '{{#faellig}}<br/>Fällig am: {{faellig}}{{/faellig}}'
@@ -77,7 +108,7 @@ def kompakter_systemstil(spec, key):
         props['details_text'] = (
             'Datum: {{datum}}'
             '{{#empfaenger.kundennr}}<br/>Kundennummer: {{empfaenger.kundennr}}{{/empfaenger.kundennr}}'
-            '{{#bearbeiter}}<br/>Bearbeiter: {{bearbeiter}}{{/bearbeiter}}'
+            '{{#bearbeiter}}<br/>Issuer: {{bearbeiter}}{{/bearbeiter}}'
             '{{#referenz}}<br/>Referenz: {{referenz}}{{/referenz}}'
             '{{#leistungsinfo}}<br/>{{leistungsinfo}}{{/leistungsinfo}}'
             '{{#faellig}}<br/>Fällig am: {{faellig}}{{/faellig}}'

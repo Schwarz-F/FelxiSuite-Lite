@@ -41,6 +41,7 @@ _INITIAL_SETTINGS_PATH = SETTINGS_PATH
 DEFAULT_SPRACHE = "zpl" if platform.system() == "Darwin" else "epl"
 DEFAULT = {"rechnungen": True, "kasse": True, "warenwirtschaft": True,
            "personal": True, "bondruck": False,
+           "kommunikation": True, "dokumentvorlagen": True,
            "etikettendrucker": "", "etikett_drucker": "",
            "etikett_sprache": "epl", "etikett_medium": "luecke",
            "etikett_breite_mm": 50.0, "etikett_hoehe_mm": 30.0,
@@ -63,7 +64,6 @@ DEFAULT = {"rechnungen": True, "kasse": True, "warenwirtschaft": True,
            "a4_drucker": "", "a4_druck_dialog": False,
            # Darstellung: Ansichtsmodus der Navigation (sidebar | ribbon)
            "ansicht_modus": "sidebar",
-           "splitview_aktiv": True,
            "auftraege_getrennte_tabs": False,
            # NEU: Papier & Druck
            "papier_breite_mm": 48, "rand_links_dots": 10,
@@ -105,10 +105,16 @@ DEFAULT = {"rechnungen": True, "kasse": True, "warenwirtschaft": True,
            "ribbon_darstellung": "symbole",
            # Darstellung: Name des aktiven Themes ('' = Standard-Farbwelt)
            "theme_aktiv": "",
+           "fensterglas_modus": "aus",
+           "fensterglas_inhalt": "ausgewogen",
+           "fensterglas_macos_modus": "aus",
+           "fensterglas_macos_inhalt": "ausgewogen",
+           "theme_vorlage": "standard",
            # Ausgabe-Vorbelegung im Editor ('Digital' oder 'Brief (…)')
            "ausgabe_vorbelegung": "Digital",
            # Nach-Erstellung-Dialog (Dokumente/Aufträge): Voreinstellungen
            # der Checkboxen; 'ueberspringen' = Dialog gar nicht zeigen
+           "pos_belegmail_modus": "manuell",
            "nach_erstellung_email": True,
            "nach_erstellung_pdf": False,
            "nach_erstellung_druck": False,
@@ -122,8 +128,8 @@ SPRACHEN = [("EPL2  (Zebra LP 2824)", "epl"),
 
 # 'Personalisierung' ist KEIN Haupttab mehr (jetzt Untertab hier)
 MODUL_TABS = {
-    "Dashboard": {"rechnungen", "kasse"},
     "Aufträge": {"rechnungen", "kasse"},
+    "Finanzen": {"rechnungen", "kasse"},
     "Dokumente": {"rechnungen", "kasse"},
     "Kunden": {"rechnungen", "kasse", "warenwirtschaft"},
     "Import / Export": {"rechnungen", "warenwirtschaft"},
@@ -138,9 +144,21 @@ MODUL_TABS = {
     "Reports": {"rechnungen", "kasse", "warenwirtschaft"},
     "Bondruck": {"bondruck"},
     "Personal": {"personal"},
-    "Dokumente & Vorlagen": {"rechnungen"}
+    "Kommunikation": {"kommunikation"},
+    "Dokumente & Vorlagen": {"dokumentvorlagen"}
 }
-IMMER_SICHTBAR = {"Firma & Logo", "Einstellungen"}
+IMMER_SICHTBAR = {"Dashboard", "Firma & Logo", "Einstellungen"}
+BETRIEBSMODULE = ("rechnungen", "kasse", "warenwirtschaft",
+                  "personal", "bondruck", "kommunikation", "dokumentvorlagen")
+
+
+def modul_aktiv(modul, einstellungen=None):
+    """Neue Schalter erhalten ihren historischen Sichtbarkeitswert."""
+    if einstellungen is None:
+        einstellungen = load_settings(include_secrets=False)
+    if modul == "dokumentvorlagen" and modul not in einstellungen:
+        return bool(einstellungen.get("rechnungen", True))
+    return bool(einstellungen.get(modul, DEFAULT.get(modul, False)))
 
 # ---------------------------------------------------------------- Migrations
 # Einmalige Korrektur der Band-Zuordnung: Seiten, die in einer früheren
@@ -192,6 +210,10 @@ def load_settings(*, include_secrets=True):
             if _migriere_ribbon_baender(roh):
                 save_settings(roh)
             s.update(roh)
+            # Vorlagen waren bisher an Rechnungen gekoppelt, Kommunikation
+            # ohne Modulschalter sichtbar. Bestehende Profile nicht oeffnen.
+            if "dokumentvorlagen" not in roh:
+                s["dokumentvorlagen"] = bool(s.get("rechnungen", True))
     # Historischer Tabellen-Rueckschalter ist ersatzlos entfallen.
     s.pop("tabellen_modern", None)
     # Reiseplanung ist ausschließlich ein Dokumenttyp. Alte Profile
@@ -305,25 +327,31 @@ class AllgemeinPanel(QWidget):
 
         gb = QGroupBox("Betriebsmodus der Anwendung")
         v = QVBoxLayout(gb)
-        v.addWidget(QLabel("Aktivieren Sie die Module, die diese "
-                           "Installation bereitstellen soll. Nicht "
-                           "aktivierte Module werden ausgeblendet."))
-        self.cb_re = QCheckBox("Rechnungserstellung (Belege, Mahnwesen, "
-                               "E-Mail, Personalisierung)")
-        self.cb_ka = QCheckBox("Kassensystem (Kasse, Sammelgruppen, "
-                               "Kassenverwaltung, Terminals)")
-        self.cb_ww = QCheckBox("Warenwirtschaft (Lager, Wareneingang/"
-                               "-ausgang, Lieferscheine)")
-        self.cb_pn = QCheckBox("Personal (Benutzerverwaltung, Rechte, Lohnabrechnung)")
-        self.cb_bd = QCheckBox("Bondruck (freie Bons, Parktickets)")
+        gb.setToolTip("Module ändern die Arbeitsbereiche, nicht die vorhandenen Daten oder Benutzerrechte.")
+        self.cb_re = QCheckBox("Aufträge & Rechnungen")
+        self.cb_re.setToolTip("Belege, Mahnwesen, Verträge und Reiseplanung in Aufträge. "
+                              "Die Kasse behält ihre zugehörigen Belege.")
+        self.cb_ka = QCheckBox("Kassensystem")
+        self.cb_ka.setToolTip("Kasse, Kassenverwaltung, Sammelgruppen und Terminals")
+        self.cb_ww = QCheckBox("Warenwirtschaft")
+        self.cb_ww.setToolTip("Lager, Wareneingang/-ausgang und Lieferscheine; "
+                              "Artikelstamm bleibt für Aufträge und Kasse verfügbar.")
+        self.cb_pn = QCheckBox("Personal")
+        self.cb_pn.setToolTip("Mitarbeiterportal, Zeiterfassung, Dienstplan und Lohnabrechnung")
+        self.cb_bd = QCheckBox("Bondruck")
+        self.cb_bd.setToolTip("Freie Bons und Parktickets; Kassenbons gehören zur Kasse.")
+        self.cb_mail = QCheckBox("Kommunikation & E-Mail")
+        self.cb_mail.setToolTip("Nativer Mailclient, Kundenpost und Reise-Rückmeldungen. "
+                                "Externe Outlook-Entwürfe bleiben bei erlaubten Aktionen möglich.")
+        self.cb_vorlagen = QCheckBox("Dokumente & Vorlagen")
+        self.cb_vorlagen.setToolTip("Konfiguration von Dokumenttypen, Ausgaben, "
+                                    "ReportLab-Designvorlagen und Personalisierung.")
         s = self.owner.settings
-        self.cb_re.setChecked(s.get("rechnungen", True))
-        self.cb_ka.setChecked(s.get("kasse", True))
-        self.cb_pn.setChecked(s.get("personal", True))
-        self.cb_ww.setChecked(s.get("warenwirtschaft", True))
-        self.cb_bd.setChecked(s.get("bondruck", True))
-
-        for cb in (self.cb_re, self.cb_ka, self.cb_ww,self.cb_pn, self.cb_bd):
+        self.module_checkboxen = dict(zip(BETRIEBSMODULE, (
+            self.cb_re, self.cb_ka, self.cb_ww, self.cb_pn, self.cb_bd,
+            self.cb_mail, self.cb_vorlagen)))
+        for modul, cb in self.module_checkboxen.items():
+            cb.setChecked(modul_aktiv(modul, s))
             v.addWidget(cb)
         outer.addWidget(gb)
 
@@ -370,6 +398,22 @@ class AllgemeinPanel(QWidget):
         gb_ne.setParent(self)
         gb_ne.hide()  # Per-document/order options live in Dokumente & Vorlagen.
 
+        gb_kassenmail = QGroupBox("Kasse · Beleg per E-Mail")
+        kassenmail = QFormLayout(gb_kassenmail)
+        self.pos_belegmail = QComboBox()
+        for text, modus in (
+            ("Nicht anbieten", "aus"),
+            ("Manuell über Kassenoptionen", "manuell"),
+            ("Vorschau nach abgeschlossenem Verkauf öffnen", "nach_verkauf"),
+        ):
+            self.pos_belegmail.addItem(text, modus)
+        self.pos_belegmail.setToolTip(
+            "Nutzt die gemeinsame Mailvorschau und das eingerichtete Mailprogramm. "
+            "Es wird nie automatisch eine E-Mail versendet.")
+        self._pos_belegmail_laden(s)
+        kassenmail.addRow("Rechnung oder Quittung:", self.pos_belegmail)
+        outer.addWidget(gb_kassenmail)
+
         gb3 = QGroupBox("Darstellung")
         v3 = QVBoxLayout(gb3)
         h_modus = QHBoxLayout()
@@ -386,11 +430,6 @@ class AllgemeinPanel(QWidget):
         h_modus.addWidget(self.modus_combo)
         h_modus.addStretch()
         v3.addLayout(h_modus)
-        self.cb_splitview = QCheckBox('Split-View aktivieren (bei wenig Platz öffnet sich die Detailansicht separat)')
-        self.cb_splitview.setObjectName('einstellungenSplitviewAktiv')
-        self.cb_splitview.setChecked(s.get('splitview_aktiv', True))
-        self.cb_splitview.setToolTip('Aus: Doppelklick auf einen Datensatz öffnet immer ein eigenes Detailfenster.')
-        v3.addWidget(self.cb_splitview)
         self.cb_auftraege_getrennt = QCheckBox("Aufträge: Finanzen und Dokumente in getrennten Tabs anzeigen")
         self.cb_auftraege_getrennt.setChecked(s.get("auftraege_getrennte_tabs", False))
         v3.addWidget(self.cb_auftraege_getrennt)
@@ -419,14 +458,9 @@ class AllgemeinPanel(QWidget):
         h_ort.addWidget(self.aw_ort_combo)
         h_ort.addStretch()
         v_aw.addLayout(h_ort)
-        hint_aw = QLabel(
-            "Die Artikelverwaltung zeigt immer den Gesamtbestand über "
-            "alle Lagerorte. In welchen Lagerort neue Artikel gebucht "
-            "werden bzw. wohin Bestandsänderungen gehen, stellen Sie "
-            "hier ein.")
-        hint_aw.setStyleSheet("color: #8a8a8a;")
-        hint_aw.setWordWrap(True)
-        v_aw.addWidget(hint_aw)
+        from ui.bedienhinweise import als_kurzinfo
+        als_kurzinfo(self.aw_ort_combo, "Legt den Buchungsort für neue Artikel und Bestandsänderungen fest. "
+                     "In der Artikelverwaltung bleibt der Gesamtbestand über alle Lagerorte sichtbar.")
         outer.addWidget(gb_aw)
 
         row = QHBoxLayout()
@@ -436,6 +470,10 @@ class AllgemeinPanel(QWidget):
         row.addStretch()
         outer.addLayout(row)
         outer.addStretch()
+
+    def _pos_belegmail_laden(self, daten):
+        index = self.pos_belegmail.findData(daten.get("pos_belegmail_modus", "manuell"))
+        self.pos_belegmail.setCurrentIndex(index if index >= 0 else self.pos_belegmail.findData("manuell"))
 
     def _darstellung_zuruecksetzen(self):
         """UI-State (Fenstergeometrie, zuletzt gewählte Unterseiten)
@@ -490,6 +528,7 @@ class AllgemeinPanel(QWidget):
         self.aw_ort_combo.setCurrentIndex(idx if idx >= 0 else 0)
         # Nach-Erstellung-Voreinstellungen beim Refresh nachziehen
         s = self.owner.settings
+        self._pos_belegmail_laden(s)
         self.ne_email.setChecked(s.get("nach_erstellung_email", True))
         self.ne_pdf.setChecked(s.get("nach_erstellung_pdf", False))
         self.ne_druck.setChecked(s.get("nach_erstellung_druck", False))
@@ -501,13 +540,6 @@ class AllgemeinPanel(QWidget):
             self.ne_ausgabe.setCurrentIndex(idx_a)
 
     def uebernehmen(self):
-        module = (self.cb_re.isChecked() or self.cb_ka.isChecked()
-                  or self.cb_ww.isChecked() or self.cb_pn.isChecked()
-                  or self.cb_bd.isChecked())
-        if not module:
-            return QMessageBox.warning(self, "Einstellungen",
-                                       "Mindestens ein Modul muss "
-                                       "aktiviert sein.")
         requested_mode = self.modus_combo.currentData() or 'sidebar'
         shell = getattr(self.app, 'tabs', None)
         if (getattr(shell, 'is_browser', False)
@@ -518,16 +550,12 @@ class AllgemeinPanel(QWidget):
         # drucker_sprache) speichert BondruckerPanel._save() — die Widgets
         # wurden dorthin umgezogen.
         self.owner.settings.update({
-            "rechnungen": self.cb_re.isChecked(),
-            "kasse": self.cb_ka.isChecked(),
-            "warenwirtschaft": self.cb_ww.isChecked(),
-            "personal": self.cb_pn.isChecked(),
-            "bondruck": self.cb_bd.isChecked(),
-            "splitview_aktiv": self.cb_splitview.isChecked(),
+            **{modul: cb.isChecked() for modul, cb in self.module_checkboxen.items()},
             "auftraege_getrennte_tabs": self.cb_auftraege_getrennt.isChecked(),
             "ansicht_modus": self.modus_combo.currentData() or "sidebar",
             "artikel_standard_lagerort":
                 self.aw_ort_combo.currentText().strip() or "Hauptlager",
+            "pos_belegmail_modus": self.pos_belegmail.currentData() or "manuell",
             "nach_erstellung_email": self.ne_email.isChecked(),
             "nach_erstellung_pdf": self.ne_pdf.isChecked(),
             "nach_erstellung_druck": self.ne_druck.isChecked(),
@@ -537,8 +565,6 @@ class AllgemeinPanel(QWidget):
         save_settings(self.owner.settings)
         if getattr(self.app, "uebersicht_tab", None) is not None:
             self.app._belegansicht_anwenden()
-        from ui.stammdaten_splitview import aktualisiere_splitviews
-        aktualisiere_splitviews()
         self.owner.apply_mode()
         # Ansichtsmodus geändert? -> Shell live tauschen (app._switch_shell)
         modus = self.owner.settings.get("ansicht_modus", "sidebar")
@@ -624,15 +650,19 @@ class SettingsTab(QWidget):
             return SumUpPanel(app)
         self.sumup = DeferredPanel(baue_sumup, "SumUp-Terminals", self)
         self.sub.addTab(wrap_in_scroll(self.sumup), "SumUp-Terminals")
-        try:
-            def baue_benutzer():
-                from tabs.benutzer_panel import BenutzerRechtePanel
-                return BenutzerRechtePanel(app)
-            self.benutzer = DeferredPanel(baue_benutzer, "Benutzer & Rechte", self)
-            self.sub.addTab(wrap_in_scroll(self.benutzer),
-                            "Benutzer & Rechte")
-        except ImportError as exc:
-            print(f"Benutzerverwaltung nicht ladbar: {exc}")
+        self.benutzer = None
+        session = getattr(app, "session", None)
+        if session is None or (callable(getattr(session, "darf", None))
+                               and session.darf("akt_benutzer_verwalten")):
+            try:
+                def baue_benutzer():
+                    from tabs.benutzer_panel import BenutzerRechtePanel
+                    return BenutzerRechtePanel(app)
+                self.benutzer = DeferredPanel(baue_benutzer, "Benutzer & Rechte", self)
+                self.sub.addTab(wrap_in_scroll(self.benutzer),
+                                "Benutzer & Rechte")
+            except ImportError as exc:
+                print(f"Benutzerverwaltung nicht ladbar: {exc}")
 
         # Ribbon-Editor (Aktionen, Icons, Größe je Tab)
         try:
@@ -660,18 +690,9 @@ class SettingsTab(QWidget):
                 from ui.darstellung_panel import DarstellungPanel
                 return DarstellungPanel(app, self)
             self.darstellung = DeferredPanel(baue_darstellung, "Darstellung", self)
-            self.sub.addTab(wrap_in_scroll(self.darstellung),
-                            "Darstellung")
+            self.sub.addTab(self.darstellung, "Darstellung")
         except ImportError as exc:
             print(f"Darstellungs-Panel nicht ladbar: {exc}")
-
-        # Anpassbarkeitszentrale: zentrale Registry und benannte Ansichten.
-        # Auch dieser Editor wird erst beim Oeffnen gebaut (Startperformance).
-        def baue_anpassbarkeit():
-            from ui.anpassbarkeit_panel import AnpassbarkeitPanel
-            return AnpassbarkeitPanel(app, self)
-        self.anpassbarkeit = DeferredPanel(baue_anpassbarkeit, "Anpassbarkeit", self)
-        self.sub.addTab(wrap_in_scroll(self.anpassbarkeit), "Anpassbarkeit")
 
         # Komplettes, übertragbares Konfigurationspaket inkl. aller
         # benutzerdefinierten Dokumentlayouts und Vorlagen.
@@ -681,6 +702,15 @@ class SettingsTab(QWidget):
         from ui.github_update_panel import UpdatePanel
         self.updates = UpdatePanel(app)
         self.sub.addTab(wrap_in_scroll(self.updates), "Softwareupdates")
+
+        def baue_zugangsdaten():
+            from ui.zugangsdaten_panel import ZugangsdatenPanel
+            return ZugangsdatenPanel(app)
+        self.zugangsdaten = None
+        session = getattr(app, "session", None)
+        if session and session.darf("akt_tokens_verwalten"):
+            self.zugangsdaten = DeferredPanel(baue_zugangsdaten, "Zugangsdaten", self)
+            self.sub.addTab(wrap_in_scroll(self.zugangsdaten), "Zugangsdaten")
         self._register_sortieren()
 
     def _register_sortieren(self):
@@ -688,7 +718,7 @@ class SettingsTab(QWidget):
         ordnung = ("Allgemein", "Zahlungsbedingungen", "Druckereinstellungen",
                    "Firma & Logo", "Daten", "TSE", "SumUp-Terminals",
                    "Benutzer & Rechte", "Darstellung", "Ribbon", "Tastatur",
-                   "Anpassbarkeit", "Import / Export")
+                   "Import / Export", "Softwareupdates", "Zugangsdaten")
         bar = self.sub.tabBar()
         for ziel, name in enumerate(ordnung):
             index = next((i for i in range(self.sub.count())
@@ -708,30 +738,19 @@ class SettingsTab(QWidget):
             return panel.ribbon_aktion(aktion)
 
     def apply_mode(self):
-        aktive = {m for m in ("rechnungen", "kasse", "warenwirtschaft",
-                              "personal", "bondruck")
-                  if self.settings.get(m)}
         tabs = self.app.tabs
-        for i in range(tabs.count()):
-            titel = tabs.tabText(i).replace("&&", "\x00") \
-                .replace("&", "").replace("\x00", "&")
-            if titel in IMMER_SICHTBAR:
-                sichtbar = True
-            else:
+        # Eine einzige Quelle fuer Module + Sessionrechte + Designregeln.
+        # Das alte Verfahren konnte gesperrte Tabs beim Speichern einblenden.
+        anwenden = getattr(self.app, "_apply_rights_to_tabs_for", None)
+        if callable(anwenden):
+            anwenden(tabs)
+        else:
+            for i in range(tabs.count()):
+                titel = tabs.tabText(i).replace("&&", "&")
                 benoetigt = MODUL_TABS.get(titel)
-                sichtbar = True if benoetigt is None \
-                    else bool(benoetigt & aktive)
-            tabs.setTabVisible(i, sichtbar)
-        # Nutzer-Tab-Sichtbarkeit (Ribbon-Editor) zuletzt; nur im
-        # Ribbon-Modus wirksam (Sidebar listet Module in der Seitenleiste)
-        try:
-            self.app._apply_ribbon_tabs(tabs)
-            # UI-Layout des Designers erneut durchsetzen: apply_mode hat
-            # die Sichtbarkeit gerade komplett neu gesetzt und würde die
-            # dort hinterlegten Ausblendungen sonst zurücknehmen.
-            self.app._apply_ui_layout(tabs)
-        except AttributeError:
-            pass
+                sichtbar = titel in IMMER_SICHTBAR or benoetigt is None or any(
+                    modul_aktiv(m, self.settings) for m in benoetigt)
+                tabs.setTabVisible(i, sichtbar)
         drucker = self.settings.get("etikettendrucker", "")
         if hasattr(self.app, "_belegansicht_anwenden"):
             self.app._belegansicht_anwenden()
@@ -914,11 +933,11 @@ class ZahlungsbedingungenPanel(QWidget):
         row.addWidget(b)
         row.addStretch()
         outer.addLayout(row)
-        hint = QLabel("Hinweis: Vorbelegungen für neue Rechnungen und "
-                      "Mahn-Dialoge – pro Vorgang jederzeit änderbar.")
-        hint.setStyleSheet("color: #8a8a8a;")
-        hint.setWordWrap(True)
-        outer.addWidget(hint)
+        from ui.bedienhinweise import als_kurzinfo
+        for feld in (self.cb_skonto, self.e_skonto_prozent, self.e_skonto_tage,
+                     self.e_mahn_frist, self.e_mahn_gebuehr,
+                     *(feld for paar in self.mahn_stufen_felder.values() for feld in paar)):
+            als_kurzinfo(feld, "Nur eine Vorbelegung. Der Wert kann pro Vorgang geändert werden.")
         outer.addStretch()
 
     def _speichern(self):
@@ -984,58 +1003,52 @@ class BondruckerPanel(QWidget):
         outer = QVBoxLayout(self)
 
         # A4 und Bondrucker getrennt und in der Reihenfolge der Verwendung.
-        gb_a4 = QGroupBox("Dokumente – A4")
-        form_a4 = QFormLayout(gb_a4)
+        gb_a4 = QGroupBox("A4-Dokumentdruck")
+        form_a4 = self._druckerformular(gb_a4)
         self.a4_combo = QComboBox()
         self.a4_combo.setMinimumWidth(300)
         self._fill_a4_drucker()
-        b_a4ref = QPushButton("Druckerliste aktualisieren")
-        b_a4ref.setProperty("class", "secondary")
-        b_a4ref.clicked.connect(self._fill_a4_drucker)
-        a4_row = QHBoxLayout()
-        a4_row.addWidget(self.a4_combo, 1)
-        a4_row.addWidget(b_a4ref)
-        form_a4.addRow("Standarddrucker:", a4_row)
+        form_a4.addRow("Drucker:", self._geraetezeile(
+            self.a4_combo, self._fill_a4_drucker, "A4-Druckerliste aktualisieren"))
+        self.a4_combo.setToolTip("Leere Auswahl verwendet den System-Standarddrucker.")
         self.cb_a4_dialog = QCheckBox("Druckdialog vor dem Drucken anzeigen")
         self.cb_a4_dialog.setChecked(bool(s.get("a4_druck_dialog", False)))
         form_a4.addRow(self.cb_a4_dialog)
         outer.addWidget(gb_a4)
 
-        gb_d = QGroupBox("Kassenbons – Drucker")
-        v_d = QFormLayout(gb_d)
+        gb_d = QGroupBox("Bondruck")
+        v_d = self._druckerformular(gb_d)
         self.printer_combo = QComboBox()
         self.printer_combo.setMinimumWidth(300)
         self._fill_printers()
-        b_ref = QPushButton("Druckerliste aktualisieren")
-        b_ref.setProperty("class", "secondary")
-        b_ref.clicked.connect(self._fill_printers)
-        bon_row = QHBoxLayout()
-        bon_row.addWidget(self.printer_combo, 1)
-        bon_row.addWidget(b_ref)
-        v_d.addRow("Bondrucker:", bon_row)
+        v_d.addRow("Drucker:", self._geraetezeile(
+            self.printer_combo, self._fill_printers, "Bondruckerliste aktualisieren"))
         self.sprache_combo = QComboBox()
         for text, wert in SPRACHEN:
             self.sprache_combo.addItem(text, userData=wert)
         idx = self.sprache_combo.findData(
             s.get("drucker_sprache", DEFAULT_SPRACHE))
         self.sprache_combo.setCurrentIndex(max(0, idx))
-        v_d.addRow("Druckersprache:", self.sprache_combo)
+        self.sprache_combo.setToolTip("Befehlssprache des Geräts; ändert nicht den Betriebssystem-Treiber.")
+        v_d.addRow("Befehlssprache:", self.sprache_combo)
         self.cb_logo = QCheckBox("Logo auf Bons und Etiketten drucken")
         self.cb_logo.setChecked(s.get("logo_auf_bon", True))
+        self.cb_logo.setToolTip("Die Logo-Option wird von Bon- und Etikettendruck gemeinsam verwendet.")
         v_d.addRow(self.cb_logo)
         self.cb_qr = QCheckBox("Girocode auf Bons bei Überweisung")
         self.cb_qr.setChecked(s.get("qr_auf_bon", True))
         v_d.addRow(self.cb_qr)
-        outer.addWidget(gb_d)
 
         # Getrennte Druckerprofile: derselbe physische Drucker darf in
         # beiden Comboboxen gewählt werden, die Befehlssprachen bleiben
         # jedoch unabhängig. ESC/POS unterstützt nur Endlosrollen.
-        etikett = QGroupBox("Etikettendrucker – Medienerkennung & Vorschub")
-        el = QFormLayout(etikett)
+        etikett = QGroupBox("Etikettendruck")
+        el = self._druckerformular(etikett)
         self.etikett_combo = QComboBox()
         self._fill_etikett_printers()
-        el.addRow("Etikettendrucker (auch Bondrucker möglich):", self.etikett_combo)
+        el.addRow("Drucker:", self._geraetezeile(
+            self.etikett_combo, self._fill_etikett_printers, "Etikettendruckerliste aktualisieren"))
+        self.etikett_combo.setToolTip("Derselbe physische Drucker ist in mehreren Profilen möglich.")
         self.etikett_sprache = QComboBox()
         for text, key in (("EPL2 (Labeldrucker)", "epl"),
                           ("ZPL II (Labeldrucker)", "zpl"),
@@ -1043,7 +1056,8 @@ class BondruckerPanel(QWidget):
             self.etikett_sprache.addItem(text, key)
         self.etikett_sprache.setCurrentIndex(max(0, self.etikett_sprache.findData(
             s.get("etikett_sprache", "epl"))))
-        el.addRow("Druckersprache:", self.etikett_sprache)
+        self.etikett_sprache.setToolTip("Befehlssprache des Geräts; ändert nicht den Betriebssystem-Treiber.")
+        el.addRow("Befehlssprache:", self.etikett_sprache)
         self.etikett_medium = QComboBox()
         for text, key in (("Endlospapier (ohne Sensor)", "endlos"),
                           ("Etiketten mit Lücke (GAP)", "luecke"),
@@ -1075,8 +1089,7 @@ class BondruckerPanel(QWidget):
                          "Papiervorschub und blinkende Fehleranzeigen verursachen.")
         hinweis.setWordWrap(True)
         el.addRow(hinweis)
-        gb = QGroupBox("Kassenbons – Papier und Druckbild")
-        form = QFormLayout(gb)
+        form = v_d
 
         def spin(key, lo, hi, default):
             e = QLineEdit(str(s.get(key, default)))
@@ -1120,21 +1133,62 @@ class BondruckerPanel(QWidget):
         form.addRow("Girocode-Breite (% Papier):", self.e_qr)
         form.addRow("Zusatz-Zeilenabstand (Dots):", self.e_zeile)
         form.addRow(self.cb_dither)
-        outer.addWidget(gb)
+        b_test = QPushButton("Testbon drucken")
+        b_test.setProperty("class", "secondary")
+        b_test.clicked.connect(self._testdruck)
+        v_d.addRow("", b_test)
+        b_et = QPushButton("Testetikett drucken (1 Exemplar)")
+        b_et.setProperty("class", "secondary")
+        b_et.clicked.connect(self._testetikett)
+        el.addRow("", b_et)
+
+        outer.addWidget(gb_d)
         outer.addWidget(etikett)
         row = QHBoxLayout()
         b = QPushButton("Speichern")
         b.clicked.connect(self._save)
-        b_test = QPushButton("Test-Bon")
-        b_test.setProperty("class", "secondary")
-        b_test.clicked.connect(self._testdruck)
-        b_et = QPushButton("Testetikett (1 Exemplar)")
-        b_et.setProperty("class", "secondary")
-        b_et.clicked.connect(self._testetikett)
-        row.addWidget(b); row.addWidget(b_test); row.addWidget(b_et)
+        row.addWidget(b)
         row.addStretch()
         outer.addLayout(row)
         outer.addStretch()
+
+    @staticmethod
+    def _druckerformular(box):
+        form = QFormLayout(box)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        return form
+
+    @staticmethod
+    def _geraetezeile(combo, laden, hilfe):
+        from PySide6.QtCore import QSize
+        from ui.shell import svg_icon
+
+        button = QPushButton()
+        button.setObjectName("druckerlisteAktualisieren")
+        button.setProperty("class", "secondary")
+        button.setFixedSize(32, 30)
+        button.setStyleSheet("QPushButton#druckerlisteAktualisieren { padding: 0px; }")
+        button.setIcon(svg_icon('<path d="M20 5v5h-5M20 10a8 8 0 1 0-1.6 8.2"/>',
+                                combo.palette().text().color().name(), size=18))
+        button.setIconSize(QSize(18, 18))
+        button.setToolTip(hilfe)
+        button.setAccessibleName(hilfe)
+
+        def aktualisieren():
+            bisher = combo.currentText()
+            laden()
+            if bisher and bisher != KEIN_DRUCKER and combo.findText(bisher) < 0:
+                combo.addItem(bisher)
+                combo.setItemData(combo.count() - 1, "Derzeit nicht in der System-Druckerliste.", Qt.ToolTipRole)
+            if bisher != KEIN_DRUCKER and combo.findText(bisher) >= 0:
+                combo.setCurrentText(bisher)
+
+        button.clicked.connect(aktualisieren)
+        row = QHBoxLayout()
+        row.addWidget(combo, 1)
+        row.addWidget(button)
+        return row
 
     def _fill_printers(self):
         """Bondrucker-Combo füllen (Druckerliste vom System)."""

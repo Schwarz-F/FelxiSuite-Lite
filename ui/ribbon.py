@@ -40,7 +40,7 @@ from ui.tab_shell_common import TabShellPagesMixin
 from ui.benutzermenu import benutzermenu_einrichten
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel, QLayout,
                                QLineEdit, QMenu, QPushButton, QScrollArea,
                                QStackedWidget, QToolButton, QVBoxLayout, QSizePolicy,
                                QWidget, QStylePainter, QStyleOptionButton, QStyle)
@@ -60,6 +60,8 @@ except Exception:                                   # pragma: no cover
     _IS_WINDOWS = False
     _IS_MAC = False
 
+from ui.tab_style import NAV_ABSTAND_INHALT, NAV_RAND, NAV_ZEILENABSTAND, RIBBON_TAB_INNEN
+
 class _RibbonTabButton(QPushButton):
     """Vollständige Beschriftung als Widgetzustand erhalten.
 
@@ -74,7 +76,7 @@ class _RibbonTabButton(QPushButton):
         # StylePainter übernimmt die QSS/Pressed/Hover/Focus-Darstellung.
         metrics = self.fontMetrics()
         opt.text = metrics.elidedText(self.text(), Qt.ElideRight,
-                                      max(0, self.width() - 12))
+                                      max(0, self.width() - 2 * RIBBON_TAB_INNEN - 2))
         opt.text = opt.text.replace("&", "&&")
         painter = QStylePainter(self)
         painter.drawControl(QStyle.CE_PushButton, opt)
@@ -126,6 +128,8 @@ ICONS = {
     "group": ('<path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2'
               'M9 11a4 4 0 100-8 4 4 0 000 8z"/>'),
     "list": '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+    "sort_newest": '<path d="M3 5h11M3 10h8M3 15h5M19 4v16m-4-4 4 4 4-4"/>',
+    "sort_oldest": '<path d="M3 19h11M3 14h8M3 9h5M19 20V4m-4 4 4-4 4 4"/>',
     "history": '<path d="M3 3v18h18M18 17V9M13 17V5M8 17v-3"/>',
     "edit": '<path d="M17 3a2.83 2.83 0 114 4L7.5 20.5 2 22l1.5-5.5z"/>',
     # ---- WWS-Erweiterung (Einkauf/Lager/Struktur/Automatik/Daten) ----
@@ -319,7 +323,9 @@ def _default_config():
                        "group": g["titel"],
                        "enabled_key": a.get("enabled_key"),
                        "sichtbar_key": a.get("sichtbar_key"),
-                       "checked_key": a.get("checked_key")}
+                       "checked_key": a.get("checked_key"),
+                       **({"hidden": True} if a.get("hidden") else {}),
+                       **({"menu_key": a["menu_key"]} if a.get("menu_key") else {})}
                       for g in gruppen for a in g["aktionen"]]
     return cfg
 
@@ -461,6 +467,38 @@ def _icon_map_bauen():
 # eingeklappt -> wieder einblenden). Keys wie in RIBBON_GROUPS.
 
 
+_KV_KOMPAKT_PREFIX = "Kassenverwaltung · "
+
+
+def _kv_altkonfiguration(stored, defaults):
+    """Übernehme nur erkannte alte KV-Anpassungen in die passende Unterseite."""
+    result = dict(stored)
+    alt_modul = stored.get("Kassenverwaltung")
+    for section, standard in defaults.items():
+        if not section.startswith(_KV_KOMPAKT_PREFIX) or section in result:
+            continue
+        alt_unterseite = stored.get(section.removeprefix(_KV_KOMPAKT_PREFIX))
+        bekannte = {e["key"] for e in standard}
+        alt = [e for quelle in (alt_unterseite, alt_modul) if isinstance(quelle, list)
+               for e in quelle if isinstance(e, dict) and e.get("key") in bekannte]
+        if alt:
+            gesehen = set()
+            angepasst = []
+            for e in alt:
+                if e["key"] not in gesehen:
+                    angepasst.append(e)
+                    gesehen.add(e["key"])
+            result[section] = angepasst + [e for e in standard if e["key"] not in gesehen]
+    return result
+
+
+def _kv_sizes(cfg):
+    for tab, werte in cfg.items():
+        if tab.startswith(_KV_KOMPAKT_PREFIX):
+            cfg[tab] = [e if ist_sep(e) else {**e, "size": "small"} for e in werte]
+    return cfg
+
+
 def load_ribbon_config(settings):
     """Band-Konfiguration aus den Einstellungen (JSON) laden; fehlende
     Tabs/Keys werden aus der Standard-Konfiguration ergänzt, unbekannte
@@ -484,12 +522,111 @@ def load_ribbon_config(settings):
     wird er verworfen; legitime Nutzeranpassungen (Reihenfolge,
     Entfernungen, Labels) bleiben erhalten. Andere Tabs bleiben
     unangetastet (dort darf der Nutzer frei hinzufügen/entfernen –
-    wie vom Ribbon-Editor vorgesehen). Der Tab 'Kassenverwaltung'
-    wird stets verworfen (Band abgeschafft, s. u.)."""
+    wie vom Ribbon-Editor vorgesehen). Alte Einträge der Kassenverwaltung
+    werden nur den passenden kompakten Unterseiten zugeordnet."""
     stored = settings.get("ribbon_config") if settings else None
     base = _default_config()
     if not isinstance(stored, dict):
-        return base
+        return _kv_sizes(dict(base))
+    stored = _kv_altkonfiguration(stored, base)
+    # The former default compose action was named Neu with a pink envelope.
+    # Migrate only this exact old default; preserve customised text/icons.
+    mail_entries = stored.get("Kommunikation: Mailclient")
+    if isinstance(mail_entries, list):
+        stored = dict(stored)
+        stored["Kommunikation: Mailclient"] = [
+            {**e, "label": "Verfassen", "icon": "plus"}
+            if isinstance(e, dict) and e.get("key") == "mail.neu"
+            and e.get("label") == "Neu" and e.get("icon") == "mail"
+            else e for e in mail_entries]
+    # Alte unveränderte Standardleisten (vor den großen Mailaktionen und
+    # vor dem neuen Anhangsbefehl) migrieren, ohne eigene Anordnungen zu ersetzen.
+    promoted_mail = {"mail.antwort","mail.antwort_all","mail.weiterleiten","mail.entwurf",
+                     "mail.archiv","mail.verschieben","mail.papierkorb","mail.zuordnen"}
+    mail_entries=stored.get("Kommunikation: Mailclient")
+    standard_mail=base.get("Kommunikation: Mailclient", [])
+    old_mail=[{**entry,"size":"small"} if entry["key"] in promoted_mail else entry
+              for entry in standard_mail]
+    def stock_mail(entries,expected):
+        return (isinstance(entries,list) and len(entries)==len(expected)
+                and all(isinstance(actual,dict) and
+                        all(actual.get(k,vorlage.get(k))==vorlage.get(k)
+                            for k in ("key","label","icon","group","size","hidden"))
+                        and actual.get("show_text") is not False
+                        for actual,vorlage in zip(entries,expected)))
+    variants=[]
+    for basis in (old_mail,standard_mail):
+        for ohne_anhang in (False,True):
+            version=[e for e in basis if not (ohne_anhang and e["key"]=="mail.als_anhang")]
+            variants.append(version)
+    if any(stock_mail(mail_entries,variant) for variant in variants):
+        # Die neuen Standardgrößen und der Anhangsbefehl ohne Doppelung.
+        vorher={e["key"]:e for e in mail_entries}
+        stored["Kommunikation: Mailclient"]=[
+            {**vorher.get(entry["key"],entry),"size":entry["size"]}
+            for entry in standard_mail]
+    # Fruehe Version des kompakten Shortcuts-Menues speicherte nur
+    # den Profilwaehler. Die drei damals fehlenden Befehle nachtragen,
+    # auch wenn das alte Menue als explizite Konfiguration markiert ist.
+    shortcuts = _KV_KOMPAKT_PREFIX + "Shortcuts"
+    alt_shortcuts = stored.get(shortcuts)
+    waehler_key = "kv.shortcut_waehlen"
+    if (not settings.get("ribbon_shortcuts_layout_editiert")
+            and isinstance(alt_shortcuts, list) and len(alt_shortcuts) == 1
+            and isinstance(alt_shortcuts[0], dict)
+            and alt_shortcuts[0].get("key") == waehler_key
+            and not alt_shortcuts[0].get("hidden")):
+        stored[shortcuts] = [alt_shortcuts[0] if e["key"] == waehler_key else e
+                             for e in base.get(shortcuts, [])]
+    if settings.get("ribbon_config_explizit") is True:
+        # Eine explizit gespeicherte Liste ersetzt den Bereich vollständig.
+        # Eine leere Liste (alle Befehle entfernt) ist ebenfalls eine Wahl.
+        # Inaktive Schlüssel bleiben als Konfiguration erhalten; nur die
+        # aktuell registrierte Ribbon-Aktionszuordnung kann sie ausführen.
+        katalog = {e["key"]: e for entries in base.values() for e in entries}
+        cfg = dict(base)
+        for tab, werte in stored.items():
+            if not isinstance(tab, str) or not isinstance(werte, list) or tab == "Kassenverwaltung":
+                continue
+            entries, gesehen = [], set()
+            defaults = {e["key"]: e for e in base.get(tab, [])}
+            for e in werte:
+                if not isinstance(e, dict):
+                    continue
+                key = e.get("key")
+                if not isinstance(key, str) or not key or key in gesehen:
+                    continue
+                if key == SEP_KEY:
+                    entries.append({"key": SEP_KEY})
+                    continue
+                gesehen.add(key)
+                vorlage = defaults.get(key) or katalog.get(key) or {}
+                wirkung = {k: vorlage.get(k) if vorlage else e.get(k)
+                           for k in ("enabled_key", "sichtbar_key", "checked_key", "menu_key")}
+                icon = e.get("icon") or vorlage.get("icon")
+                entries.append({**e, **wirkung, "label": str(e.get("label") or vorlage.get("label") or key),
+                                "icon": icon if icon in ICONS else "report",
+                                "size": "small" if e.get("size") == "small" else "large",
+                                "group": e.get("group") or vorlage.get("group") or "Aktionen"})
+            cfg[tab] = entries
+        return _kv_sizes(cfg)
+    stored = dict(stored)  # Legacy-Migration mutiert nicht die Originaldaten.
+    # Frueher automatisch hinterlegte Profilbaender in genau der
+    # alten Standardreihenfolge ablösen. Explizite Einstellungen und
+    # bereits veraenderte Altleisten bleiben vollstaendig erhalten.
+    for seite in ("Wechselgeld-Profile", "Shortcuts"):
+        bereich = _KV_KOMPAKT_PREFIX + seite
+        alt = stored.get(bereich)
+        standard = base.get(bereich, [])
+        if len(standard) != 5 or not isinstance(alt, list) or len(alt) != 5:
+            continue
+        alt_standard = [standard[i] for i in (3, 0, 1, 2, 4)]
+        if all(isinstance(e, dict) and e.get("key") == neu.get("key")
+               and all(e.get(k, neu.get(k)) == neu.get(k)
+                       for k in ("label", "icon", "group", "size"))
+               and e.get("show_text") is None and not e.get("hidden")
+               for e, neu in zip(alt, alt_standard)):
+            stored.pop(bereich)
     # ---- ALTSTRUKTUREN VERWERFEN (per Tab) ----
     # Ein gespeicherter Tab gilt nur, wenn er wenigstens EINEN Key der
     # aktuellen Modulstruktur enthält. Ein reiner Altbestand (nur
@@ -528,10 +665,8 @@ def load_ribbon_config(settings):
                 bereinigt.append(daten)
             stored["Kunden"] = bereinigt
 
-    # Kassenverwaltung: Das Band dieses Moduls ist vollständig entfernt
-    # (alle Befehle bleiben als Buttons in den Unterseiten). Gespeicherte
-    # KV-Einträge aus früheren Versionen würden sonst das Band wieder
-    # aufbauen -> doppelte Buttons.
+    # Kein zusätzliches Hauptband: Altbefehle konnten oben bereits auf die
+    # tatsächlich zuständigen kompakten Unterseiten übernommen werden.
     stored.pop("Kassenverwaltung", None)
     # Zustands-Sichtbarkeit gehört zum BEFEHL (nicht zum Eintrag):
     # Nachschlage-Tabelle aus der Standard-Konfiguration.
@@ -539,9 +674,20 @@ def load_ribbon_config(settings):
                     for default in base.values() for e in default}
     checked_map = {e["key"]: e.get("checked_key")
                    for default in base.values() for e in default}
+    menu_map = {e["key"]: e.get("menu_key")
+                for default in base.values() for e in default}
     icon_map = {e["key"]: e.get("icon")
                 for default in base.values() for e in default}
     cfg = {}
+    gemeinsam_aktiv = {"auftraege.email": "auftraege.email_aktiv",
+                       "auftraege.drucken": "auftraege.drucken_aktiv",
+                       "auftraege.workflow": "auftraege.workflow_aktiv",
+                       "auftraege.pdf_export": "auftraege.pdf_export_aktiv"}
+    def aktiviert(e):
+        if e["key"] == "auftraege.lieferschein" and not e.get("sichtbar_key"):
+            return "auftraege.standard_lieferschein_aktiv"
+        return gemeinsam_aktiv.get(e["key"], e.get("enabled_key"))
+
     for tab, default in base.items():
         entries = []
         known = {e["key"] for e in default}
@@ -599,11 +745,13 @@ def load_ribbon_config(settings):
                                                                "auftraege.unternehmen_wechseln")
                                               else e.get("group"))
                                     or _HOME_GRUPPE.get(e["key"], "Aktionen"),
-                                    "enabled_key": e.get("enabled_key"),
+                                    "enabled_key": aktiviert(e),
                                     "sichtbar_key": e.get("sichtbar_key")
                                     or sichtbar_map.get(e["key"]),
                                     "show_text": e.get("show_text"),
-                                    "checked_key": checked_map.get(e["key"])})
+                                    **({"hidden": bool(e.get("hidden"))} if tab.startswith(_KV_KOMPAKT_PREFIX) else {}),
+                                    "checked_key": checked_map.get(e["key"]),
+                                    "menu_key": menu_map.get(e["key"])})
             except AttributeError:
                 continue
         # Neue (noch nicht gespeicherte) Aktionen ans Ende anhängen
@@ -643,7 +791,7 @@ def load_ribbon_config(settings):
                                     "icon_std": _ICON_MAP.get(key),
                                     "group": e.get("group")
                                     or home.get(key, "Aktionen"),
-                                    "enabled_key": e.get("enabled_key"),
+                                    "enabled_key": aktiviert(e),
                                     "sichtbar_key": e.get("sichtbar_key")
                                     or sichtbar_map.get(key),
                                     "show_text": e.get("show_text"),
@@ -670,7 +818,7 @@ def load_ribbon_config(settings):
                     entry["group"] = "Daten"
                 bereinigt.append(entry)
             cfg[tab] = bereinigt
-    return cfg
+    return _kv_sizes(cfg)
 
 
 def load_ribbon_tabs(settings):
@@ -707,7 +855,14 @@ def load_ribbon_reihenfolge(settings):
     roh = settings.get("ribbon_reihenfolge") if settings else None
     if not isinstance(roh, list):
         return []
-    return [t for t in roh if isinstance(t, str)]
+    reihenfolge=[t for t in roh if isinstance(t,str)]
+    # Kommunikation war bei Altprofilen häufig als neu angehängter letzter
+    # Tab gespeichert. Nur dessen Position migrieren, alle übrigen Tabs und
+    # eine später ausdrücklich neu gespeicherte Anordnung erhalten.
+    if "Warenwirtschaft" in reihenfolge and not settings.get("ribbon_kommunikation_position_v2"):
+        reihenfolge=[t for t in reihenfolge if t!="Kommunikation"]
+        reihenfolge.insert(reihenfolge.index("Warenwirtschaft")+1,"Kommunikation")
+    return reihenfolge
 
 
 def _std_baender_bestimmen(tabs):
@@ -735,6 +890,39 @@ def _std_baender_bestimmen(tabs):
     except Exception:
         pass
     return aus
+
+
+# Diese Standardbefehle brauchen normale Rechnungs-/Auftragsbelege.
+# Auch alte, individuell gespeicherte Ribbon-Konfigurationen erben den Schutz.
+VERTRAGS_VORGANGSFREMDE = frozenset(
+    "auftraege." + name for name in (
+        "lieferschein", "bezahlt", "teilzahlung", "offen", "mahnung",
+        "mahnung_storno", "eingangsmahnung", "bon_nachdruck", "bestellung_fertig",
+        "bestellung_neu", "abo_abbuchen", "abo_abbrechen", "storno", "loeschen",
+        "unternehmen_wechseln", "sammelrechnung", "e_rechnung_export",
+    )
+)
+VERTRAGS_GEMEINSAM = {
+    "auftraege.bearbeiten": "entwurf",
+    "auftraege.drucken": "druck",
+    "auftraege.pdf_export": "export",
+    "auftraege.email": "mail",
+}
+
+
+def aktionssichtbarkeit(spec, actions):
+    """Gemeinsame Kontextsichtbarkeit für Band und Überlaufmenüs."""
+    key = spec.get("key", "")
+    basis = actions.get(spec.get("sichtbar_key"))
+    if key in VERTRAGS_VORGANGSFREMDE:
+        normal = actions.get("auftraege.standard_belegaktionen_sichtbar")
+        if normal is not None:
+            return lambda: normal() and (basis is None or basis())
+    elif key in VERTRAGS_GEMEINSAM:
+        kontextsichtbarkeit = actions.get(key + "_kontext_sichtbar")
+        if kontextsichtbarkeit is not None:
+            return lambda: kontextsichtbarkeit() and (basis is None or basis())
+    return basis
 
 
 def A(label, icon, key, size="large", enabled_key=None, sichtbar_key=None, checked_key=None):
@@ -807,17 +995,22 @@ RIBBON_GROUPS = {
         {"titel": "Neu", "aktionen": [
             A("Neues Dokument", "file_text", "auftraege.neues_dokument"),
             A("Neuer Auftrag", "cart", "auftraege.neue_bestellung"),
-            A("Lieferschein", "truck", "auftraege.lieferschein"),
+            A("Lieferschein", "truck", "auftraege.lieferschein",
+              enabled_key="auftraege.standard_lieferschein_aktiv"),
         ]},
         {"titel": "Workflow", "aktionen": [
             A("Bearbeiten", "edit", "auftraege.bearbeiten",
               sichtbar_key="auftraege.einzelbeleg_bearbeitbar"),
             A("Workflow", "play", "auftraege.workflow",
-              enabled_key="auftraege.hat_auswahl"),
+              enabled_key="auftraege.workflow_aktiv"),
             A("Drucken", "print", "auftraege.drucken",
-              enabled_key="auftraege.hat_auswahl"),
+              enabled_key="auftraege.drucken_aktiv"),
             A("E-Mail", "send", "auftraege.email",
-              enabled_key="auftraege.hat_auswahl"),
+              enabled_key="auftraege.email_aktiv"),
+            A("Zugeordnete E-Mails", "mail", "auftraege.korrespondenz",
+              size="small", enabled_key="auftraege.korrespondenz_aktiv"),
+            A("Kunde öffnen", "user", "auftraege.kunde_oeffnen", size="small", enabled_key="auftraege.kunde_oeffnen_aktiv"),
+            A("Interne Mailanlagen", "paperclip", "auftraege.mailanlagen", size="small", enabled_key="auftraege.mailanlagen_aktiv"),
             A("Bezahlt", "check", "auftraege.bezahlt",
               enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.offen_vorhanden"),
@@ -830,7 +1023,7 @@ RIBBON_GROUPS = {
         ]},
         {"titel": "Export & Belege", "aktionen": [
             A("PDF exportieren", "file_text", "auftraege.pdf_export",
-              enabled_key="auftraege.hat_auswahl"),
+              enabled_key="auftraege.pdf_export_aktiv"),
             A("E-Rechnung", "file_text", "auftraege.e_rechnung_export",
               size="small", sichtbar_key="auftraege.e_rechnung_auswahl"),
             A("Mahnung", "mail", "auftraege.mahnung",
@@ -839,7 +1032,8 @@ RIBBON_GROUPS = {
             A("Empfangene Mahnung", "mail", "auftraege.eingangsmahnung", size="small",
               sichtbar_key="auftraege.ist_kreditor"),
             A("Bon nachdrucken", "print", "auftraege.bon_nachdruck",
-              size="small", enabled_key="auftraege.hat_auswahl"),
+              size="small", sichtbar_key="auftraege.bon_vorhanden",
+              enabled_key="auftraege.bon_vorhanden"),
             A("Mahnung stornieren", "x_circle", "auftraege.mahnung_storno",
               size="small", enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.aktive_mahnung_vorhanden"),
@@ -883,9 +1077,9 @@ RIBBON_GROUPS = {
             A("Bearbeiten", "edit", "dokumente.bearbeiten",
               enabled_key="dokumente.auswahl"),
             A("Duplizieren", "copy", "dokumente.duplizieren",
-              size="small", enabled_key="dokumente.auswahl"),
+              size="small", enabled_key="dokumente.aenderbarer_typ"),
             A("Löschen", "trash", "dokumente.loeschen",
-              size="small", enabled_key="dokumente.auswahl"),
+              size="small", enabled_key="dokumente.aenderbarer_typ"),
         ]},
         {"titel": "Vorlagen", "aktionen": [
             A("Designvorlagen", "sliders", "dokumente.design"),
@@ -899,6 +1093,8 @@ RIBBON_GROUPS = {
     "Kunden": [
         {"titel": "Kunden", "aktionen": [
             A("Neuer Kunde", "plus", "kunden.neu"),
+            A("Kontaktieren", "mail", "kunden.kontaktieren", enabled_key="kunden.kontaktierbar"),
+            A("Kundenpost", "mail", "kunden.korrespondenz", size="small", enabled_key="kunden.korrespondenz_aktiv"),
             A("Duplizieren", "copy", "kunden.duplizieren", size="small",
               enabled_key="kunden.kann_loeschen"),
             A("Löschen", "trash", "kunden.loeschen", size="small",
@@ -1034,6 +1230,7 @@ RIBBON_GROUPS = {
     "Lieferanten": [
         {"titel": "Lieferanten", "aktionen": [
             A("Neu", "plus", "lieferant.neu"),
+            A("Kontaktieren", "mail", "lieferant.kontaktieren", enabled_key="lieferant.kontaktierbar"),
             A("Bearbeiten", "edit", "lieferant.bearbeiten",
               enabled_key="lieferant.gewaehlt"),
             A("Löschen", "trash", "lieferant.loeschen", size="small",
@@ -1315,6 +1512,35 @@ for _personal_seite in ("Personal", "Mein Portal", "Übersicht", "Mitarbeiter", 
 
 RIBBON_GROUPS["Dokumente"] = RIBBON_GROUPS["Aufträge"]
 
+from ui.kv_ribbon import kv_ribbon_gruppen
+RIBBON_GROUPS.update(kv_ribbon_gruppen())
+RIBBON_GROUPS["Kommunikation: Mailclient"] = [
+    {"titel":"Nachrichten","aktionen":[
+        A("Verfassen","plus","mail.neu",enabled_key="mail.can_new"),
+        A("Aktualisieren","refresh","mail.aktualisieren",enabled_key="mail.can_read"),
+        A("Antworten","undo","mail.antwort",enabled_key="mail.can_reply"),
+        A("Allen antworten","mail","mail.antwort_all",enabled_key="mail.can_reply"),
+        A("Weiterleiten","send","mail.weiterleiten",enabled_key="mail.can_reply"),
+        A("Entwurf bearbeiten","edit","mail.entwurf",enabled_key="mail.can_edit")]},
+    {"titel":"Verwalten","aktionen":[
+        A("Gelesen/Ungelesen","check","mail.gelesen",size="small",enabled_key="mail.can_mutate"),
+        A("Markieren","star","mail.markieren",size="small",enabled_key="mail.can_mutate"),
+        A("Archiv","archive","mail.archiv",enabled_key="mail.can_mutate"),
+        A("Spam","archive","mail.spam",size="small",enabled_key="mail.can_mutate"),
+        A("Verschieben","folder","mail.verschieben",enabled_key="mail.can_mutate"),
+        A("Papierkorb","trash","mail.papierkorb",enabled_key="mail.can_mutate"),
+        A("Vorgang zuordnen","link","mail.zuordnen",enabled_key="mail.can_link"),
+        A("Als Anhang","paperclip","mail.als_anhang",enabled_key="mail.can_attach"),
+        dict(A("Kopieren","folder","mail.copy",size="small",enabled_key="mail.can_mutate"),hidden=True),
+        dict(A("Endgültig löschen","trash","mail.delete_trash",size="small",enabled_key="mail.can_delete"),hidden=True)]},
+    {"titel":"Extras","aktionen":[
+        dict(A("Adressbuch","user","mail.contacts",size="small",enabled_key="mail.can_settings"),hidden=True),
+        dict(A("Kalender","calendar","mail.calendar",size="small",enabled_key="mail.can_view"),hidden=True),
+        dict(A("Schlüssel und Zertifikate","lock","mail.keys",size="small",enabled_key="mail.can_keys"),hidden=True),
+        dict(A("Offline abrufen","download","mail.sync",size="small",enabled_key="mail.can_sync"),hidden=True)]}
+]
+
+
 # Standard-Gruppenzuordnung (nach vollständigem Aufbau von RIBBON_GROUPS)
 _home_gruppe_map_bauen()
 _icon_map_bauen()
@@ -1353,7 +1579,7 @@ ANSICHT_GRUPPE = {
 
 
 # Bandhöhe: kompakt per Einstellung ('ribbon_hoehe': 'kompakt')
-BAND_HOEHE = {"normal": 112, "kompakt": 88}
+BAND_HOEHE = {"normal": 88, "kompakt": 76}
 BTN_GROSS = {"normal": (54, 58, 24), "kompakt": (48, 48, 20)}   # minW, minH, Icon
 # Platzbedarf je Klein-Button-Zeile bzw. Gruppentitel (Bandhöhen-Formel)
 SMALL_ZEILE = {"normal": 28, "kompakt": 22}
@@ -1361,7 +1587,7 @@ SMALL_ZEILE = {"normal": 28, "kompakt": 22}
 # alles darüber bricht in eine zweite Spalte um (Excel-Verhalten). Nur so
 # bleibt die einheitliche Bandhöhe niedrig, statt sich nach dem höchsten
 # Stapel zu richten.
-SMALL_SPALTE = 3
+SMALL_SPALTE = 2
 LABEL_H = 16
 # Gruppentitel + Abstand Zeile->Titel + Rand oben/unten des Gruppen-Frames
 LABEL_RAUM = 8
@@ -1390,7 +1616,7 @@ def _band_sollhoehe(spec, mode, mindest=None, maximum=None):
         n_small = sum(1 for a in gruppe.get("aktionen", [])
                       if a.get("size", "large") != "large")
         n_large = len(gruppe.get("aktionen", [])) - n_small
-        zeilen = -(-n_small // SMALL_SPALTE)          # ceil(n/SMALL_SPALTE)
+        zeilen = min(n_small, SMALL_SPALTE)
         h = (gross_h if n_large else 0)
         h = max(h, zeilen * zeile)
         h += LABEL_H + LABEL_RAUM
@@ -1402,14 +1628,17 @@ class RibbonShell(TabShellPagesMixin, QWidget):
     """Top-Ribbon als Ersatz für QTabWidget (kompatible API)."""
 
     currentChanged = Signal(int)
+    subpage_changed = Signal(str,str)
     band_visible_changed = Signal(bool)
     company_changed = Signal(str)
     logout_requested = Signal()
     sperren_requested = Signal()
     global_search = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, presentation_preferences=None, persist_presentation=True):
         super().__init__(parent)
+        self._presentation_preferences = presentation_preferences
+        self._persist_presentation = persist_presentation
         self._pages = []            # [{widget,title,btn,visible,bodies,…}]
         self._current = -1
         self._current_sub = None
@@ -1471,6 +1700,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         th.addWidget(self.brand_mark)
         self.brand_name = QLabel("FelxiSuite Lite")
         self.brand_name.setObjectName("ribbonBrandName")
+        from ui.fenster_titelaktionen import marke_verbinden
+        marke_verbinden(self.brand_mark, self.brand_name)
         th.addWidget(self.brand_name)
         th.addSpacing(10)
 
@@ -1556,6 +1787,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.b_sperren.setAccessibleName("Anwendung sperren")
         self.b_sperren.setMinimumHeight(32)
         self.b_sperren.clicked.connect(lambda _checked=False: self.sperren_requested.emit())
+        from ui.ticket_bell import GLOCKE_SVG, TicketGlocke
+        self.ticket_bell = TicketGlocke(svg_icon(GLOCKE_SVG, "#ffffff", 18), self.topbar)
+        th.addWidget(self.ticket_bell)
         th.addWidget(self.b_sperren)
         th.addWidget(self.user_btn)
 
@@ -1585,6 +1819,10 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         th.addWidget(self.btn_win_min)
         th.addWidget(self.btn_win_max)
         th.addWidget(self.btn_win_close)
+        self.native_caption_spacer = QWidget()
+        self.native_caption_spacer.setFixedWidth(0)
+        self.native_caption_spacer.hide()
+        th.addWidget(self.native_caption_spacer)
         root.addWidget(self.topbar)
 
         # ---------------- Ribbon-Tab-Leiste ----------------
@@ -1600,15 +1838,17 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.btn_file.setFixedHeight(32)
         self.btn_file.setCursor(Qt.PointingHandCursor)
         self.menu_file = QMenu(self.btn_file)
+        from ui.ticket_bell import ticket_menu_einrichten
+        self.menu_tickets = ticket_menu_einrichten(
+            self.menu_file, self.ticket_bell, self._open_support_ticket)
+        self.act_support_ticket = self.ticket_bell.act_support_ticket
         self.act_einstellungen = self.menu_file.addAction(
             "Einstellungen öffnen")
         self.act_einstellungen.triggered.connect(self._open_settings)
-        self.menu_file.addSeparator()
-        self.act_support_ticket = self.menu_file.addAction(
-            "Support-Ticket / Fehler melden …")
-        self.act_support_ticket.setToolTip(
-            "Fehlermeldung oder Supportanfrage direkt in FelxiSuite Lite einreichen")
-        self.act_support_ticket.triggered.connect(self._open_support_ticket)
+        self.act_glas_arbeitsflaeche = self.menu_file.addAction("Bildschirmfüllend mit Glas\tF11")
+        self.act_glas_arbeitsflaeche.setVisible(False)
+        self.act_glas_arbeitsflaeche.triggered.connect(self._glas_arbeitsflaeche_umschalten)
+        self.menu_file.aboutToShow.connect(self._glas_arbeitsflaeche_menu)
         self.menu_file.addSeparator()
         self.menu_file.addAction(
             "Anwendung sperren", lambda: self.sperren_requested.emit())
@@ -1677,19 +1917,17 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         # ---------------- Inhalt: Unterseiten-Sidebar + Seite ----------------
         self.content_row = QHBoxLayout()
         self.content_row.setContentsMargins(0, 0, 0, 0)
-        # Sichtbarer Luftstreifen zwischen Unterseiten-Menü und Inhalt:
-        # Ohne Abstand klebt die Artikeltabelle (Seiten mit Rand 0) bündig
-        # an der Sidebar - in allen anderen Tabs trennen Rand/Abstand die
-        # beiden Bereiche bereits optisch.
-        self.content_row.setSpacing(8)
+        # Die Seitenfläche besitzt ihren eigenen symmetrischen Rand.
+        # Das Navigationslayout darf links keinen zweiten Rand addieren.
+        self.content_row.setSpacing(NAV_ABSTAND_INHALT)
 
         # Kompakte Unterseiten-Navigation (wie im Sidebar-Modus)
         self.sub_sidebar = QFrame()
         self.sub_sidebar.setObjectName("subSidebar")
         self.sub_sidebar.setFixedWidth(210)
         self.sub_lay = QVBoxLayout(self.sub_sidebar)
-        self.sub_lay.setContentsMargins(10, 10, 10, 10)
-        self.sub_lay.setSpacing(4)
+        self.sub_lay.setContentsMargins(*([NAV_RAND] * 4))
+        self.sub_lay.setSpacing(NAV_ZEILENABSTAND)
         self.sub_lay.addStretch(1)
         self.sub_sidebar.setVisible(False)
 
@@ -1704,7 +1942,18 @@ class RibbonShell(TabShellPagesMixin, QWidget):
 
         self.stack = QStackedWidget()
         self.content_row.addWidget(self.sub_sidebar)
-        self.content_row.addWidget(self.stack, 1)
+        # Kommandoleiste der Kassenverwaltung beginnt mit der Inhaltskante,
+        # nicht ueber der Unterseiten-Navigation.
+        content_column = QVBoxLayout()
+        content_column.setContentsMargins(0, 0, 0, 0)
+        content_column.setSpacing(0)
+        from ui.compact_commands import CompactCommandRibbon
+        self.kassen_command_ribbon = CompactCommandRibbon(self)
+        self.kassen_command_ribbon.row.setContentsMargins(0, 2, 8, 2)
+        content_column.addWidget(self.kassen_command_ribbon)
+        content_column.addWidget(self.stack, 1)
+        self.content_row.addLayout(content_column, 1)
+        self.content_row.addWidget(self.ticket_bell.antwortbereich)
 
         self.body_stack = QStackedWidget()
         root.addWidget(self.body_stack)
@@ -1743,27 +1992,23 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         if spec is None and fallback:
             spec = RIBBON_GROUPS.get(fallback, [])
         spec = spec or []
-        scroll = QScrollArea()
-        scroll.setObjectName("ribbonBody")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        # Band NIE senkrecht scrollen: bandhoehe_anpassen() misst den
-        # tatsächlichen Inhalt und setzt die Höhe genau darauf - das
-        # komplette Band ist damit immer vollständig sichtbar.
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        # Breite Gruppen bleiben über das Überlaufmenü erreichbar.
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        # Höhe: Grundmaß des Modus, aber mind. so hoch, dass alle
-        # Gruppen (inkl. Klein-Button-Stapel) vollständig hineinpassen
-        scroll.setFixedHeight(
+        # Ein festes Band ist kein Scrollbereich: ScrollBarAlwaysOff
+        # blendet bei QScrollArea lediglich die Leisten aus, blockiert aber
+        # weder Mausrad noch Fokus-Scrollen. Breite Befehle kommen ins Menü.
+        band = QFrame()
+        band.setObjectName("ribbonBody")
+        band.setFrameShape(QFrame.NoFrame)
+        from ui.responsive_ribbon import presentation
+        band.setFixedHeight(
             _band_sollhoehe(spec, self._band_groesse,
-                            self._band_mindest, self._band_max_hoehe))
-        host = QWidget()
-        lay = QHBoxLayout(host)
+                            self._band_mindest, self._band_max_hoehe)
+            if presentation(self) == 'klassisch' else self._band_boden())
+        band.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        lay = QHBoxLayout(band)
+        lay.setSizeConstraint(QLayout.SetNoConstraint)
         lay.setContentsMargins(8, 2, 8, 2)
         lay.setSpacing(2)
-        scroll.setWidget(host)
-        return {"scroll": scroll, "lay": lay, "spec": spec}
+        return {"scroll": band, "lay": lay, "spec": spec, "standard_spec": spec}
 
     def _make_group(self, gruppe, actions):
         """Eine Gruppe (Buttons + Gruppentitel) als Frame bauen."""
@@ -1835,8 +2080,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             else:
                 btn.setEnabled(False)
                 btn.setToolTip(f"{spec['label']} (Modul nicht aktiv)")
-            sichtbar_fn = actions.get(spec.get("sichtbar_key")) \
-                if spec.get("sichtbar_key") else None
+            sichtbar_fn = aktionssichtbarkeit(spec, actions)
             self._buttons.append((btn, spec, slot, enabled_fn))
             if sichtbar_fn is not None:
                 self._sichtbar_buttons.append((btn, sichtbar_fn))
@@ -1887,7 +2131,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         Unterseite aus erreichbar bleibt. Die Specs sind die Objekte aus
         RIBBON_GROUPS; vor dem Ergänzen wird kopiert, damit kein
         Standard mehrfach landet (Neuaufbau über configure())."""
-        if page.get("title") != "Warenwirtschaft":
+        if page.get("title") != "Warenwirtschaft" or not self._persist_presentation:
             return
         bodies = list(page["bodies"].values())
         if page.get("sub"):
@@ -2009,37 +2253,49 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         # refresh() zieht die Zustands-/Sichtbarkeitsregeln NACH
         # (_apply_context lief davor) — Gruppen wie 'Sperren' kommen erst
         # jetzt dazu und können den Bedarf wachsen lassen. Einmal entprellt
-        # nachmessen, sonst liegt das Band unter der gesetzten Höhe und
-        # die bewusst ausgeschaltete Senkrechte Scrollleiste würde
-        # sichtbar (Band nie senkrecht scrollen).
+        # nachmessen, damit die neu sichtbaren Gruppen vollständig passen.
         timer = getattr(self, "_band_messen", None)
         if timer is not None:
             timer.start()
 
-    def _band_bedarf(self, body):
-        """Höhenbedarf EINES Bandkörpers.
-
-        Grundmaß der Spezifikation (_band_sollhoehe) ODER der tatsächlich
-        gemessene Bedarf des gefüllten Host-Widgets, was auch immer mehr
-        braucht: Die Formel rechnet mit Platzhalter-Werten für Schrift
-        und Ränder und unterschreitet den echten Font-Bedarf mitunter um
-        wenige Pixel - schon das hätte bisher die Senkrechte Scrollleiste
-        im Band ausgelöst."""
-        host = body["lay"].parentWidget()
+    def _band_boden(self):
+        """Gleiche Höhe pro Darstellungsmodus, auch auf Seiten mit wenigen Befehlen."""
         from ui.responsive_ribbon import presentation
-        modus_minimum = 0 if presentation(self) == 'klassisch' else 36
-        grundhoehe = max(modus_minimum, self._band_mindest or 0)
+        modus = presentation(self)
+        if modus == 'klassisch':
+            normal = self._band_groesse == 'normal'
+            zeile = max(25 if normal else 21, self.fontMetrics().height() + 8)
+            # Zwei Standardzeilen (oder ein großer Button) plus Gruppenname.
+            grund = max(BAND_HOEHE["normal" if normal else "kompakt"], 2 * zeile + 31)
+        else:
+            grund = 36
+        return max(grund, self._band_mindest or 0)
+
+    def _band_bedarf(self, body):
+        """Nur falls die echten Widget-Maße mehr brauchen, den Boden überschreiten."""
+        host = body["lay"].parentWidget()
         body['lay'].activate()
-        return max(grundhoehe, host.minimumSizeHint().height(), host.sizeHint().height())
+        return max(self._band_boden(), host.minimumSizeHint().height(),
+                   host.sizeHint().height())
 
     def bandhoehe_anpassen(self, *, nur_aktiv=False):
         """Inaktive Körper bei Bedarf messen, aber nur den aktiven einpassen."""
         stack = self.body_stack
         active = stack.currentWidget()
+        # Mail owns the standard band body inline, right of its account
+        # sidebar. The one main ribbon toggle drives the same presentation.
+        current = self._pages[self._current] if 0 <= self._current < len(self._pages) else None
+        if current and current.get("title") == "Kommunikation":
+            tab = getattr(getattr(self.window(),"kommunikation_tab",current.get("orig")), "mail", None)
+            sync = getattr(tab, "_sync_native_ribbon", None)
+            if callable(sync):
+                sync(self)
+        if self._hat_kassen_command_ribbon() and nur_aktiv:
+            return
         if not nur_aktiv:
-            for scroll in stack.findChildren(QScrollArea, "ribbonBody", Qt.FindDirectChildrenOnly):
+            for scroll in stack.findChildren(QFrame, "ribbonBody", Qt.FindDirectChildrenOnly):
                 if scroll is not active:
-                    host = scroll.widget()
+                    host = scroll
                     scroll.setFixedHeight(max(host.minimumSizeHint().height(),
                                               host.sizeHint().height()))
         body = self._koerper_fuer(active)
@@ -2047,20 +2303,10 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             return
         from ui.responsive_ribbon import fit_body
         fit_body(self, body)
-        hoehe = self._band_bedarf(body) + self._band_querreservierung()
+        hoehe = self._band_bedarf(body)
         if hoehe > 0:
             body["scroll"].setFixedHeight(hoehe)
             stack.setFixedHeight(hoehe)
-
-    def _band_querreservierung(self):
-        """Zusatzhöhe für die waagerechte Scrollleiste des sichtbaren
-        Bandkörpers (0, wenn keine nötig ist bzw. keiner sichtbar)."""
-        stack = getattr(self, "body_stack", None)
-        scroll = stack.currentWidget() if stack is not None else None
-        if scroll is None or not scroll.isVisible():
-            return 0
-        quer = scroll.horizontalScrollBar()
-        return quer.height() if quer.isVisible() else 0
 
     # ------------------------------------------------- Zustands-Signale
     def zustand_aktualisieren(self):
@@ -2084,7 +2330,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         zuerst mit Standardgruppen und danach erneut gebaut. Ohne diesen
         Parameter bleibt der bisherige Live-Rebuild vollständig erhalten.
         """
-        self._presentation_preferences = None
+        if self._persist_presentation:
+            self._presentation_preferences = None
+        self._kompakt_config = config
         if actions is not None:
             self._actions = dict(actions)
         self._redundanz_an = bool(redundanz)
@@ -2098,6 +2346,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             for titel, body in bodies:
                 if titel in config:
                     body["spec"] = _flat_groups(config[titel])
+                else:
+                    body["spec"] = body.get("standard_spec", [])
         self.finalize(self._actions or {})
 
     def refresh(self):
@@ -2108,15 +2358,32 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         - enabled_key: an-/abschalten (hat_auswahl, kv.offen, …)
         - redundante Aktionen (auch in der Seite vorhanden) nur zeigen,
           wenn das Band eingeklappt ist"""
+        if self._hat_kassen_command_ribbon():
+            vorher = self.kassen_command_ribbon.has_commands
+            if hasattr(self.kassen_command_ribbon, "_actions"):
+                self.kassen_command_ribbon.refresh()
+                jetzt = self.kassen_command_ribbon.has_commands
+                if vorher != jetzt:
+                    self._band_sichtbar = jetzt
+                    self.band_visible_changed.emit(jetzt)
         self._tote_bandwidgets_raeumen()
         sichtbarkeit_geaendert = False
+        # Identische Prädikate mehrerer Band-Buttons lesen den aktuellen
+        # Zustand in diesem Durchlauf nur einmal (z. B. Kassen-State/DB).
+        # Kein Cache über Refresh-Grenzen: Daten- und Rechtewechsel greifen sofort.
+        praedikate = {}
+        def zustand(fn):
+            ident = id(fn)
+            if ident not in praedikate:
+                praedikate[ident] = bool(fn())
+            return praedikate[ident]
         # Prädikat UND Widget-Aktion getrennt behandeln: Ein totes
         # Widget (deleteLater beim Abschalten eines Bandes) darf die
         # Schleife NICHT abbrechen - sonst lief die enabled-Schleife
         # nie mehr und alle Band-Buttons blieben dauerhaft grau.
         for btn, sichtbar_fn in self._sichtbar_buttons:
             try:
-                sichtbar = bool(sichtbar_fn())
+                sichtbar = zustand(sichtbar_fn)
             except Exception:
                 sichtbar = True          # Prädikat streikt -> lieber zeigen
             try:
@@ -2129,23 +2396,26 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             if spec.get("key") == "personal.management":
                 aktiv = self._actions.get("personal.management_aktiv", lambda: False)()
                 label, icon = ("Mitarbeiterportal", "user") if aktiv else ("Management", "layers")
-                btn.setText(label)
-                btn.setMinimumWidth(btn.fontMetrics().horizontalAdvance(label) + 24)
-                btn.setToolTip("Zur " + ("Mitarbeiteransicht" if aktiv else "Managementansicht") + " wechseln")
-                btn.setIcon(svg_icon(ICONS[icon], ICON_AKZENT.get(icon, TEXT), 24))
+                tooltip = "Zur " + ("Mitarbeiteransicht" if aktiv else "Managementansicht") + " wechseln"
+                if btn.text() != label or btn.toolTip() != tooltip:
+                    btn.setText(label)
+                    btn.setMinimumWidth(btn.fontMetrics().horizontalAdvance(label) + 24)
+                    btn.setToolTip(tooltip)
+                    btn.setIcon(svg_icon(ICONS[icon], ICON_AKZENT.get(icon, TEXT), 24))
+                    sichtbarkeit_geaendert = True
             checked_key = spec.get("checked_key")
             if spec.get("key") == "dokumente.systembearbeitung":
                 checked_key = "dokumente.systembearbeitung_aktiv"
             state = self._actions.get(checked_key) if checked_key else None
             if callable(state):
                 try:
-                    btn.setChecked(bool(state()))
+                    btn.setChecked(zustand(state))
                 except RuntimeError:
                     continue
             if enabled_fn is None:
                 continue
             try:
-                an = bool(enabled_fn())
+                an = zustand(enabled_fn)
             except Exception:
                 an = True
             try:
@@ -2169,9 +2439,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         if sichtbarkeit_geaendert:
             self._leere_gruppen_aufräumen()
             self._band_nachmessen()
-        timer = getattr(self, '_band_messen', None)
-        if timer is not None:
-            timer.start()
+        # Eine reine Enabled-/Checked-Änderung ändert keine Bandgeometrie.
+        # Die Navigation selbst und Style-/Resize-Ereignisse messen separat.
 
     # ------------------------------------------------- Kontext (Gruppen)
     def set_group_visible(self, titel, visible):
@@ -2182,7 +2451,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self._apply_context()
 
     def _koerper_fuer(self, scroll):
-        """Bandkörper-Dict zu einem Bandkörper-Scrollbereich."""
+        """Bandkörper-Dict zum Band-Widget."""
         for page in self._pages:
             for b in page["bodies"].values():
                 if b["scroll"] is scroll:
@@ -2215,10 +2484,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
 
         Zustandsabhängige Gruppen können erst nach finalize() dazukommen
         ('Sperren' z. B. erst bei ausgewählter Bestellung) - der sichtbare
-        Körper würde sonst unten beschnitten, weil die Senkrechte
-        Scrollleiste absichtlich aus ist. Kosten: ein gecachtes sizeHint
-        des sichtbaren Körpers; die volle Neumessung über alle Körper
-        läuft nur, wenn der Bedarf tatsächlich gewachsen ist."""
+        Körper wird bei gewachsenem Mindestbedarf erneut eingepasst."""
         stack = getattr(self, "body_stack", None)
         scroll = stack.currentWidget() if stack is not None else None
         if scroll is None or not scroll.isVisible():
@@ -2259,30 +2525,28 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             if len(lebend) != len(liste):
                 setattr(self, attr, lebend)
 
-    def _apply_context(self):
+    def _apply_context(self, *, nur_aktiv=False):
         self._tote_bandwidgets_raeumen()
-        for frame, titel in self._group_frames:
-            frame.setVisible(self._vis(titel))
-        self._leere_gruppen_aufräumen()
+        self._leere_gruppen_aufräumen(nur_aktiv=nur_aktiv)
         self._band_nachmessen()
 
-    def _leere_gruppen_aufräumen(self):
+    def _leere_gruppen_aufräumen(self, *, nur_aktiv=False):
         """Sichtbare Gruppen ohne sichtbare Kinder ausblenden, damit
-        keine leeren Kästen mit Titel übrig bleiben. Vorher einmal
-        alle zeigen, damit die Sichtbarkeitsberechnung nicht an
-        veralteten Zuständen hängt. Anschließend die Gruppentrenner
+        keine leeren Kästen mit Titel übrig bleiben. isVisibleTo(frame)
+        ignoriert den expliziten Hidden-Zustand des Frames selbst, daher
+        braucht die Berechnung ihn nicht vorher anzuzeigen. Anschließend die Gruppentrenner
         räumen: Ein Trenner bleibt nur stehen, wenn BEIDE Nachbar-
         gruppen sichtbar sind - sonst bleiben 'gesammelte Striche'
         zurück, wenn eine zustandsabhängige Gruppe leer kollabiert."""
+        aktiver_koerper = self.body_stack.currentWidget() if nur_aktiv else None
         for frame, _titel in self._group_frames:
-            if self._vis(_titel):
-                frame.setVisible(True)
-        for frame, _titel in self._group_frames:
-            if not self._vis(_titel):
+            if nur_aktiv and frame.parentWidget() is not aktiver_koerper:
                 continue
-            sichtbar = any(c.isVisibleTo(frame) or c.property('ribbonOverflow')
-                           for c in frame.findChildren(QToolButton))
-            frame.setVisible(sichtbar)
+            sichtbar = self._vis(_titel) and any(
+                c.isVisibleTo(frame) or c.property('ribbonOverflow')
+                for c in frame.findChildren(QToolButton))
+            if frame.isHidden() == sichtbar:
+                frame.setVisible(sichtbar)
 
         def _nachbar_gruppe_sichtbar(sep, richtung):
             """Nächstgelegene Gruppen-Frame links/rechts des Trenners
@@ -2300,20 +2564,20 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             return False
 
         for sep, links, rechts in self._separatoren:
+            if nur_aktiv and (aktiver_koerper is None
+                              or not aktiver_koerper.isAncestorOf(sep)):
+                continue
             if links is None and rechts is None:
                 # In-Gruppen-Trenner (Ribbon-Editor): sichtbar, solange
                 # die eigene Gruppe sichtbar ist - keine Nachbar-Logik.
-                sep.setVisible(True)
+                if sep.isHidden():
+                    sep.setVisible(True)
                 continue
-            if links is None and rechts == "":
-                # Grenz-Abstand (Nutzer-Trennstrich an einer Gruppen-
-                # grenze): sichtbar, solange BEIDE Nachbargruppen sichtbar
-                # sind - kollabiert eine Seite, fällt der Gap mit weg.
-                sep.setVisible(_nachbar_gruppe_sichtbar(sep, -1)
-                               and _nachbar_gruppe_sichtbar(sep, 1))
-                continue
-            sep.setVisible(_nachbar_gruppe_sichtbar(sep, -1)
-                           and _nachbar_gruppe_sichtbar(sep, 1))
+            # Grenz-Abstand/Trenner: nur zwischen zwei sichtbaren Gruppen.
+            sichtbar = (_nachbar_gruppe_sichtbar(sep, -1)
+                        and _nachbar_gruppe_sichtbar(sep, 1))
+            if sep.isHidden() == sichtbar:
+                sep.setVisible(sichtbar)
         # Komplett leere Bandkörper: 'leer'-Flag neu bewerten (kann
         # durch Zustands-Sichtbarkeit entstehen) und den Körper
         # ausblenden; _update_body_visible meldet den Band-Zustand
@@ -2323,6 +2587,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             if page.get("sub"):
                 koerper += [it["body"] for it in page["sub"]["items"]]
             for body in koerper:
+                if nur_aktiv and body["scroll"] is not aktiver_koerper:
+                    continue
                 host = body["lay"].parentWidget()
                 leer = not any(
                     w.objectName() == "ribbonGroup" and w.isVisibleTo(host)
@@ -2437,7 +2703,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             btn.setFont(angepasst)
             # Windows und High-DPI: Style/Fett sind bereits in der
             # tatsächlichen QWidget-Schrift berücksichtigt.
-            erforderlich = QFontMetrics(btn.font()).horizontalAdvance(name) + 22
+            erforderlich = QFontMetrics(btn.font()).horizontalAdvance(name) + 2 * RIBBON_TAB_INNEN + 6
             breite = max(btn.sizeHint().width(), erforderlich)
             btn.setFixedWidth(breite)
             btn.setToolTip(name)
@@ -2474,11 +2740,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         p = self._pages[i]
         item = next((it for it in p["sub"]["items"]
                      if it["title"] == sub_titel), None)
-        if item is None or (p.get("title") == "Personal"
-                            and not item.get("allowed", True)):
+        if item is None or not item.get("allowed", True):
             return False
-        self._show_subpage(p, item["widget"], item["title"])
-        return True
+        return self._show_subpage(p, item["widget"], item["title"]) is not False
 
     def setTabVisible(self, i, visible):
         if not (0 <= i < len(self._pages)):
@@ -2645,11 +2909,31 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             self._enter_sub_mode(page)
         else:
             self._exit_sub_mode()
-        self._update_body_visible()
+        # Sichtbarkeit und Bandmessung wurden beim eigentlichen Wechsel
+        # bereits nachgezogen, nicht noch einmal den kompletten Stack anfassen.
         # Auch das letzte Register muss beim Wechsel sofort erreichbar sein.
         self.tabs_scroll.ensureWidgetVisible(page['btn'], 12, 0)
         self._tabs_pfeile_aktualisieren()
         self.currentChanged.emit(i)
+
+    def _hat_kassen_command_ribbon(self):
+        return (0 <= self._current < len(self._pages)
+                and self._pages[self._current]["title"] == "Kassenverwaltung")
+
+    def _update_kassen_commands(self, page):
+        compact = self.kassen_command_ribbon
+        if not self._hat_kassen_command_ribbon():
+            compact.hide()
+            return False
+        titles = [page["title"]]
+        sub = page.get("sub")
+        if sub and 0 <= sub["current"] < len(sub["items"]):
+            from ui.kv_ribbon import kassenverwaltung_abschnitt
+            abschnitt = kassenverwaltung_abschnitt(sub["items"][sub["current"]]["title"])
+            if abschnitt:
+                titles.insert(0, abschnitt)
+        compact.configure(titles, self._actions, config=getattr(self, "_kompakt_config", None))
+        return compact.has_commands
 
     def _update_body_visible(self):
         """Bandkörper nur zeigen, wenn die aktuelle Seite einen
@@ -2664,7 +2948,15 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             # Bandkörper der aktiven Unterseite
             body = next((it["body"] for it in page["sub"]["items"]
                          if it["body"]["scroll"] is w), None)
-        sichtbar = (not self._collapsed and body is not None
+        kassen_aktiv = self._hat_kassen_command_ribbon()
+        if page and page.get("title") == "Kommunikation":
+            tab = getattr(getattr(self.window(),"kommunikation_tab",page.get("orig")), "mail", None)
+            sync = getattr(tab, "_sync_native_ribbon", None)
+            if callable(sync):
+                sync(self)
+        self.btn_collapse.setVisible(not kassen_aktiv)
+        kompakt_sichtbar = self._update_kassen_commands(page)
+        sichtbar = (not kassen_aktiv and not self._collapsed and body is not None
                     and not body.get("leer", False))
         # Sicherheitsnetz: ALLE Bandkörper aktiv nachziehen - nur der
         # AKTUELLE des body_stack bleibt sichtbar. Ein explizites show()
@@ -2677,10 +2969,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             if q.get("sub"):
                 liste += [it["body"] for it in q["sub"]["items"]]
             for b in liste:
-                if b["scroll"] is w:
-                    b["scroll"].setVisible(sichtbar)
-                else:
-                    b["scroll"].setVisible(False)
+                soll = sichtbar and b["scroll"] is w
+                if b["scroll"].isHidden() == soll:
+                    b["scroll"].setVisible(soll)
         self.body_stack.setVisible(sichtbar)
         # Trennlinie Band/Seite nur zeigen, wenn auch das Band da ist
         kante = getattr(self, "band_kante", None)
@@ -2688,8 +2979,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             kante.setVisible(sichtbar)
         if sichtbar and body is not None:
             # Höhe neu aus dem Inhalt ableuten: Der soeben eingeblendete
-            # Körper kann anders breit sein (waagerechte Scrollleiste bei
-            # schmalen Fenstern kostet Höhe), und der QStackedWidget
+            # Körper kann anders breit sein, und der QStackedWidget
             # würde sonst die Höhe des HÖCHSTEN (auch versteckten) Kinds
             # annehmen - der sichtbare Bandkörper endet dann mitten im
             # Stack -> kantiger Absatz zur Seite (Band-Synthesis-Bug).
@@ -2700,9 +2990,10 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             timer = getattr(self, "_band_messen", None)
             if timer is not None:
                 timer.start()
-        if sichtbar != self._band_sichtbar:
-            self._band_sichtbar = sichtbar
-            self.band_visible_changed.emit(sichtbar)
+        band_aktiv = sichtbar or kompakt_sichtbar
+        if band_aktiv != self._band_sichtbar:
+            self._band_sichtbar = band_aktiv
+            self.band_visible_changed.emit(band_aktiv)
 
     # --------------------------------------------------------- Tab-Optik
     def _set_active(self, btn, active):
@@ -2762,6 +3053,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
                           "icon": icon_path, "body": self._make_body(t)})
         for it in items:
             self.body_stack.addWidget(it["body"]["scroll"])
+        if start is None and not self._persist_presentation:
+            start = 0
         if start is None:
             saved = saved_subpage_for(p["title"], titel_liste)
             start = titel_liste.index(saved) if saved else 0
@@ -2833,7 +3126,24 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         cur = p["sub"]["items"][p["sub"]["current"]]
         if not cur.get("allowed", True):
             cur = next((it for it in p["sub"]["items"] if it.get("allowed", True)), cur)
-        self._show_subpage(p, cur["widget"], cur["title"])
+        if self._show_subpage(p, cur["widget"], cur["title"]) is False:
+            self._update_body_visible()
+
+    def set_subpage_availability(self, module, allowed_titles):
+        """Set authorized native subsections without persisting user preferences."""
+        p=next((x for x in self._pages if x["title"]==module),None)
+        if not p or not p.get("sub"):return
+        for item in p["sub"]["items"]:
+            item["allowed"]=item["title"] in allowed_titles
+            item["btn"].setVisible(item["allowed"] and self._current_sub is p)
+            item["widget"].setEnabled(item["allowed"])
+        current=p["sub"]["items"][p["sub"]["current"]]
+        if not current["allowed"]:
+            idx=next((i for i,it in enumerate(p["sub"]["items"]) if it["allowed"]),None)
+            if idx is not None:
+                p["sub"]["current"]=idx
+                if self._current_sub is p:
+                    item=p["sub"]["items"][idx];self._show_subpage(p,item["widget"],item["title"])
 
     def sub_nav_zeigen(self, an):
         """Unterseiten-Sidebar ein-/ausblenden.
@@ -2844,11 +3154,10 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.sub_sidebar.setVisible(bool(an))
 
     def _show_subpage(self, p, widget, title):
-        if p.get("title") == "Personal":
-            erlaubte = next((it.get("allowed", True) for it in p["sub"]["items"]
-                             if it["widget"] is widget), True)
-            if not erlaubte:
-                return False
+        erlaubte = next((it.get("allowed", True) for it in p["sub"]["items"]
+                         if it["widget"] is widget), True)
+        if not erlaubte:
+            return False
         # Seite nicht aktuell? Erst Modul wählen (ruft _enter_sub_mode
         # -> _show_subpage mit der gespeicherten Unterseite auf).
         cur_ok = 0 <= self._current < len(self._pages)
@@ -2864,6 +3173,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         before = getattr(self, "before_subpage_change", None)
         if (p.get("title") == "Einstellungen" and previous is not None and previous is not widget
                 and before is not None and not before(previous)):
+            return False
+        target_guard = getattr(self, "before_subpage_target", None)
+        if previous is not widget and callable(target_guard) and not target_guard(title):
             return False
         stack.setCurrentWidget(widget)
         p["sub"]["current"] = next(
@@ -2888,7 +3200,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             self.body_stack.setCurrentWidget(it["body"]["scroll"])
             p["_last_body"] = None
         self.lbl_sub.setText(title)
-        merke_unterseite(p["title"], title)
+        if self._persist_presentation:
+            merke_unterseite(p["title"], title)
+        self.subpage_changed.emit(p["title"],title)
         # Beim Unterseitenwechsel nur die nun sichtbare Personalseite laden.
         # Der Controller darf in der Sidebar vom Modul-Stack entkoppelt sein.
         if p.get("title") == "Personal":
@@ -2896,8 +3210,10 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             auffrischen = getattr(controller, "refresh_sichtbar", None)
             if callable(auffrischen):
                 auffrischen(title)
-        self._update_body_visible()
-        self._apply_context()
+        # Beim reinen Seitenwechsel nur das tatsächlich aktive Band prüfen.
+        # Globale Zustands-/Konfigurationsänderungen prüfen weiterhin alle.
+        self._apply_context(nur_aktiv=True)
+        self.zustand_aktualisieren()
 
     def _exit_sub_mode(self):
         """Zurück zur Hauptnavigation (aktive Seite bleibt gewählt)."""
@@ -2909,10 +3225,23 @@ class RibbonShell(TabShellPagesMixin, QWidget):
                 page["bodies"][page["title"]]["scroll"])
             page["_last_body"] = page["title"]
             self.lbl_sub.setText(SUBTITLES.get(page["title"], ""))
-        self._update_body_visible()
-        self._apply_context()
+        self._apply_context(nur_aktiv=True)
 
     # ------------------------------------------------------ Datei / Einklappen
+    def _glas_arbeitsflaeche_menu(self):
+        glas = getattr(self.window(), "fensterglas", None)
+        verfuegbar = bool(glas and glas.arbeitsflaeche_verfuegbar())
+        self.act_glas_arbeitsflaeche.setVisible(verfuegbar)
+        if verfuegbar:
+            self.act_glas_arbeitsflaeche.setText(
+                "Fenstergröße wiederherstellen\tF11" if glas.arbeitsflaeche_aktiv()
+                else "Bildschirmfüllend mit Glas\tF11")
+
+    def _glas_arbeitsflaeche_umschalten(self):
+        umschalten = getattr(self.window(), "_vollbild_umschalten", None)
+        if umschalten is not None:
+            umschalten()
+
     def _open_settings(self):
         for i, p in enumerate(self._pages):
             if p["title"] == "Einstellungen":
@@ -2920,22 +3249,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
                 return
 
     def _open_support_ticket(self):
-        """Externe Jotform-Meldung in einem eigenen Anwendungsdialog anzeigen."""
-        dialog = getattr(self, "_support_ticket_dialog", None)
-        if dialog is not None:
-            try:
-                if dialog.isVisible():
-                    dialog.raise_()
-                    dialog.activateWindow()
-                    return
-            except RuntimeError:
-                pass
-        from ui.support_ticket_dialog import support_form_oeffnen
-        dialog = support_form_oeffnen(self.window())
-        self._support_ticket_dialog = dialog
-        if dialog is not None:
-            dialog.destroyed.connect(
-                lambda *_: setattr(self, "_support_ticket_dialog", None))
+        self.ticket_bell.ticket_erstellen()
 
     def band_groesse(self, mode):
         """Bandgröße ändern und vorhandene Bandkörper sofort nachmessen."""
@@ -2977,10 +3291,13 @@ class RibbonShell(TabShellPagesMixin, QWidget):
 
     def toggle_ribbon(self):
         """Switch between the full and icon ribbon without hiding commands."""
+        if self._hat_kassen_command_ribbon():
+            return
         from ui.responsive_ribbon import presentation
-        from settings import update_ribbon_presentation
         mode = 'klassisch' if presentation(self) != 'klassisch' else 'symbole'
-        update_ribbon_presentation(mode)
+        if self._persist_presentation:
+            from settings import update_ribbon_presentation
+            update_ribbon_presentation(mode)
         owner = getattr(self.window(), 'settings_tab', None)
         if owner is not None:
             owner.settings.update(ribbon_automatik=False, ribbon_darstellung=mode)
@@ -2989,20 +3306,27 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.btn_collapse.setText('▲' if mode == 'klassisch' else '▼')
         self.btn_collapse.setToolTip('Zwischen vollem Menüband und Symbolleiste wechseln')
         self.bandhoehe_anpassen(nur_aktiv=True)
+        mail = getattr(getattr(self.window(), "kommunikation_tab", None), "mail", None)
+        if mail is not None and mail.isVisible():
+            mail._sync_native_ribbon(self)
 
     def toggle_sidebar(self):
         """Kompatibilität zum Sidebar-Modus: klappt das Band ein/aus."""
         self.toggle_ribbon()
 
     def _toggle_max_restore(self):
-        """Fenster-Button 'Maximieren/Wiederherstellen' (Frameless)."""
-        w = self.window()
-        if w.isMaximized():
-            w.showNormal()
-        else:
-            w.showMaximized()
+        """Fenster-Button und Doppelklick verwenden denselben Pfad."""
+        from ui.fenster_titelaktionen import maximieren_umschalten
+        maximieren_umschalten(self.window())
 
     # ------------------------------------------------------ Frameless-Modus
+    def set_native_caption_reserve(self, breite):
+        breite = max(0, breite)
+        if self.native_caption_spacer.minimumWidth() != breite:
+            self.native_caption_spacer.setFixedWidth(breite)
+        if self.native_caption_spacer.isHidden() == bool(breite):
+            self.native_caption_spacer.setVisible(breite > 0)
+
     def set_frameless(self, frameless, native_mac=False):
         """Rahmenlosen Fenstermodus ein-/ausschalten.
 
@@ -3046,8 +3370,7 @@ class RibbonShell(TabShellPagesMixin, QWidget):
     def changeEvent(self, event):
         """Stylesheet-/Font-Wechsel (Theme-Umschaltung in den
         Einstellungen) ändert den Platzbedarf der Bandkörper: die
-        Höhe neu messen, damit das Band ohne Senkrechte Scrollleiste
-        vollständig sichtbar bleibt. Der Timer entprellt die Serie der
+        Höhe neu messen, damit das feste Band vollständig sichtbar bleibt. Der Timer entprellt die Serie der
         Einzel-Events eines QApplication-Stylesheet-Wechsels."""
         if event.type() in (QEvent.StyleChange, QEvent.FontChange):
             timer = getattr(self, "_band_messen", None)
@@ -3067,9 +3390,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.search_edit.setVisible(w >= 760)
         self.company_pick.setVisible(w >= 620)
         self._fit_topbar()
-        # Fensterbreite ändert, ob die Bandkörper waagerecht scrollen -
-        # die Bandhöhe muss der Reserve für die Leiste folgen (Timer
-        # entprellt die Serie der Resize-Events).
+        # Fensterbreite ändert, welche Befehle ins Überlaufmenü kommen.
+        # Der Timer entprellt die Serie der Resize-Events.
         timer = getattr(self, "_band_messen", None)
         if timer is not None:
             timer.start()
@@ -3136,16 +3458,18 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         QFrame.mouseReleaseEvent(self.topbar, event)
 
     def _topbar_double_click(self, event):
-        """Doppelklick auf freie Topbar-Fläche: Maximieren umschalten
-        (nur Frameless, wie bei nativen Titelleisten)."""
-        if self._frameless:
+        """Freie Titelflaeche: derselbe Pfad wie Marke und Fensterknopf."""
+        if event.button() == Qt.LeftButton:
             w = self.window()
-            if w.isMaximized():
-                w.showNormal()
-            else:
-                w.showMaximized()
-            event.accept()
-            return
+            pruefer = getattr(w, "_ist_topbar_drag_flaeche", None)
+            gp = event.globalPosition().toPoint()
+            drag = pruefer(gp.x(), gp.y()) if callable(pruefer) else (
+                self.topbar.childAt(event.position().toPoint()) is None)
+            if drag is True:
+                self._drag_pos = None
+                self._toggle_max_restore()
+                event.accept()
+                return
         QFrame.mouseDoubleClickEvent(self.topbar, event)
 
     # ------------------------------------------------------ Topbar (wie Sidebar)

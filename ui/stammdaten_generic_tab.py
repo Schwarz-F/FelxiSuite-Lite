@@ -5,8 +5,8 @@ Formulare/Filter werden aus derselben Felddefinition erzeugt wie im Designer.
 """
 from PySide6.QtCore import Qt, QEvent
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,
-    QLineEdit,QComboBox,QCheckBox,QTextEdit,QDateEdit,QTabWidget,QScrollArea,
-    QFormLayout,QTreeWidget,QTreeWidgetItem,QSplitter,QMessageBox,QFrame,QSizePolicy,QStackedWidget)
+    QLineEdit,QComboBox,QCheckBox,QTextEdit,QDateEdit,QTabWidget,
+    QFormLayout,QTreeWidget,QTreeWidgetItem,QSplitter,QMessageBox,QSizePolicy,QStackedWidget)
 from core.stammdaten_eigenschaften import laden, modus_sichtbar
 from core.stammdaten_bereiche import datensaetze, schreiben, entfernen
 from ui.stammdaten_splitview import splitter_absichern, DetailEditMode
@@ -26,7 +26,8 @@ class EigeneStammdatenTab(QWidget):
         self._cfg={}
         self._building=False
         root=QVBoxLayout(self)
-        root.setContentsMargins(8,6,8,8)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(root, oben=6, unten=8)
         actions=QHBoxLayout()
         self.title_label=QLabel(titel)
         actions.addWidget(self.title_label)
@@ -52,6 +53,7 @@ class EigeneStammdatenTab(QWidget):
         left_layout=QVBoxLayout(left)
         left_layout.setContentsMargins(0,0,0,0)
         self.suche=QLineEdit()
+        self.suche.setProperty("glasSuchfeld", True)
         self.suche.setPlaceholderText('Datensätze durchsuchen …')
         self.suche.setMinimumHeight(31)
         self.suche.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -82,7 +84,7 @@ class EigeneStammdatenTab(QWidget):
         self.splitter.addWidget(left)
         self.detail_host=QWidget()
         detail_layout=QVBoxLayout(self.detail_host)
-        detail_layout.setContentsMargins(4, 0, 0, 0)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
         self.editor_tabs=QTabWidget()
         self.editor_tabs.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding)
         self.detail_stack=QStackedWidget()
@@ -134,7 +136,7 @@ class EigeneStammdatenTab(QWidget):
         self.suche.textChanged.connect(self._filtern)
         self.tree.itemSelectionChanged.connect(self._auswahl)
         self.refresh()
-        self.edit_mode.reset()
+        self.edit_mode.reset(bearbeitbar=not bool(self._rec and self._rec.get('quelle_bereich')))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -204,12 +206,9 @@ class EigeneStammdatenTab(QWidget):
         self.editor_tabs.clear()
         self._widgets={}
         for name in self._cfg['tabs']:
-            page=QScrollArea()
-            page.setWidgetResizable(True)
-            page.setFrameShape(QFrame.NoFrame)
             contents=QWidget()
             form=QFormLayout(contents)
-            form.setContentsMargins(12,12,12,12)
+            form.setContentsMargins(8,8,8,0)
             form.setSpacing(9)
             for f in self._cfg['felder']:
                 if f['tab']!=name or not modus_sichtbar(f.get('modus'),'erweitert'):
@@ -222,8 +221,8 @@ class EigeneStammdatenTab(QWidget):
                         lambda _idx, feld=f, widget=wd: self._mapping_uebernehmen(feld,widget))
             if not form.rowCount():
                 form.addRow(QLabel('Dieses Register enthält noch keine Felder.'))
-            page.setWidget(contents)
-            self.editor_tabs.addTab(page,name)
+            from ui.responsive_forms import form_scroll
+            self.editor_tabs.addTab(form_scroll(contents, rahmen=False, detail=True), name)
         while self.filters_layout.count():
             it=self.filters_layout.takeAt(0)
             widget=it.widget()
@@ -283,9 +282,6 @@ class EigeneStammdatenTab(QWidget):
             self.tree.setCurrentItem(self.tree.topLevelItem(0))
         if self.tree.currentItem() is None:
             self.detail_stack.setCurrentWidget(self.intro)
-            self.edit_mode.button.setEnabled(False)
-        else:
-            self.edit_mode.button.setEnabled(not bool(self._rec and self._rec.get('quelle_bereich')))
 
     def _titel(self,rec):
         werte=rec.get('formular_werte',{})
@@ -331,13 +327,11 @@ class EigeneStammdatenTab(QWidget):
         if rec is None:return
         self._rec=rec
         self.detail_stack.setCurrentWidget(self.editor_tabs)
-        self.edit_mode.button.setEnabled(True)
         for f in self._cfg['felder']:
             if f['key'] in self._widgets:
                 self._setzen(self._widgets[f['key']],rec.get('formular_werte',{}).get(f['key'],f.get('standard','')))
         verknuepft = bool(rec.get('quelle_bereich'))
         self.edit_mode.reset(bearbeitbar=not verknuepft)
-        self.edit_mode.button.setEnabled(not verknuepft)
         self.bottom_save.setEnabled(not verknuepft)
         self.bottom_delete.setEnabled(not verknuepft)
         if verknuepft:
@@ -354,7 +348,6 @@ class EigeneStammdatenTab(QWidget):
     def neu(self):
         self.tree.clearSelection()
         self.detail_stack.setCurrentWidget(self.editor_tabs)
-        self.edit_mode.button.setEnabled(True)
         self._rec=None
         self.bottom_save.setEnabled(True)
         self.bottom_delete.setEnabled(False)
@@ -365,6 +358,7 @@ class EigeneStammdatenTab(QWidget):
         self.editor_tabs.setCurrentIndex(0)
         self.edit_mode.reset()
         self.edit_mode.set_editing(True)
+        self.detail_manager.oeffnen()
 
     def speichern(self):
         if self._rec and self._rec.get('quelle_bereich'):
@@ -412,7 +406,7 @@ class EigeneStammdatenTab(QWidget):
         if self._rec is None or self._rec.get('quelle_bereich'):
             return False
         self.edit_mode.set_editing(True)
-        return True
+        return self.detail_manager.oeffnen()
 
     def spalten_oeffnen(self):
         from ui.spalten_wahl import SpaltenAuswahlDialog, anwenden_und_speichern

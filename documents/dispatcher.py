@@ -389,6 +389,8 @@ def docx_fuer(app, rec, path, firma_override=None, *, tse_anhang=True):
     TSE-Text dort in freie Fläche eingefügt. Andernfalls würde ein langer
     Tabellenblock schon in Word unnötig eine weitere Seite erzwingen.
     """
+    from core.sammelrechnung import ist_sammelbeleg
+    if ist_sammelbeleg(rec):raise ValueError("Sammelbelege können nicht als neue Word-Rechnung ausgegeben werden.")
     result = _docx_fuer(app, rec, path, firma_override=firma_override)
     if tse_anhang and (rec or {}).get("tse") and not (rec or {}).get("kasse"):
         from services.tse_ausgabe import docx_tse_hinzufuegen
@@ -414,7 +416,7 @@ def _items_fuer_a4(rec):
 
 
 def reportlab_vorlage(path, vorlage, company, recipient, meta, items,
-                      footer_notes="", app=None, rec=None):
+                      footer_notes="", app=None, rec=None, *, kompositionsstatus=None):
     """Vorlagen-Weiche der reportlab-Ausgabe.
 
     Von reportlab_fuer (echte Belege) UND vom Vorlagen-Design
@@ -427,11 +429,12 @@ def reportlab_vorlage(path, vorlage, company, recipient, meta, items,
     # The shipped travel template has a proper native comparison renderer.
     # Explicit user Word-layout overrides and designer layouts retain priority.
     if vorlage == "reiseplanung" and typ == "Reiseplanung":
-        from pathlib import Path
-        source = word_template_path(vorlage)
-        builtin = Path(__file__).resolve().parent / "templates" / "reiseplanung.docx"
-        if source and Path(source).resolve() == builtin.resolve():
+        from integrations.reportlab_designer.standard_layout import ist_standard_reiseplanung
+        if ist_standard_reiseplanung(word_template_path(vorlage)):
             from pdfs.reisevergleich import build_reisevergleich_pdf
+            if ((rec or {}).get('ausgabe') or {}).get('format_spec'):
+                if kompositionsstatus is not None:
+                    kompositionsstatus['integriert'] = True
             return build_reisevergleich_pdf(path, company=company, recipient=recipient,
                                             meta=meta, record=rec)
     # Eingebautes Brieflayout: physische DIN-Geometrie statt der
@@ -630,12 +633,15 @@ def _reportlab_fuer(app, rec, path, firma_override=None, *, nachbearbeiten):
                 layout=vorlage, app=app, nachbearbeiten=nachbearbeiten)
             if designer_pdf:
                 return designer_pdf
+        kompositionsstatus = {}
         native_pdf = reportlab_vorlage(path, vorlage, company, recipient, meta,
-                                      items, footer, app=app, rec=rec)
+                                      items, footer, app=app, rec=rec,
+                                      kompositionsstatus=kompositionsstatus)
         # Auch Fachvorlagen ohne eine importierbare DOCX-Quelle unterstützen
         # dieselben Briefköpfe. Inhaltsblöcke, Tabellen und Referenzen bleiben
         # beim Fallback als PDF-Vektoren vollständig erhalten.
         if ((rec.get('ausgabe') or {}).get('format_spec')
+                and not kompositionsstatus.get('integriert')
                 and not str(typ).lower().startswith(('tse', 'kasse'))
                 ):
             from documents.ausgabetyp_komposition import wende_ausgabetyp_an
@@ -656,6 +662,10 @@ def reportlab_fuer(app, rec, path, firma_override=None):
     Auch direkte Aufrufe (ohne PdfService) erhalten den identischen Block.
     Kassenbons besitzen ihren eigenen unveränderten TSE-Ausgabeweg.
     """
+    from core.sammelrechnung import ist_sammelbeleg
+    if ist_sammelbeleg(rec):
+        from services.sammeluebersicht_pdf import render
+        return render(rec,path)
     def nachbearbeiten(raender=None):
         from documents.brief_ausgabe import brief_pdf_anpassen
         brief_pdf_anpassen(path, rec, firma=rec.get('firma_snapshot')

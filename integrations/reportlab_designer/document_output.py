@@ -37,7 +37,8 @@ def quellvorlage(bibliothek, typ, unternehmen, record, layout):
     else:
         source = docx_vorlage_pfad(typ)
         layout = layout or doktyp(typ).get('word_layout')
-    from .standard_layout import ist_systemquelle, kompakter_systemstil, korrektur_layout
+    from .standard_layout import (ist_systemquelle, ist_standard_reiseplanung,
+                                  kompakter_systemstil, korrektur_layout)
 
     if not source and typ == 'Rechnungskorrektur' and layout in (None, 'standard', 'rechnung_kompakt'):
         layout = 'rechnung_kompakt'
@@ -46,9 +47,9 @@ def quellvorlage(bibliothek, typ, unternehmen, record, layout):
     if not source:
         return None
     builtin = ist_systemquelle(source, key)
-    if key == 'reiseplanung' and builtin and not (record.get('ausgabe') or {}).get('format_spec'):
-        # Keep the specialist PDF builder with the full hotel matrix.
-        return None
+    if key == 'reiseplanung' and str(typ).casefold() == 'reiseplanung' and ist_standard_reiseplanung(source):
+        from pdfs.reisevergleich import reiseplanung_spec
+        return reiseplanung_spec(record)
     if not builtin and not (record.get('ausgabe') or {}).get('format_spec') and key != 'rechnung_kompakt':
         return spec_pruefen(doc['spec']) if doc is not None else None
     spec = docx_als_spec(source)
@@ -231,12 +232,42 @@ def dokument_rendern(pdf_path, *, bibliothek, dokumenttyp, unternehmen,
             ctx['word_values'] = _werte(record, firma, beleg, beleg.get('footer_notes', ''),
                                         beleg.get('global_footer', ''))
             ctx['word_rows'] = _item_werte(positionen)
+        if typ == 'Reiseplanung' and not safe_spec.get('_sortware_reiseplanung'):
+            from copy import deepcopy
+            from pdfs.reisevertrag import zusatzleistungen_spec
+
+            # Eigene Vorlagen beibehalten; fehlende Ausgabe der erfassten
+            # Zusatzleistungen nur in dieser gerenderten Fassung ergänzen.
+            safe_spec = deepcopy(safe_spec)
+            text = zusatzleistungen_spec(safe_spec['story'], record.get('formular_werte'))
+            ctx = {**ctx, 'custom': {**(ctx.get('custom') or {}), 'reise.zusatzleistungen': text}}
         bound = bind_spec(safe_spec, ctx)
         qr_data = (ctx.get('images') or {}).get('zahlung.qr', '')
+    # Formular-Zusatzleistungen bleiben auch bei einem eigenen
+    # Beleglayout lebendig. Andere eingefrorene Inhalte nicht neu binden.
+    if instanz_spec is not None and typ == 'Reiseplanung' and not bound.get('_sortware_reiseplanung'):
+        from copy import deepcopy
+        from html import escape
+        import re
+        from pdfs.reisevertrag import zusatzleistungen_spec
+
+        bound = deepcopy(bound)
+        text = zusatzleistungen_spec(bound['story'], record.get('formular_werte'))
+        pattern = re.compile(r'\{\{\s*custom\.reise\.zusatzleistungen\s*\}\}')
+        def nur_zusatzleistungen(node):
+            if isinstance(node, dict):
+                return {k: nur_zusatzleistungen(v) for k, v in node.items()}
+            if isinstance(node, list):
+                return [nur_zusatzleistungen(v) for v in node]
+            if isinstance(node, str):
+                return pattern.sub(lambda _match: escape(text), node)
+            return node
+        bound['story'] = nur_zusatzleistungen(bound['story'])
     # QR nicht an den Stand der Vorlagenbearbeitung koppeln. Ein Schalter im
     # aktuellen Beleg ist auch in individuell editierten Instanzen wirksam.
-    if typ == 'Rechnung':
-        bound = _leistungsdatum_im_kopf(bound, beleg.get('leistungsinfo'))
+    if instanz_spec is not None:
+        from .vendor.document_header import beleginfos_in_dokument
+        bound = beleginfos_in_dokument(bound, gebunden=True)
     bound = _girocode_im_layout(bound, qr_data)
     # Der Designer rendert seine originale Vorlage. Das nachgeschaltete
     # Drucklayout reserviert die Anschriftzone ohne Eingriff in die Spec.

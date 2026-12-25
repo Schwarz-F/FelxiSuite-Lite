@@ -39,6 +39,14 @@ def netto_stunden(eintrag):
     bis = _parse(eintrag.get("bis") or eintrag.get("gehen"))
     if not von or not bis:
         return 0.0
+    if eintrag.get("bis_datum") and eintrag.get("datum"):
+        try:
+            von = datetime.combine(date.fromisoformat(eintrag["datum"]), von.time())
+            bis = datetime.combine(date.fromisoformat(eintrag["bis_datum"]), bis.time())
+        except (ValueError, TypeError, AttributeError):
+            return 0.0
+        if bis < von:
+            return 0.0
     d = bis - von
     if d.total_seconds() < 0:          # über Mitternacht
         d += timedelta(days=1)

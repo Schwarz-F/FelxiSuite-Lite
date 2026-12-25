@@ -13,7 +13,7 @@ import shutil
 import tempfile
 import uuid
 
-ERLAUBT = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+ERLAUBT = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".eml"}
 MAX_BYTES = 50 * 1024 * 1024
 
 
@@ -54,12 +54,13 @@ def vorbereiten(quellpfad, belegnummer="", bezeichnung=""):
     """Datei für spätere Übernahme vormerken (noch keine Dateioperation)."""
     pfad = Path(quellpfad).resolve(strict=True)
     if pfad.suffix.lower() not in ERLAUBT:
-        raise ValueError("Erlaubt sind PDF-Dateien und Bilder (JPG, PNG, TIFF, WEBP, BMP).")
-    if not pfad.is_file() or pfad.stat().st_size > MAX_BYTES:
+        raise ValueError("Erlaubt sind PDF-Dateien, Bilder und E-Mail-Dateien (EML).")
+    if not pfad.is_file() or not 0 < pfad.stat().st_size <= MAX_BYTES:
         raise ValueError("Die Anlage ist leer, ungültig oder größer als 50 MB.")
     return {"id": uuid.uuid4().hex, "belegnr": str(belegnummer).strip(),
             "bezeichnung": str(bezeichnung or pfad.stem).strip(),
-            "name": pfad.name, "quelle": str(pfad)}
+            "name": pfad.name, "quelle": str(pfad),
+            **({"intern": True} if pfad.suffix.lower() == ".eml" else {})}
 
 
 def persistieren(eintraege, dokument_id):
@@ -70,30 +71,47 @@ def persistieren(eintraege, dokument_id):
     Bei Fehlern nur während dieses Aufrufs neu angelegte Dateien löschen.
     """
     root = _data_root()
-    dest = root / "anhaenge" / str(dokument_id)
+    base = root / "anhaenge"
+    ident = str(dokument_id)
+    if not ident or Path(ident).name != ident or ident in (".", ".."):
+        raise ValueError("Ungültige Dokument-ID für Anlagen")
+    dest = (base / ident).resolve()
+    if dest.parent != base or base.resolve() != base:
+        raise ValueError("Anlagenpfad außerhalb des verwalteten Verzeichnisses")
     erstellt, ergebnis = [], []
     try:
         for eintrag in eintraege or []:
             e = dict(eintrag)
             if e.get("quelle"):
                 quelle = Path(e.pop("quelle")).resolve(strict=True)
-                if quelle.suffix.lower() not in ERLAUBT or quelle.stat().st_size > MAX_BYTES:
+                if not quelle.is_file() or quelle.suffix.lower() not in ERLAUBT or not 0 < quelle.stat().st_size <= MAX_BYTES:
                     raise ValueError(f"Anlage unzulässig: {quelle.name}")
                 dest.mkdir(parents=True, exist_ok=True)
-                ziel = dest / (str(e.get("id") or uuid.uuid4().hex) + quelle.suffix.lower())
+                datei_id = str(e.get("id") or uuid.uuid4().hex)
+                if Path(datei_id).name != datei_id or datei_id in (".", ".."):
+                    raise ValueError("Ungültige Anlagen-ID")
+                ziel = dest / (datei_id + quelle.suffix.lower())
+                if ziel.resolve().parent != dest:
+                    raise ValueError("Anlagenpfad außerhalb des Dokumentverzeichnisses")
                 if ziel.exists():
                     raise FileExistsError(ziel)
                 with quelle.open("rb") as src, ziel.open("xb") as out:
+                    # Schon beim Öffnen existiert die neue Datei. Auch bei
+                    # Schreibabbruch muss die unvollständige Kopie weg.
+                    erstellt.append(ziel)
                     shutil.copyfileobj(src, out, 1024 * 1024)
-                erstellt.append(ziel)
                 e["datei"] = ziel.relative_to(root).as_posix()
                 e["sha256"] = _hash(ziel)
             else:
                 pfad = _safe_path(e)
                 if not pfad.is_file():
                     raise FileNotFoundError(f"Anlage fehlt: {e.get('name', pfad.name)}")
-                if "sha256" in e and e["sha256"] != _hash(pfad):
+                digest = _hash(pfad)
+                if "sha256" in e and e["sha256"] != digest:
                     raise ValueError("Prüfsumme einer Anlage stimmt nicht")
+                e["sha256"] = digest
+            if Path(e["datei"]).suffix.lower() == ".eml":
+                e["intern"] = True
             e.pop("quelle", None)
             ergebnis.append(e)
         return ergebnis
@@ -223,6 +241,16 @@ def _anhang_auf_a4(gesamt_pdf, original_pdf, seiten_index, nummer, eintrag, quel
     page.show_pdf_page(inhalt, original_pdf, seiten_index, keep_proportion=True)
 
 
+def ist_mailanlage(eintrag):
+    """Originalmail bleibt intern, auch wenn alte Metadaten das Flag nicht enthalten."""
+    return any(Path(str(eintrag.get(k) or "")).suffix.lower() == ".eml"
+               for k in ("quelle", "datei", "name"))
+
+
+def pdf_anlagen(eintraege):
+    return [e for e in eintraege or [] if not e.get("intern") and not ist_mailanlage(e)]
+
+
 def pdf_mit_anhaengen(basis_pdf, eintraege, ziel_pdf=None):
     """Hauptdokument + Anhänge als EIN durchgehend nummeriertes PDF.
 
@@ -233,7 +261,7 @@ def pdf_mit_anhaengen(basis_pdf, eintraege, ziel_pdf=None):
     - Alte Word-Seitenzahlen werden ausschließlich im neuen PDF ersetzt.
       Das unveränderte Basis-PDF bleibt als Vorschau-Cache nutzbar.
     """
-    eintraege = nummeriere_anhaenge(eintraege)
+    eintraege = pdf_anlagen(nummeriere_anhaenge(eintraege))
     if not eintraege:
         if ziel_pdf is None or Path(basis_pdf).resolve() == Path(ziel_pdf).resolve():
             return str(basis_pdf)
@@ -247,19 +275,25 @@ def pdf_mit_anhaengen(basis_pdf, eintraege, ziel_pdf=None):
         os.close(fd)
     else:
         ausgabe = str(ziel_pdf)
-    fd, working = tempfile.mkstemp(suffix=".pdf", prefix="sortware_merge_")
+    fd, working = tempfile.mkstemp(suffix=".pdf", prefix="sortware_merge_",
+                                    dir=Path(ausgabe).resolve().parent)
     os.close(fd)
     try:
         with pymupdf.open(str(src)) as basis:
             with pymupdf.open() as result:
                 result.insert_pdf(basis)
-                for nummer, eintrag in enumerate(eintraege, 1):
+                for eintrag in eintraege:
+                    nummer = eintrag["belegnr"]
                     pfad = (Path(eintrag["quelle"]).resolve()
                             if eintrag.get("quelle") else _safe_path(eintrag))
                     if pfad.suffix.lower() not in ERLAUBT:
                         raise ValueError("Unzulässiger Anhang")
                     if not pfad.is_file():
                         raise FileNotFoundError(pfad)
+                    if not 0 < pfad.stat().st_size <= MAX_BYTES:
+                        raise ValueError("Die Anlage ist leer oder größer als 50 MB.")
+                    if eintrag.get("sha256") and _hash(pfad) != eintrag["sha256"]:
+                        raise ValueError("Prüfsumme einer Anlage stimmt nicht")
                     with _pdf_der_anlage(pfad) as beleg:
                         for index in range(len(beleg)):
                             _anhang_auf_a4(result, beleg, index, nummer, eintrag, pfad)

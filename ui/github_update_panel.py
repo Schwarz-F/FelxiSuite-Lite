@@ -1,5 +1,4 @@
 from pathlib import Path
-import hashlib
 import shutil
 import tempfile
 from PySide6.QtCore import QThread, Signal, QTimer, QSettings, QUrl
@@ -7,7 +6,8 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QLineEdit,QCheckBox,QPlainTextEdit,QFileDialog,QMessageBox,QDialog,QFormLayout,QProgressBar)
 from core import github_updates as gh
 from core import local_updates as local
-from core.secrets_store import get_secret,set_secret
+from core.secrets_store import get_secret
+from core import token_zugriff
 
 class Job(QThread):
     progress=Signal(str,int,int,str)
@@ -36,7 +36,6 @@ class UpdatePanel(QWidget):
         self.auto.toggled.connect(lambda v:self.prefs.setValue('auto',v)); self.beta.toggled.connect(lambda v:self.prefs.setValue('beta',v))
         row=QHBoxLayout(); layout.addLayout(row)
         self.button(row,'GitHub-Releases öffnen',lambda:QDesktopServices.openUrl(QUrl('https://github.com/'+gh.REPO+'/releases')))
-        self.button(row,'Privaten Lesezugriff einrichten',self.read_settings)
         if self.can_publish(): self.button(row,'Releaseverwaltung …',self.release_dialog)
         row.addStretch(); layout.addStretch()
         self.timer=QTimer(self); self.timer.timeout.connect(self.background); self.timer.start(3600000); QTimer.singleShot(5000,self.background)
@@ -58,7 +57,10 @@ class UpdatePanel(QWidget):
             return
         try:
             manifest=local.inspect(path)
-            if QMessageBox.question(self, "Patch Notes", str(manifest.get("notes") or "Keine Patch Notes vorhanden.")+"\n\nInstallation starten?") != QMessageBox.StandardButton.Yes: return
+            cleanup = manifest.get("retired") or {}
+            cleanup_note = (f"\n\nBis zu {len(cleanup)} bekannte unveränderte Altdateien werden gesichert und entfernt; "
+                            "Datenprofile und bearbeitete Dateien bleiben erhalten." if cleanup else "")
+            if QMessageBox.question(self, "Patch Notes", str(manifest.get("notes") or "Keine Patch Notes vorhanden.")+cleanup_note+"\n\nInstallation starten?") != QMessageBox.StandardButton.Yes: return
             work=local.prepare(path, erwartet=manifest)
         except Exception as e: QMessageBox.warning(self,'Update',str(e)); return
         if self.app.close():
@@ -73,23 +75,12 @@ class UpdatePanel(QWidget):
         session = getattr(self.app, "session", None)
         return bool(session and session.darf("akt_update_installieren"))
     def write_key(self):
-        if not self.can_publish(): raise PermissionError('Release-Berechtigung fehlt')
-        session=self.app.session
-        return 'github_write_'+hashlib.sha256((session.quelle+':'+session.login.casefold()).encode()).hexdigest()
+        key = token_zugriff.credential_key('github_write_token', getattr(self.app, 'session', None))
+        if not key:
+            raise PermissionError('Release-Berechtigung fehlt')
+        return key
     def button(self,l,t,f):
         b=QPushButton(t); b.clicked.connect(f); l.addWidget(b); return b
-    def token_dialog(self,key,title):
-        d=QDialog(self); d.setWindowTitle(title); l=QVBoxLayout(d)
-        l.addWidget(QLabel('Token im lokalen System-Schlüsselbund speichern.'))
-        field=QLineEdit(); field.setEchoMode(QLineEdit.EchoMode.Password); field.setPlaceholderText('Neuer GitHub-Token'); l.addWidget(field)
-        def save():
-            try:
-                if key.startswith('github_write_') and key!=self.write_key(): raise PermissionError('Keine Berechtigung')
-                if not field.text().strip(): raise ValueError('Token eingeben')
-                set_secret(key,field.text().strip()); d.accept()
-            except Exception as e: QMessageBox.warning(d,'Token',str(e))
-        self.button(l,'Speichern',save); d.exec()
-    def read_settings(self): self.token_dialog('github_read_token','Optionaler GitHub-Lesezugriff')
     def run(self,fn,done,visible=False):
         if self.job and self.job.isRunning(): return
         self.status.setText('GitHub-Vorgang läuft …'); self.job=Job(fn,self)
@@ -108,20 +99,66 @@ class UpdatePanel(QWidget):
     def background(self):
         if self.auto.isChecked(): self.check()
     def check(self):
-        token=get_secret('github_read_token'); beta=self.beta.isChecked(); self.run(lambda progress:gh.latest(token,beta),self.found)
+        token=token_zugriff.get_token('github_read_token', getattr(self.app, 'session', None)); beta=self.beta.isChecked(); self.run(lambda progress:gh.latest(token,beta),self.found)
     def found(self,r):
         self.release=r; self.fetch_button.setEnabled(bool(r) and self.can_install()); self.status.setText('Update verfügbar: '+r['tag_name'] if r else 'Keine neuere Version gefunden'); self.notes.setPlainText((r.get('body') or '') if r else ''); self.notes.setVisible(bool(r))
         if r: self.app.statusBar().showMessage('FelxiSuite-Update verfügbar: '+r['tag_name'],15000)
     def fetch(self):
         if not self.release or not self.can_install(): return
         path=Path(tempfile.mkdtemp(prefix='felxi-download-'))/'update.zip'
-        token=get_secret('github_read_token'); r=self.release
+        token=token_zugriff.get_token('github_read_token', getattr(self.app, 'session', None)); r=self.release
         self.run(lambda progress:gh.download(token,r,path,progress),lambda _:self.install(path),True)
     def release_dialog(self):
         if not self.can_publish(): return
         d=QDialog(self); d.setWindowTitle('Releaseverwaltung'); d.resize(520,320); l=QVBoxLayout(d)
         l.addWidget(QLabel('GitHub · '+gh.REPO+' · '+self.app.session.login))
-        self.button(l,'Persönlichen Schreibtoken einrichten',lambda:self.token_dialog(self.write_key(),'Persönlicher Schreibtoken'))
+        def upload_source():
+            try:
+                token = get_secret(self.write_key())
+                if not token:
+                    raise ValueError('Bitte den persönlichen Schreibtoken unter Einstellungen → Zugangsdaten hinterlegen.')
+                if self.job and self.job.isRunning():
+                    raise ValueError('Ein GitHub-Vorgang läuft bereits.')
+            except Exception as exc:
+                QMessageBox.warning(d, 'Quellcode-Upload', str(exc))
+                return
+            if QMessageBox.question(
+                d, 'Quellcode-Upload bestätigen',
+                f'Geänderte und neue freigegebene Quelldateien als Commit auf den '
+                f'Standardbranch von {gh.REPO} hochladen?\n\n'
+                'Der Quellcode ist öffentlich. Es wird kein Release oder Tag erstellt. '
+                'Ausschließlich unveränderte, bekannte historische Programmdateien werden entfernt; '
+                'fremde oder bearbeitete Dateien bleiben erhalten.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            if self.job and self.job.isRunning():
+                QMessageBox.warning(d, 'Quellcode-Upload', 'Ein GitHub-Vorgang läuft bereits.')
+                return
+            key_password.clear()
+            d.accept()
+
+            def done(result):
+                anzahl = result['files']
+                branch = result['branch']
+                if not anzahl:
+                    self.status.setText(f'Keine freigegebenen Quellcode-Änderungen für {branch}.')
+                    return
+                commit = result['commit']
+                dateien = '1 Datei' if anzahl == 1 else f'{anzahl} Dateien'
+                if result.get("deleted"):
+                    self.status.setText(f'{dateien} in {branch} abgeglichen ({result["deleted"]} Altdateien entfernt) · Commit {commit[:7]}')
+                else:
+                    self.status.setText(f'{dateien} nach {branch} hochgeladen · Commit {commit[:7]}')
+                if QMessageBox.question(self, 'GitHub', 'Commit auf GitHub öffnen?') == QMessageBox.StandardButton.Yes:
+                    QDesktopServices.openUrl(QUrl(f'https://github.com/{gh.REPO}/commit/{commit}'))
+
+            self.run(lambda progress: gh.push_source_changes(token, progress), done, True)
+
+        from ui.bedienhinweise import als_kurzinfo
+        nur_quellcode = self.button(l, 'Nur Quellcode zu GitHub hochladen', upload_source)
+        als_kurzinfo(nur_quellcode, 'Öffentlichen Quellcode als Commit übertragen. Kein Release und kein Tag.')
         form=QFormLayout(); l.addLayout(form); tag=QLineEdit(gh.VERSION); form.addRow('Version',tag)
         key_path = None
         key_row = QHBoxLayout()
@@ -150,7 +187,7 @@ class UpdatePanel(QWidget):
         def submit():
             try:
                 token=get_secret(self.write_key()); v=tag.text().strip(); gh.version(v)
-                if not token: raise ValueError('Bitte persönlichen Schreibtoken einrichten.')
+                if not token: raise ValueError('Bitte den persönlichen Schreibtoken unter Einstellungen → Zugangsdaten hinterlegen.')
                 if self.job and self.job.isRunning(): raise ValueError('Ein GitHub-Vorgang läuft bereits.')
                 from core.update_signatur import signierschluessel_laden
                 signing_key = signierschluessel_laden(key_path, passwort=key_password.text() or None)

@@ -1,6 +1,7 @@
 """Bildvorschau mit platzneutralen Bearbeitungsaktionen."""
 from PySide6.QtCore import Qt, QEvent, QTimer
-from PySide6.QtWidgets import QWidget, QGridLayout, QHBoxLayout, QToolButton
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import QApplication, QWidget, QGridLayout, QHBoxLayout, QToolButton
 
 from ui.shell import svg_icon
 
@@ -17,8 +18,8 @@ class BildAktionen(QWidget):
 
         self.aktionen = QWidget(self)
         self.aktionen.setStyleSheet(
-            "QToolButton {background:#29292a; border:1px solid #555; border-radius:4px; padding:2px;}"
-            "QToolButton:hover, QToolButton:focus {background:#454545;}"
+            "QToolButton {background:palette(button); border:1px solid palette(mid); border-radius:4px; padding:2px;}"
+            "QToolButton:hover, QToolButton:focus {background:palette(alternate-base); border-color:palette(link);}"
         )
         row = QHBoxLayout(self.aktionen)
         row.setProperty("responsiveFixedRow", True)
@@ -33,7 +34,8 @@ class BildAktionen(QWidget):
 
     def _button(self, row, name, path, action):
         button = QToolButton(self.aktionen)
-        button.setIcon(svg_icon(path, "#eeeeee", 15))
+        button.setProperty("bildAktionPfad", path)
+        self._icon_aktualisieren(button)
         button.setFixedSize(24, 24)
         button.setFocusPolicy(Qt.TabFocus)
         button.setToolTip(name)
@@ -42,6 +44,20 @@ class BildAktionen(QWidget):
         button.installEventFilter(self)
         row.addWidget(button)
         return button
+
+    @staticmethod
+    def _icon_aktualisieren(button):
+        app = QApplication.instance()
+        palette = app.palette() if app is not None else button.palette()
+        button.setIcon(svg_icon(button.property("bildAktionPfad"), palette.color(QPalette.ButtonText).name(), 15))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+            for name in ("stift", "kreuz"):
+                button = getattr(self, name, None)
+                if button is not None:
+                    self._icon_aktualisieren(button)
 
     def enterEvent(self, event):
         self.aktionen.show()

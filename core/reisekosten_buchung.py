@@ -35,8 +35,22 @@ def normalisiere_finanzbeleg(rec):
     if rec.get("typ") == "Reisekostenabrechnung" and not rec.get("gesamtbetrag"):
         betrag = reisekosten_betrag(rec.get("formular_werte"))
         if not betrag:
-            betrag = round(sum(float(i.get("menge") or 0) * float(i.get("preis") or 0)
-                               for i in rec.get("items", []) if isinstance(i, dict)), 2)
+            positionen = rec.get("items") or []
+            summe = Decimal(0)
+            try:
+                for i in positionen:
+                    if not isinstance(i, dict):
+                        continue
+                    menge = Decimal(str(i.get("menge") or 0))
+                    preis = Decimal(str(i.get("preis") or 0))
+                    if not menge.is_finite() or not preis.is_finite():
+                        raise InvalidOperation
+                    summe += menge * preis
+                betrag = float(summe.quantize(Decimal("0.01")))
+            except (InvalidOperation, ValueError, TypeError):
+                # An unparseable legacy position is not zero expenditure.
+                # Preserve the old amount, but normalize the document status.
+                betrag = 0
         if betrag > 0:
             rec["gesamtbetrag"] = betrag
             values = rec.get("formular_werte") or {}

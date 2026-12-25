@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (
 )
 
 
-@lru_cache(maxsize=2)
-def _feld_icon(art):
+@lru_cache(maxsize=24)
+def _feld_icon(art, farbe="#aebbb4"):
     """Gezeichnetes SVG-Symbol in der Eingabezeile, ohne Emoji und Extrabutton."""
     pfad = (
         '<rect x="3" y="5" width="18" height="16" rx="2"/>'
@@ -26,7 +26,7 @@ def _feld_icon(art):
         '<path d="M12 7v5l3.5 2"/>'
     )
     svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
-           'viewBox="0 0 24 24" fill="none" stroke="#aebbb4" '
+           f'viewBox="0 0 24 24" fill="none" stroke="{farbe}" '
            f'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{pfad}</svg>')
     pixmap = QPixmap(24, 24)
     pixmap.fill(Qt.transparent)
@@ -54,6 +54,62 @@ class DatumEingabe(QLineEdit):
         super().setText(value)
 
 
+def datum_im_kalender_waehlen(parent, wert=""):
+    """Ein Datum im gemeinsamen nativen Sortware-Kalender auswählen."""
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Datum auswählen")
+    dlg.setMinimumWidth(350)
+    lay = QVBoxLayout(dlg)
+    kalender = QCalendarWidget(dlg)
+    kalender.setGridVisible(False)
+    kalender.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
+    kalender.setNavigationBarVisible(True)
+    kalender.setFirstDayOfWeek(Qt.Monday)
+    kalender.setMinimumSize(325, 295)
+    kalender.setStyleSheet("""
+        QCalendarWidget { border: none; background: palette(base); }
+        QCalendarWidget QWidget#qt_calendar_navigationbar {
+            background: palette(button); border-radius: 8px; }
+        QCalendarWidget QToolButton {
+            color: palette(button-text); background: palette(button);
+            border: none; border-radius: 6px; padding: 7px; }
+        QCalendarWidget QToolButton:hover { background: palette(highlight); }
+        QCalendarWidget QAbstractItemView {
+            color: palette(text); background: palette(base); border: none;
+            selection-background-color: palette(link);
+            selection-color: palette(highlighted-text); outline: none; }
+    """)
+    current = QDate.fromString(wert.strip(), "dd.MM.yyyy")
+    if not current.isValid():
+        current = QDate.fromString(wert.strip(), "yyyy-MM-dd")
+    kalender.setSelectedDate(current if current.isValid() else QDate.currentDate())
+    lay.addWidget(kalender)
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons.accepted.connect(dlg.accept)
+    buttons.rejected.connect(dlg.reject)
+    kalender.activated.connect(dlg.accept)
+    lay.addWidget(buttons)
+    if dlg.exec() == QDialog.Accepted:
+        return kalender.selectedDate()
+    return None
+
+
+
+class VertragsDatumEingabe(QLineEdit):
+    """Bewahrt auch unvollständige Altentwürfe; Kalender schreibt ISO."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setPlaceholderText("JJJJ-MM-TT")
+        aktion = self.addAction(_feld_icon("datum"), QLineEdit.TrailingPosition)
+        aktion.setToolTip("Datum im Kalender auswählen")
+        aktion.triggered.connect(self._dialog)
+
+    def _dialog(self):
+        datum = datum_im_kalender_waehlen(self, self.text())
+        if datum is not None:
+            self.setText(datum.toString("yyyy-MM-dd"))
+
+
 class DatumFeld(QWidget):
     changed = Signal()
 
@@ -79,39 +135,9 @@ class DatumFeld(QWidget):
         self.changed.emit()
 
     def _dialog(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Datum auswählen")
-        dlg.setMinimumWidth(350)
-        lay = QVBoxLayout(dlg)
-        kalender = QCalendarWidget(dlg)
-        kalender.setGridVisible(False)
-        kalender.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
-        kalender.setNavigationBarVisible(True)
-        kalender.setFirstDayOfWeek(Qt.Monday)
-        kalender.setMinimumSize(325, 295)
-        kalender.setStyleSheet("""
-            QCalendarWidget { border: none; background: #24282d; }
-            QCalendarWidget QWidget#qt_calendar_navigationbar {
-                background: #30373b; border-radius: 8px; }
-            QCalendarWidget QToolButton {
-                color: #e9edf0; background: #30373b;
-                border: none; border-radius: 6px; padding: 7px; }
-            QCalendarWidget QToolButton:hover { background: #3c4845; }
-            QCalendarWidget QAbstractItemView {
-                color: #e9edf0; background: #24282d; border: none;
-                selection-background-color: #217346;
-                selection-color: white; outline: none; }
-        """)
-        current = QDate.fromString(self.auswahl.text().strip(), "dd.MM.yyyy")
-        kalender.setSelectedDate(current if current.isValid() else QDate.currentDate())
-        lay.addWidget(kalender)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        kalender.activated.connect(dlg.accept)
-        lay.addWidget(buttons)
-        if dlg.exec() == QDialog.Accepted:
-            self.setText(kalender.selectedDate().toString("dd.MM.yyyy"))
+        datum = datum_im_kalender_waehlen(self, self.auswahl.text())
+        if datum is not None:
+            self.setText(datum.toString("dd.MM.yyyy"))
 
     def text(self):
         value = self.auswahl.text().strip()

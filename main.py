@@ -99,9 +99,6 @@ def main():
 
 
 def _main(laufzeit):
-    from core import storage
-    from core.profilsperre import ProfilBelegt, profilsperre
-
     update_marker = os.environ.pop("FELXI_UPDATE_HEALTH", "")
     update_profil = os.environ.pop("FELXI_UPDATE_DATA_DIR", "")
     hauptfenster_test = "--felxi-update-hauptfenster" in sys.argv
@@ -129,14 +126,62 @@ def _main(laufzeit):
             state = json.loads(pending.read_text(encoding="utf-8"))
     elif update_marker:
         raise RuntimeError("Zu dieser Update-Startprüfung fehlt der Installationsstatus.")
+    from core import startprofil
     aktivprofil = update_profil if update_marker else profil
+    # Isolated command-line profiles, update and layout probes retain the
+    # explicitly requested local startup. Server mode branches before SQLite,
+    # settings, local startup checks, preloads, authentication and timers.
+    try:
+        server, force_local = startprofil.server_aus_argv()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    local_probe = any(a == flag or a.startswith(flag+"=") for a in sys.argv[1:]
+                      for flag in ("--layout","--baum"))
+    if server and (aktivprofil or update_marker or local_probe):
+        raise SystemExit("Serverbetrieb nicht mit lokalen Profil-/Update-/Designprüfungen kombinieren.")
+    if not (aktivprofil or update_marker or local_probe or force_local):
+        if server or startprofil.betriebsart()=="server":
+            _server_start(server or startprofil.gespeicherter_server())
+            return
+    from core import storage
+    from core.profilsperre import ProfilBelegt, profilsperre
+    # Explizite CLI-Profile (z.B. Update/Designer/Tests) überschreiben die
+    # lokale Startauswahl, ohne sie zu verändern.
+    if not aktivprofil and not update_marker:
+        gespeichert = startprofil.gespeicherter_pfad()
+        if gespeichert:
+            try:
+                aktivprofil = startprofil.pruefe_ordner(gespeichert)
+            except (OSError, ValueError):
+                # Verlorener Datenträger: niemals unbemerkt eine neue
+                # Standard-Datenbank öffnen. Auswahl muss bewusst erfolgen.
+                auswahl_app = QApplication.instance() or QApplication(sys.argv)
+                auswahl_app.setStyle("Fusion")
+                auswahl_app.setStyleSheet(build_app_qss())
+                QMessageBox.warning(None, "Datenquelle nicht verfügbar",
+                                    "Der gespeicherte Datenordner ist nicht verfügbar. Bitte einen anderen Ordner auswählen.")
+                from ui.login_datenquelle import LoginDatenquelleDialog
+                auswahl = LoginDatenquelleDialog(gespeichert)
+                if auswahl.exec() != LoginDatenquelleDialog.Accepted:
+                    return
+                if auswahl.server_auswahl:
+                    try:startprofil.starte_mit_server(auswahl.server_auswahl)
+                    except (ValueError,OSError) as exc:QMessageBox.warning(None,"Datenquelle",str(exc))
+                    return
+                if not auswahl.auswahl:return
+                aktivprofil = auswahl.auswahl
+                try:
+                    startprofil.speichere_pfad(aktivprofil)
+                except OSError as exc:
+                    QMessageBox.warning(None, "Datenquelle", str(exc))
+                    return
     profilpfad = aktivprofil or storage.data_dir()
     if not update_marker:
         try:
             laufzeit.enter_context(profilsperre(profilpfad))
-        except ProfilBelegt as exc:
-            app = QApplication(sys.argv)
-            QMessageBox.critical(None, "Datenprofil vorübergehend gesperrt", str(exc))
+        except (ProfilBelegt, OSError) as exc:
+            app = QApplication.instance() or QApplication(sys.argv)
+            QMessageBox.critical(None, "Datenprofil nicht verfügbar", str(exc))
             sys.exit(2)
     if aktivprofil:
         storage.setze_datenverzeichnis(aktivprofil)
@@ -159,6 +204,8 @@ def _main(laufzeit):
     # Das Crashlog blockiert weder Login noch SQLite-Migration.
     from core.diagnose import aktiviere_crashlog
     aktiviere_crashlog()
+    from core import fehlerbericht, token_zugriff
+    fehlerbericht.install_diagnostics()
     # Windows-Taskleiste: eigenes App-Icon statt Python-Icon
     set_windows_app_id("FelxiSuite.Lite")
     # Vorschau-Layout VOR dem ersten Layout-Zugriff aktivieren.
@@ -193,7 +240,7 @@ def _main(laufzeit):
         print("Hinweis: folgende optionale Pakete fehlen: " + ", ".join(missing),
               file=sys.stderr)
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     from ui.combobox_wheel_guard import installiere_combo_wheel_guard
     installiere_combo_wheel_guard(app)
     app.setStyle("Fusion")
@@ -220,26 +267,25 @@ def _main(laufzeit):
     # Darstellung: aktives Theme (Farben/Verläufe/Transparenz) + moderne
     # Tabellen; ohne Theme gilt die eingebaute Standard-Farbwelt.
     start_theme = time.perf_counter()
+    theme = None
     try:
         from settings import load_settings
         s = load_settings(include_secrets=False)
-        theme_name = s.get("theme_aktiv") or ""
-        if theme_name:
-            from core.theme import theme_laden
-            theme = theme_laden(theme_name)
-        else:
-            theme = None
+        from core.theme import theme_aus_einstellungen
+        theme = theme_aus_einstellungen(s)
         if theme:
             from ui.qss_builder import app_qss_mit_theme
             qss = app_qss_mit_theme(theme)
         else:
             qss = build_app_qss()
     except Exception:
+        theme = None
         qss = build_app_qss()
     start_log.record("05a Theme ermitteln und QSS aufbauen",
                      (time.perf_counter() - start_theme) * 1000)
     start_qss = time.perf_counter()
-    app.setStyleSheet(qss)
+    from ui.qss_builder import theme_anwenden
+    theme_anwenden(app, theme, qss=qss)
     app.setWindowIcon(app_icon())   # Icon für alle Fenster/Dialoge
     start_log.record("05b Qt-Stylesheet anwenden und Fenster-Icon",
                      (time.perf_counter() - start_qss) * 1000)
@@ -256,7 +302,12 @@ def _main(laufzeit):
     # Abmelden (Benutzer-Menü oben rechts) führt zurück zum Login:
     # Bei _logged_out wird die Event-Loop neu gestartet.
     while True:
+        fehlerbericht.reset_diagnostics()
+        fehlerbericht.record_area("Anmeldung")
         dlg = LoginDialog()
+        # Isolierte Designer- und Update-Startprüfungen dürfen ihren
+        # vorgesehenen Datenpfad nicht verlassen.
+        dlg.b_datenquelle.setEnabled(not (update_marker or layout_pfad or baum_pfad or hauptfenster_test))
         if update_marker:
             from core.local_updates import bestaetige_start
             dlg.setEnabled(False)
@@ -276,6 +327,7 @@ def _main(laufzeit):
                 app.processEvents()
                 time.sleep(0.05)
             dlg.setEnabled(True)
+            dlg.b_datenquelle.setEnabled(not (layout_pfad or baum_pfad or hauptfenster_test))
             update_marker = ""
         _startphase("07 Anmeldedialog aufbauen")
         start_log.record("Vor Login gesamt", (time.perf_counter() - vorm_login_start) * 1000)
@@ -304,6 +356,22 @@ def _main(laufzeit):
             modul_vorbereitung.warten()
             splash.stop()
             start_log.flush("Startdiagnose ohne Anmeldung")
+            if dlg.neue_serverquelle:
+                try:
+                    startprofil.starte_mit_server(dlg.neue_serverquelle)
+                except (OSError,ValueError,RuntimeError) as exc:
+                    QMessageBox.warning(None,"Datenquelle",f"Serverwechsel fehlgeschlagen: {exc}")
+                    etappe_start=vorm_login_start=time.perf_counter()
+                    continue
+                return
+            if dlg.neues_datenprofil:
+                try:
+                    startprofil.starte_mit_profil(dlg.neues_datenprofil)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    QMessageBox.warning(None, "Datenquelle", f"Profilwechsel fehlgeschlagen: {exc}")
+                    etappe_start = vorm_login_start = time.perf_counter()
+                    continue
+                return
             sys.exit(0)
         nach_login_start = time.perf_counter()
         etappe_start = nach_login_start
@@ -325,6 +393,7 @@ def _main(laufzeit):
                 start_log.record(import_titel, import_ms)
             splash.phase("Hauptfenster wird vorbereitet")
             app.processEvents()
+            token_zugriff.set_active_session(dlg.session)
             win = BelegApp(session=dlg.session)
             _startphase("09 Module und Hauptfenster vollstaendig aufbauen")
             if layout_pfad:
@@ -354,6 +423,7 @@ def _main(laufzeit):
             win.close()
             break
         app.exec()          # läuft, bis das Hauptfenster geschlossen wird
+        token_zugriff.set_active_session(None)
         if not getattr(win, "_logged_out", False):
             break           # normales Beenden
         win.deleteLater()   # abgemeldet -> zurück zum Login
@@ -361,6 +431,30 @@ def _main(laufzeit):
         # Hauptfenster in die Messung des Anmeldedialogs einbeziehen.
         etappe_start = vorm_login_start = time.perf_counter()
     sys.exit(0)
+
+
+def _server_start(url):
+    from services.server_client import server_url
+    from core import startprofil
+    app=QApplication.instance() or QApplication(sys.argv)
+    app.setStyle("Fusion")
+    from ui.app_styles import build_server_qss
+    app.setStyleSheet(build_server_qss())
+    app.setWindowIcon(app_icon())
+    set_windows_app_id("FelxiSuite.Lite")
+    try:
+        url=server_url(url)
+    except ValueError:
+        QMessageBox.critical(None,"Serverbetrieb","Die gespeicherte Serveradresse ist ungültig. Mit expliziter --server HTTPS-Adresse oder --lokal neu starten. Es wurde keine lokale Datenbank geöffnet.")
+        return
+    from ui.server_workspace import ServerWorkspace
+    # Same native UI and revision-checked master commands in normal startup.
+    # The diagnostic pilot and an explicit read-only safety mode remain opt-in.
+    win=ServerWorkspace(url,local_restart=startprofil.starte_lokal,
+                        shared_ui=("--server-pilot-diagnostic" not in sys.argv),
+                        shared_write_preview=("--server-shared-read-only" not in sys.argv))
+    win.show()
+    app.exec()
 
 
 def _hauptfenster_pruefen(app):

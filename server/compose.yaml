@@ -1,0 +1,26 @@
+# Isolierter Entwicklungs-/Integrationstest, ausdrücklich kein Produktionsbetrieb.
+name: felxisuite-devtest
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: felxisuite_test
+      POSTGRES_USER: felxisuite_test
+      POSTGRES_PASSWORD_FILE: /run/secrets/test_db_password
+    secrets:
+      - test_db_password
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pg_devtest:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U felxisuite_test -d felxisuite_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: "no"
+volumes:
+  pg_devtest:
+secrets:
+  test_db_password:
+    file: ${SORTWARE_TEST_SECRET_FILE:?Generate test secret via scripts/server-devtest.ps1}

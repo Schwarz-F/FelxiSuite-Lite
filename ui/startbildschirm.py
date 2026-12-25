@@ -25,7 +25,7 @@ class StartBildschirm(QWidget):
         super().__init__(parent, Qt.SplashScreen | Qt.FramelessWindowHint)
         self.setObjectName("sortwareStartScreen")
         self.setFixedSize(570, 555)
-        self.setAccessibleName("Sortware Arbeitsumgebung")
+        self.setAccessibleName("FelxiSuite Lite – Sortware Arbeitsumgebung")
         self.setStyleSheet(f"""
         QWidget#sortwareStartScreen {{
             background: {BACKGROUND};
@@ -62,11 +62,11 @@ class StartBildschirm(QWidget):
         titelblock = QVBoxLayout()
         titelblock.setContentsMargins(0, 0, 0, 0)
         titelblock.setSpacing(2)
-        titel = QLabel("Sortware")
+        titel = QLabel("FelxiSuite Lite")
         titel.setObjectName("startTitle")
         titel.setAlignment(Qt.AlignCenter)
         titelblock.addWidget(titel)
-        untertitel = QLabel("Arbeitsumgebung")
+        untertitel = QLabel("Sortware Arbeitsumgebung")
         untertitel.setObjectName("startSubtitle")
         untertitel.setAlignment(Qt.AlignCenter)
         titelblock.addWidget(untertitel)

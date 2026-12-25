@@ -52,8 +52,9 @@ def steuerfelder(artikel, modus="inhaus"):
     """Dauerhafte Tarif-Metadaten für Warenkorb und gesicherte Gruppen."""
     basis = _zahl(artikel.get("mwst", 19), 19)
     wechsel = variabel(artikel)
-    inhaus = _zahl(artikel.get("mwst_inhaus"), 19 if wechsel else basis)
-    ausserhaus = _zahl(artikel.get("mwst_ausserhaus"), 7 if wechsel else basis)
+    # Explizit deaktivierte Umschaltung bindet auch die Steuer an den Basispreis.
+    inhaus = _zahl(artikel.get("mwst_inhaus"), 19) if wechsel else basis
+    ausserhaus = _zahl(artikel.get("mwst_ausserhaus"), 7) if wechsel else basis
     ziel = inhaus if modus == "inhaus" else ausserhaus
     return {"steuer_umschaltbar": wechsel,
             "mwst_standard": basis,
@@ -65,7 +66,7 @@ def steuerfelder(artikel, modus="inhaus"):
 
 def artikelpreis(artikel, modus="inhaus"):
     """Produktkachel und neu hinzugefügter Warenkorbposten nutzen dieselbe Formel."""
-    basis = _zahl(artikel.get("vk_preis", 0), 0)
+    basis = _zahl(artikel.get("vk_preis", artikel.get("preis", 0)), 0)
     if not variabel(artikel):
         return basis
     feld = steuerfelder(artikel, modus)

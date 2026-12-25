@@ -90,8 +90,15 @@ def reportlab_signatur(record, cfg, *, typ=None, firma=None, fusszeile='',
         typ_cfg = doktyp(typ or record.get('typ', ''))
     katalog = Path(katalog_pfad)
     katalog_stamp = katalog.stat().st_mtime_ns if katalog.is_file() else None
+    from services.dokument_anhaenge import pdf_anlagen, _safe_path
+    anlagen_stand=[]
+    for e in pdf_anlagen(record.get("anhaenge")):
+        try:
+            anlagen_stand.append(datei_stamp(e["quelle"] if e.get("quelle") else _safe_path(e)))
+        except (ValueError,OSError):
+            anlagen_stand.append(None)
     return _signatur(record, cfg, datei_stamp(vorlagen_pfad), katalog_stamp,
-                     typ_cfg, firma or {}, fusszeile)
+                     typ_cfg, firma or {}, fusszeile, anlagen_stand)
 
 
 def reportlab_vorschau_pdf(app, record, signatur, *, cache=None,
@@ -115,8 +122,23 @@ def reportlab_vorschau_pdf(app, record, signatur, *, cache=None,
     auf_datei_gerendert = False
     try:
         if roh_pdf is None:
-            if not (record.get('kasse') or record.get('tse')):
+            from core.dokument_ausgabe_regeln import original_pdf_erlaubt
+            if original_pdf_erlaubt(record):
                 roh_pdf = native_builder(record)
+                if roh_pdf:
+                    # Derselbe Briefumschlag-/Nachweis-Schritt wie bei der
+                    # tatsächlichen Ausgabe. Das ursprüngliche PDF bleibt unverändert.
+                    from documents.brief_ausgabe import brief_pdf_anpassen
+                    with open(pfad,'wb') as ziel:
+                        ziel.write(roh_pdf)
+                    brief_pdf_anpassen(pfad, record, firma=record.get('firma_snapshot')
+                        or (app.get_company_data() if hasattr(app,'get_company_data') else {}))
+                    if record.get('tse'):
+                        from services.tse_ausgabe import pdf_tse_hinzufuegen
+                        pdf_tse_hinzufuegen(record,pfad)
+                    with open(pfad,'rb') as quelle:
+                        roh_pdf=quelle.read()
+                    auf_datei_gerendert=True
             if not roh_pdf:
                 pdf_builder(app, record, pfad)
                 with open(pfad, 'rb') as quelle:
@@ -210,8 +232,11 @@ def gespeichertes_pdf_fuer_vorschau(app, record, temp_pfad, *,
                     record.get('rechnungsnummer', ''), '.docx')
                 docx_builder(app, record, vorbereitetes_docx, tse_anhang=False)
                 cachepfad = cachepfad_fn(vorbereitetes_docx)
+                # Der Cache enthält die unnachbearbeitete Office-Konvertierung.
+                # Fensterbrief, TSE und Anlagen benötigen die tatsächliche Ausgabe.
                 if (cachepfad and os.path.isfile(cachepfad)
-                        and not record.get('anhaenge')):
+                        and not record.get('anhaenge') and not record.get('tse')
+                        and (record.get('ausgabe') or {}).get('art')!='brief'):
                     try:
                         os.unlink(temp_pfad)
                     except OSError:

@@ -1,12 +1,13 @@
 """Firmenprofile mit Liste, Detailregistern und separater aktiver Firma."""
 import os
 
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QLineEdit, QPlainTextEdit, QPushButton, QCheckBox, QGroupBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox, QFileDialog,
-    QSplitter, QTreeWidget, QTreeWidgetItem, QTabWidget, QComboBox)
+    QAbstractItemView,
+    QSplitter, QTreeWidget, QTreeWidgetItem, QTabWidget, QComboBox, QToolButton)
 
 from core.storage import load_profiles, load_last_profile_name, save_last_profile_name
 from core.firmen_snapshot import company_data_to_storage, storage_to_company_data
@@ -17,14 +18,32 @@ from ui.responsive_forms import form_scroll
 from ui.stammdaten_splitview import (DetailEditMode, abschlussleiste,
     installiere_detailfenster, splitter_absichern)
 from ui.tab_style import RIBBON_TABS_QSS
+from ui.tabellen_seitenlayout import tabellen_seitenrand
+
+
+def _formularaktion(beschriftung, pfad, farbe, slot):
+    """Eindeutige kleine Aktion im zugehörigen Formularblock."""
+    from ui.shell import svg_icon
+
+    knopf = QToolButton()
+    knopf.setAccessibleName(beschriftung)
+    knopf.setToolTip(beschriftung)
+    knopf.setIcon(svg_icon(pfad, farbe, 16))
+    knopf.setIconSize(QSize(16, 16))
+    knopf.setFixedSize(30, 30)
+    knopf.setStyleSheet("QToolButton { padding: 2px; }")
+    knopf.clicked.connect(slot)
+    return knopf
 
 
 class FirmaTab(QWidget):
-    def __init__(self, app):
+    def __init__(self, app, *, data_source=None):
         super().__init__()
         self._no_outer_scroll = True
         self.app = app
-        self.repo = FirmenRepository()
+        self._data_source = data_source
+        self._server_source = data_source is not None
+        self.repo = None if self._server_source else FirmenRepository()
         self._loading = False
         self._geladenes_profil = None
         self._profil_fingerprint = None
@@ -33,17 +52,26 @@ class FirmaTab(QWidget):
         self._logo_pfad = None
 
         outer = QVBoxLayout(self)
+        tabellen_seitenrand(outer, oben=6, unten=6, rahmen=3)
         split = QSplitter(Qt.Horizontal)
         outer.addWidget(split, 1)
         self.splitter = split
         liste = QWidget()
         listen_layout = QVBoxLayout(liste)
-        listen_layout.setContentsMargins(0, 0, 6, 0)
+        listen_layout.setContentsMargins(0, 0, 0, 0)
+        listen_layout.setSpacing(6)
         self.suche = QLineEdit()
+        self.e_search = self.suche
+        self.suche.setProperty("glasSuchfeld", True)
         self.suche.setPlaceholderText("Firmenprofile suchen …")
         self.suche.textChanged.connect(self._liste_anzeigen)
-        listen_layout.addWidget(self.suche)
+        suche_zeile = QHBoxLayout()
+        suche_zeile.setContentsMargins(4, 4, 4, 0)
+        suche_zeile.addWidget(self.suche)
+        listen_layout.addLayout(suche_zeile)
         self.tree = QTreeWidget()
+        # Der Splitter ist bereits der Rahmen der gesamten Profilansicht.
+        self.tree.setProperty("joinedPane", "left")
         self.tree.setHeaderLabels(["Profil", "Unternehmen", "Status"])
         self.tree.setRootIsDecorated(False)
         self.tree.setAlternatingRowColors(True)
@@ -63,7 +91,8 @@ class FirmaTab(QWidget):
 
         self.detail_host = QWidget()
         details = QVBoxLayout(self.detail_host)
-        details.setContentsMargins(6, 0, 8, 8)
+        details.setContentsMargins(8, 0, 8, 0)
+        details.setSpacing(6)
         self.detail_tabs = QTabWidget()
         self.detail_tabs.setStyleSheet(RIBBON_TABS_QSS)
         details.addWidget(self.detail_tabs, 1)
@@ -72,6 +101,11 @@ class FirmaTab(QWidget):
         # ---------------- Firmendaten ----------------
         gb2 = QGroupBox("Firmendaten")
         form = QFormLayout(gb2)
+        form.setFormAlignment(Qt.AlignTop | Qt.AlignLeft)
+        form.setContentsMargins(7, 7, 7, 7)
+        form.setHorizontalSpacing(10)
+        from ui.responsive_forms import DETAIL_FELDABSTAND
+        form.setVerticalSpacing(DETAIL_FELDABSTAND)
         app.e_firma = QLineEdit("Meine Firma GmbH")
         app.t_adresse = QPlainTextEdit("Musterstraße 1\n41812 Erkelenz")
         app.t_adresse.setFixedHeight(56)
@@ -92,8 +126,10 @@ class FirmaTab(QWidget):
         form.addRow("Adresse:", app.t_adresse)
         form.addRow("Kontakt:", app.e_kontakt)
         form.addRow("E-Mail:", app.e_email_firma)
-        self.b_reisevertraege = QPushButton('Postfach und Reiseverträge …')
-        self.b_reisevertraege.clicked.connect(self._reisevertraege)
+        self.b_reisevertraege = _formularaktion(
+            "Postfach und Reiseverträge öffnen",
+            '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
+            "#6fbf92", self._reisevertraege)
         form.addRow('Reiseverträge:', self.b_reisevertraege)
         form.addRow("Telefon:", app.e_telefon_firma)
         form.addRow("USt-IdNr.:", app.e_ustid)
@@ -102,36 +138,68 @@ class FirmaTab(QWidget):
         form.insertRow(0, "Profilname:", self.e_profil)
         self.lbl_logo = QLabel("Kein Logo")
         self.lbl_logo.setAlignment(Qt.AlignCenter)
-        self.lbl_logo.setFixedSize(106, 90)
-        self.lbl_logo.setStyleSheet("border:1px solid #555; border-radius:6px;")
+        self.lbl_logo.setFixedSize(108, 72)
+        self.lbl_logo.setMargin(4)
+        self.lbl_logo.setStyleSheet("border: 1px solid palette(mid); border-radius: 6px;")
         from ui.bild_aktionen import BildAktionen
         self.logo_aktionen = BildAktionen(self.lbl_logo, self.choose_logo, self.remove_logo, titel="Logo")
         form.addRow("Logo:", self.logo_aktionen)
         form.addRow("Fußzeile:", app.t_footer)
-        self.detail_tabs.addTab(form_scroll(gb2), "Stammdaten")
+        self.e_name = app.e_firma
+        if self._server_source:
+            for field in (self.cb_lieferant, self.b_reisevertraege, self.logo_aktionen):
+                form.setRowVisible(field, False)
+                field.setEnabled(False)
+        self.detail_tabs.addTab(form_scroll(gb2, rahmen=False, detail=True), "Stammdaten")
 
         bank = QWidget()
         bank_layout = QVBoxLayout(bank)
+        bank_layout.setContentsMargins(0, 0, 0, 0)
+        bank_layout.setSpacing(6)
         self.konten_table = QTableWidget(0, 4)
+        # Nur die Tabelle selbst rahmen; die Registerkarte ist kein zweiter Rahmen.
         self.konten_table.setHorizontalHeaderLabels(["Bezeichnung", "IBAN", "BIC", "Bank"])
-        self.konten_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.konten_table.setAccessibleName("Bankkonten des Unternehmens")
+        self.konten_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.konten_table.verticalHeader().hide()
+        self.konten_table.setCornerButtonEnabled(False)
+        header = self.konten_table.horizontalHeader()
+        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        header.setMinimumSectionSize(82)
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        for spalte in (1, 2):
+            header.setSectionResizeMode(spalte, QHeaderView.ResizeToContents)
         self.konten_table.setMinimumHeight(150)
-        bank_layout.addWidget(self.konten_table, 1)
-        self.b_konto_neu = QPushButton("Konto hinzufügen")
-        self.b_konto_neu.clicked.connect(lambda: self.konten_table.insertRow(self.konten_table.rowCount()))
-        self.b_konto_weg = QPushButton("Konto entfernen")
-        self.b_konto_weg.clicked.connect(self._remove_konto_row)
+        self.b_konto_neu = _formularaktion(
+            "Konto hinzufügen", '<path d="M12 5v14M5 12h14"/>', "#6fbf92",
+            lambda: self.konten_table.insertRow(self.konten_table.rowCount()))
+        self.b_konto_weg = _formularaktion(
+            "Ausgewählte Konten entfernen", '<path d="m6 6 12 12M18 6 6 18"/>',
+            "#e08a8a", self._remove_konto_row)
         actions = QHBoxLayout()
+        actions.addStretch(1)
         actions.addWidget(self.b_konto_neu)
         actions.addWidget(self.b_konto_weg)
-        actions.addStretch(1)
         bank_layout.addLayout(actions)
-        self.detail_tabs.addTab(form_scroll(bank), "Bankkonten")
+        bank_layout.addWidget(self.konten_table, 1)
+        self.detail_tabs.addTab(bank, "Bankkonten")
 
-        from ui.stammdaten_eigenschaften import EigenschaftenBereich
-        self.eigenschaften = EigenschaftenBereich("firmen", self)
-        self.eigenschaften.set_modus("erweitert")
-        self.detail_tabs.addTab(form_scroll(self.eigenschaften), "Eigenschaften")
+
+        self.eigenschaften = self.mail_panel = None
+        if not self._server_source:
+            from ui.stammdaten_eigenschaften import EigenschaftenBereich
+            self.eigenschaften = EigenschaftenBereich("firmen", self)
+            self.eigenschaften.set_modus("erweitert")
+            self.detail_tabs.addTab(form_scroll(self.eigenschaften, rahmen=False, detail=True), "Eigenschaften")
+
+            from ui.firmen_mail_panel import FirmenMailPanel
+            self.mail_panel = FirmenMailPanel(app, self)
+            self.detail_tabs.addTab(self.mail_panel, "Mailkonten")
+            self.detail_tabs.currentChanged.connect(lambda i: self.mail_panel.set_company(self._geladenes_profil) if self.detail_tabs.widget(i) is self.mail_panel else None)
+
+        else:
+            self.detail_tabs.setTabVisible(1, False)
+            self.detail_tabs.widget(1).setEnabled(False)
 
         footer, self.b_save, self.b_delete = abschlussleiste(
             self.detail_host, speichern=self.save_current_as_profile,
@@ -149,7 +217,13 @@ class FirmaTab(QWidget):
             edit_mode=self.detail_edit_mode, can_edit=lambda: bool(self._geladenes_profil)
             or self.detail_edit_mode.editing)
 
-        self._standard_firma = self._form_daten()
+        self._standard_firma = {} if self._server_source else self._form_daten()
+        if self._server_source:
+            self.b_delete.hide()
+            self._profile=[]
+            self.clear_server_company_view(clear_source=False)
+            self.refresh()
+            return
         app._collect_konten = self.aktive_konten
         app._set_konten = self._set_konten
         app.apply_profile_to_form = self.apply_profile_to_form
@@ -160,6 +234,7 @@ class FirmaTab(QWidget):
         QTimer.singleShot(0, self._startup_load)
 
     def _startup_load(self):
+        if self._server_source:return
         namen = [p["profil_name"] for p in self._profile]
         name = load_last_profile_name()
         if namen and not self._aktiver_name:
@@ -174,6 +249,7 @@ class FirmaTab(QWidget):
         return self.aktive_firmendaten().get("konten") or []
 
     def _setze_aktive_firma(self, name, profil=None):
+        if self._server_source:return False
         self._aktiver_name = name
         self._aktive_firma = storage_to_company_data(profil) if profil else None
         if self._aktive_firma and not self._aktive_firma.get("konten") and self._aktive_firma.get("iban"):
@@ -185,6 +261,7 @@ class FirmaTab(QWidget):
             refresh()
 
     def _load_profile(self, name):
+        if self._server_source:return
         """Aktivierung durch die globale Firmenauswahl, getrennt vom Entwurf."""
         profil, version = self.repo.hole(name)
         if profil is None:
@@ -195,6 +272,7 @@ class FirmaTab(QWidget):
         self._liste_anzeigen()
 
     def _auswahl_aktivieren(self):
+        if self._server_source:return False
         name = self._geladenes_profil
         if name and self.detail_edit_mode.pruefe_verlassen(self):
             shell = self.app.tabs
@@ -204,6 +282,7 @@ class FirmaTab(QWidget):
                 shell.company_pick.setCurrentText(name)
 
     def refresh_profile_list(self, *, sync_app=True):
+        if self._server_source:return self.refresh()
         self._profile = load_profiles()
         self._liste_anzeigen()
         aktualisieren = getattr(self.app, "_firmenprofile_aktualisieren", None)
@@ -227,6 +306,9 @@ class FirmaTab(QWidget):
                                       and self._geladenes_profil != self._aktiver_name)
 
     def _auswahl_geaendert(self):
+        if self._server_source:
+            self.detail_manager.set_detail_requested(bool(self.tree.selectedItems()))
+            return
         item = self.tree.currentItem()
         if item is None or not item.isSelected():
             self.b_aktivieren.setEnabled(False)
@@ -243,6 +325,7 @@ class FirmaTab(QWidget):
             self._liste_anzeigen()
 
     def _formular_laden(self, profil, version):
+        if self._server_source:return False
         self._loading = True
         try:
             self._geladenes_profil = profil.get("profil_name")
@@ -254,15 +337,18 @@ class FirmaTab(QWidget):
         finally:
             self._loading = False
         self.detail_edit_mode.reset()
+        self.mail_panel.set_company(self._geladenes_profil)
         self.detail_host.setVisible(self.detail_manager.dialog is not None or not self.detail_manager.separat())
 
     def _entwurf_verwerfen(self):
+        if self._server_source:return self.refresh()
         profil, version = self.repo.hole(self._geladenes_profil) if self._geladenes_profil else ({}, None)
         self._formular_laden(profil or {}, version)
         if not profil and self.detail_manager.dialog is None:
             self.detail_host.hide()
 
     def new_profile(self):
+        if self._server_source:return False
         if not self.detail_edit_mode.pruefe_verlassen(self):
             return
         self._formular_laden({}, None)
@@ -274,6 +360,11 @@ class FirmaTab(QWidget):
         self.e_profil.setFocus()
 
     def bearbeiten(self):
+        if self._server_source:
+            if not self._data_source.ready:return False
+            if self.detail_manager.separat():return self.detail_manager.oeffnen(force=True)
+            self.detail_manager.set_detail_requested(True)
+            return True
         if not self._geladenes_profil:
             return
         if self.detail_manager.separat():
@@ -282,10 +373,12 @@ class FirmaTab(QWidget):
             self.detail_edit_mode.set_editing(True)
 
     def duplizieren(self):
+        if self._server_source:return False
         if not self._geladenes_profil or not self.detail_edit_mode.pruefe_verlassen(self):
             return
         self._geladenes_profil = None
         self._profil_fingerprint = None
+        self.mail_panel.set_company(None)
         self.e_profil.clear()
         self._liste_anzeigen()
         self.detail_tabs.setCurrentIndex(0)
@@ -295,6 +388,17 @@ class FirmaTab(QWidget):
         self.e_profil.setFocus()
 
     def _bearbeitung_anzeigen(self, editing):
+        if self._server_source:
+            writable=bool(editing and self._data_source.ready and not self._data_source.read_only)
+            self.e_profil.setReadOnly(True)
+            self.e_profil.setEnabled(False)
+            self.b_save.setEnabled(writable)
+            self.b_save.setVisible(writable)
+            self.b_delete.hide()
+            self.b_reisevertraege.setEnabled(False)
+            self.logo_aktionen.setEnabled(False)
+            self.konten_table.setEditTriggers(QTableWidget.NoEditTriggers)
+            return
         self.e_profil.setReadOnly(not editing or bool(self._geladenes_profil))
         self.konten_table.setEditTriggers(
             QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed if editing
@@ -302,6 +406,7 @@ class FirmaTab(QWidget):
         self.b_save.setEnabled(editing)
         self.b_delete.setEnabled(bool(self._geladenes_profil))
         self.b_reisevertraege.setEnabled(bool(self._geladenes_profil))
+        self.mail_panel._buttons()
         self.logo_aktionen.setEnabled(editing)
         self.logo_aktionen.stift.setEnabled(editing)
         self.logo_aktionen.kreuz.setEnabled(editing and bool(self._logo_pfad))
@@ -310,6 +415,7 @@ class FirmaTab(QWidget):
             aktualisieren()
 
     def _reisevertraege(self):
+        if self._server_source:return False
         if not self._geladenes_profil:
             return
         session = getattr(self.app, 'session', None)
@@ -342,15 +448,25 @@ class FirmaTab(QWidget):
                 "footer": app.t_footer.toPlainText().strip()}
 
     def _wertestand(self):
+        if self._server_source:return self._server_values()
         # Vergleich über alle Register, inklusive Logos und Tabellenzellen.
         return (self.e_profil.text(), self._form_daten(), self.cb_lieferant.isChecked(),
                 self.eigenschaften.rohwerte())
 
     def eigenschaften_aktualisieren(self):
+        if self._server_source:return False
         self.eigenschaften.aktualisieren()
         self.detail_edit_mode.set_editing(self.detail_edit_mode.editing)
 
     def save_current_as_profile(self, *, weiter_bearbeiten=False):
+        if self._server_source:
+            can_save=getattr(self.app,"_shared_can_save_resource",lambda _kind:False)
+            if not can_save("company-profile") or self._data_source.read_only:return False
+            values=self._server_values()
+            if self._profil_fingerprint and self._server_baseline is not None:
+                values={k:v for k,v in values.items() if self._server_baseline.get(k)!=v}
+                if not values:return False
+            return self.app._save_shared_company(values,self._profil_fingerprint)
         name = self._geladenes_profil or self.e_profil.text().strip()
         if not name or not self.app.e_firma.text().strip():
             QMessageBox.warning(self, "Firmenprofil", "Bitte Profilname und Unternehmen eingeben.")
@@ -370,6 +486,7 @@ class FirmaTab(QWidget):
             save_last_profile_name(name)
             self._setze_aktive_firma(name, profil)
         self.refresh_profile_list()
+        self.mail_panel.set_company(name)
         if weiter_bearbeiten:
             self.detail_edit_mode.register_aktiviert()
         else:
@@ -377,6 +494,7 @@ class FirmaTab(QWidget):
         return True
 
     def delete_selected_profile(self):
+        if self._server_source:return False
         name = self._geladenes_profil
         if not name or QMessageBox.question(
                 self, "Firmenprofil löschen", f"Profil „{name}“ löschen?") != QMessageBox.Yes:
@@ -395,6 +513,9 @@ class FirmaTab(QWidget):
             self.detail_host.hide()
 
     def apply_profile_to_form(self, company):
+        if self._server_source:
+            from application.company_data_source import FIELDS
+            company={k:v for k,v in company.items() if k in FIELDS}
         app = self.app
         app.e_firma.setText(company.get("name", ""))
         app.t_adresse.setPlainText("\n".join(company.get("adresse_zeilen") or []))
@@ -404,6 +525,8 @@ class FirmaTab(QWidget):
         custom = company.get("formular_werte") or {}
         self.e_steuernummer.setText(company.get("steuernummer") or custom.get("steuernummer") or "")
         footer = company.get("footer")
+        if not isinstance(footer, str) and self._server_source:
+            footer = ""
         if not isinstance(footer, str):
             footer = "Danke für Ihren Einkauf!" if company.get("name") else ""
         app.t_footer.setPlainText(footer)
@@ -420,10 +543,13 @@ class FirmaTab(QWidget):
         if pix.isNull():
             self.lbl_logo.setText("Kein Logo")
         else:
-            self.lbl_logo.setPixmap(pix.scaled(self.lbl_logo.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            inset = 2 * self.lbl_logo.margin()
+            innen = self.lbl_logo.contentsRect().size() - QSize(inset, inset)
+            self.lbl_logo.setPixmap(pix.scaled(innen, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         self.logo_aktionen.kreuz.setEnabled(bool(self._logo_pfad))
 
     def choose_logo(self):
+        if self._server_source:return False
         path, _ = QFileDialog.getOpenFileName(
             self, "Logo auswählen", "", "Bilder (*.png *.jpg *.jpeg *.bmp *.gif);;Alle Dateien (*)")
         if path:
@@ -431,10 +557,12 @@ class FirmaTab(QWidget):
             self._logo_anzeigen()
     
     def remove_logo(self):
+        if self._server_source:return False
         self._logo_pfad = None
         self._logo_anzeigen()
 
     def _remove_konto_row(self):
+        if self._server_source:return False
         for row in sorted({i.row() for i in self.konten_table.selectedIndexes()}, reverse=True):
             self.konten_table.removeRow(row)
 
@@ -460,3 +588,48 @@ class FirmaTab(QWidget):
                 self.konten_table.setItem(
                     r, c, QTableWidgetItem(k.get(key, "")))
         self.konten_table.blockSignals(False)
+
+    def _server_values(self):
+        from application.company_data_source import FIELDS
+        return {k:v for k,v in self._form_daten().items() if k in FIELDS}
+
+    def clear_server_company_view(self, *, clear_source=True):
+        if not self._server_source:return
+        if clear_source:self._data_source.clear()
+        self.detail_edit_mode.set_editing(False)
+        if self.detail_manager.dialog is not None:self.detail_manager.dialog.reject()
+        self.detail_manager.set_detail_requested(False)
+        with QSignalBlocker(self.tree),QSignalBlocker(self.suche):
+            self.tree.clear();self.suche.clear()
+        self._profile=[]
+        self._geladenes_profil=self._profil_fingerprint=None
+        self._aktiver_name=""
+        self._aktive_firma=None
+        self._server_baseline=None
+        self.e_profil.clear();self.apply_profile_to_form({})
+        self.detail_edit_mode.reset(bearbeitbar=False)
+        self.setEnabled(False)
+
+    def set_server_company_source(self,source):
+        if not self._server_source or source is None:raise ValueError("Keine Server-Firmenansicht.")
+        self.clear_server_company_view(clear_source=source is not self._data_source)
+        self._data_source=source
+        self.refresh()
+
+    def refresh(self,*_):
+        if not self._server_source:return self.refresh_profile_list()
+        row=self._data_source.record()
+        if row is None:
+            self.clear_server_company_view(clear_source=False)
+            return
+        self._geladenes_profil=self._aktiver_name=row["profile_name"]
+        self._profil_fingerprint=row["revision"]
+        self._aktive_firma=row["data"] or None
+        self._profile=[{"profil_name":row["profile_name"],**row["data"]}]
+        self.e_profil.setText(self._geladenes_profil)
+        self.apply_profile_to_form(row["data"])
+        self._server_baseline=self._server_values()
+        self._liste_anzeigen()
+        self.setEnabled(True)
+        self.detail_edit_mode.reset(bearbeitbar=not self._data_source.read_only)
+        self.detail_manager.set_detail_requested(True)

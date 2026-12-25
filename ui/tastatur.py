@@ -19,7 +19,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
     QTableWidgetItem, QKeySequenceEdit, QMessageBox, QHeaderView,
-    QDialog, QScrollArea, QFrame, QLineEdit,
+    QDialog, QScrollArea, QFrame, QLineEdit, QSizePolicy,
 )
 
 from settings import load_settings, save_settings
@@ -488,13 +488,18 @@ class KeySequenceEdit(QKeySequenceEdit):
     leer -> 'Nicht belegt', belegt -> kein Platzhalter.
     """
 
-    def __init__(self):
+    def __init__(self, *, tabellenzelle=False):
         super().__init__()
-        self.setMinimumHeight(36)
         self.setMinimumWidth(145)
-        self.setStyleSheet("QKeySequenceEdit { margin:3px 2px; padding:3px 6px; border:1px solid #474747; border-radius:5px; }")
+        # Nur das eigentliche Eingabefeld zeichnen. Doppelte Rahmen und QSS-
+        # Außenabstände am Container verzerren dessen Größenberechnung.
         le = self.findChild(QLineEdit)
         if le is not None:
+            le.setStyleSheet("QLineEdit { padding: 3px 7px; min-height: 0px; }")
+            le.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding if tabellenzelle else QSizePolicy.Fixed)
+            if self.layout() is not None:
+                self.layout().setContentsMargins(*(0, 0, 0, 0) if tabellenzelle else (5, 4, 5, 4))
+                self.layout().setAlignment(le, Qt.AlignmentFlag(0) if tabellenzelle else Qt.AlignVCenter)
             le.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             le.textChanged.connect(
                 lambda text: le.setPlaceholderText(
@@ -567,8 +572,8 @@ class TastaturPanel(QWidget):
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
         hh.setMinimumSectionSize(60)   # keine Spalte verschwindet ganz
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(44)
-        self.table.verticalHeader().setMinimumSectionSize(40)
+        self.table.verticalHeader().setMinimumSectionSize(32)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         # Horizontales Scrollen der Tabelle selbst ERLAUBT (AsNeeded):
         # Bei schmalen Fenstern wird der Inhaltsbereich sonst ABGESCHNITTEN
         # (Nutzer-Screenshot: Spalte 'Bereich' nur noch als 'Na…' am Rand,

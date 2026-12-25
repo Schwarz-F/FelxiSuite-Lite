@@ -8,7 +8,7 @@ Daraus folgt: keine still verlorenen gleichzeitigen Änderungen oder Audits.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, time
 from uuid import uuid4
 
 from core import storage
@@ -104,6 +104,10 @@ class PersonalBuchungsService:
             self._pruefen(eintrag, erwartet)
             if 'id' in aenderungen and str(aenderungen['id']) != str(eintrag_id):
                 raise ValueError('Datensatz-ID darf nicht geändert werden')
+            if quelle == "zeiten" and "bis_datum" not in aenderungen and any(
+                    k in aenderungen and aenderungen[k] != eintrag.get(k) for k in ("datum", "von", "bis")):
+                # Manuell geänderte Uhrzeiten verwenden wieder die übliche Nachtlogik.
+                eintrag.pop("bis_datum", None)
             eintrag.update(deepcopy(aenderungen))
             speichern(alle)
             daten.audit(audittyp, beschreibung or 'Datensatz geändert',
@@ -128,18 +132,27 @@ class PersonalBuchungsService:
             raise ValueError('Ungültiger Zeitvorgang')
         heute = datum or date.today().isoformat()
         jetzt = zeit or datetime.now().strftime('%H:%M')
+        zeitpunkt = datetime.combine(date.fromisoformat(heute), time.fromisoformat(jetzt))
         with storage.transaction():
             zeiten = daten.load_zeiten()
-            arbeit = next((z for z in reversed(zeiten)
-                           if str(z.get('persnr')) == str(persnr)
-                           and z.get('datum') == heute and not z.get('bis')
-                           and (z.get('typ') or 'arbeit') == 'arbeit'), None)
-            pause = next((z for z in reversed(zeiten)
-                          if str(z.get('persnr')) == str(persnr)
-                          and z.get('datum') == heute and not z.get('bis')
-                          and z.get('pause_block')), None)
+            offen = [z for z in zeiten if str(z.get('persnr')) == str(persnr)
+                     and not z.get('bis')]
+            arbeiten = [z for z in offen if (z.get('typ') or 'arbeit') == 'arbeit']
+            pausen = [z for z in offen if z.get('pause_block')]
+            if len(arbeiten) > 1 or len(pausen) > 1:
+                raise ValueError('Mehrere offene Stempelungen – bitte zuerst klären')
+            arbeit = arbeiten[0] if arbeiten else None
+            pause = pausen[0] if pausen else None
+            for z in (arbeit, pause):
+                if z is None:
+                    continue
+                start = datetime.combine(date.fromisoformat(z['datum']), time.fromisoformat(z['von']))
+                if zeitpunkt < start:
+                    raise ValueError('Stempelzeit liegt vor Beginn der laufenden Buchung')
+                if (zeitpunkt - start).total_seconds() >= 86400:
+                    raise ValueError('Offene Stempelung älter als 24 Stunden – bitte manuell klären')
             if art == 'kommen':
-                if arbeit:
+                if arbeit or pause:
                     raise ValueError('Bereits eingestempelt')
                 zeiten.append({'id': uuid4().hex, 'persnr': persnr,
                                'datum': heute, 'von': jetzt, 'bis': '',
@@ -162,10 +175,13 @@ class PersonalBuchungsService:
                     raise ValueError('Keine laufende Pause')
                 if pause:
                     pause['bis'] = jetzt
-                    minuten = int(round(zeitregeln.netto_stunden(pause) * 60))
+                    pause['bis_datum'] = heute
+                    minuten = int(round((zeitpunkt - datetime.combine(
+                        date.fromisoformat(pause['datum']), time.fromisoformat(pause['von']))).total_seconds() / 60))
                     arbeit['pause_min'] = int(arbeit.get('pause_min') or 0) + minuten
                 if art == 'gehen':
                     arbeit['bis'] = jetzt
+                    arbeit['bis_datum'] = heute
                     text = 'Gehen erfasst'
                 else:
                     text = 'Pause beendet'

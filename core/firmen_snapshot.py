@@ -12,37 +12,70 @@ def beleg_unternehmen(record):
 
 
 def firmenprofil_index(profile):
-    """Resolve stable IDs and unambiguous names from legacy assignments."""
+    """Eindeutige Namens- und getrennte, stabile ID-Zuordnungen."""
     profile = tuple(profile)
-    index = {}
+    index, namenschluessel, ids = {}, {}, {}
+    exact_counts = {}
+    def eintragen(ziel, key, name):
+        if key not in ziel:
+            ziel[key] = name
+        elif ziel[key] != name:
+            ziel[key] = None
     for profil in profile:
         name = profil.get("profil_name")
         if not name:
             continue
-        for wert in {name, profil.get("name"), profil.get("id"),
-                     profil.get("uuid"), profil.get("uid")} - {None, ""}:
-            key = str(wert).strip().casefold()
-            index[key] = name if index.get(key, name) == name else None
-    # An explicit profile name always outranks another firm's display name.
-    index.update({p["profil_name"].strip().casefold(): p["profil_name"]
-                  for p in profile if p.get("profil_name")})
+        key = str(name).strip().casefold()
+        exact_counts[name] = exact_counts.get(name, 0) + 1
+        eintragen(namenschluessel, key, name)
+        for wert in (name, profil.get("name"), profil.get("id"),
+                     profil.get("uuid"), profil.get("uid")):
+            if wert:
+                eintragen(index, str(wert).strip().casefold(), name)
+        for wert in (profil.get("id"), profil.get("uuid"), profil.get("uid")):
+            if wert:
+                eintragen(ids, ("id", str(wert).strip().casefold()), name)
+    # Eindeutige explizite Profilnamen haben Vorrang vor Anzeigenamen.
+    # Bei einer mehrdeutigen Schreibweise dagegen niemals raten.
+    index.update(namenschluessel)
+    index.update(ids)
+    # Zwei historische Datensätze mit exakt gleichem Profilnamen sind auch
+    # über eine ID downstream nicht eindeutig per Name auswählbar.
+    for key, name in list(index.items()):
+        if name is not None and exact_counts.get(name, 0) > 1:
+            index[key] = None
     return index
 
 
 def beleg_profilname(record, index):
     snapshot = record.get("firma_snapshot") or {}
     zuordnung = record.get("unternehmen_profil")
+    snapshot_name = snapshot.get("profil_name") or snapshot.get("name")
+    def key(wert):
+        return str(wert or "").strip().casefold()
+    ids = [key(snapshot.get(k)) for k in ("id", "uuid", "uid") if snapshot.get(k)]
+    # Wenn ein gespeicherter Snapshot die ursprüngliche Zuordnung bestätigt,
+    # entscheidet seine ID. Ein später unter dem alten Namen angelegtes
+    # anderes Profil darf den historischen Beleg nicht übernehmen.
+    if ids and (not zuordnung or key(zuordnung) == key(snapshot_name)):
+        matches = {index.get(("id", ident)) for ident in ids}
+        matches.discard(None)
+        if len(matches) == 1:
+            return matches.pop()
+        return None
     if zuordnung:
-        name = index.get(str(zuordnung).strip().casefold())
+        name = index.get(key(zuordnung))
         if name:
             return name
-        if snapshot.get("profil_name") != zuordnung:
+        if key(snapshot_name) != key(zuordnung):
             return None  # The old snapshot belongs to the source company.
-    for wert in (snapshot.get("id"), snapshot.get("uuid"), snapshot.get("uid"),
-                 snapshot.get("profil_name"), snapshot.get("name")):
-        if wert and (name := index.get(str(wert).strip().casefold())):
+    for wert in (snapshot.get("profil_name"), snapshot.get("name")):
+        if wert and (name := index.get(key(wert))):
             return name
-    return None
+    # Alte Snapshots ohne profil_name, aber mit stabiler ID.
+    matches = {index.get(("id", ident)) for ident in ids}
+    matches.discard(None)
+    return matches.pop() if len(matches) == 1 else None
 
 
 def beleg_firma_aenderbar(record):
@@ -50,7 +83,7 @@ def beleg_firma_aenderbar(record):
     typ = str(record.get("typ") or "").casefold()
     tse = record.get("tse")
     test_signatur = isinstance(tse, dict) and tse.get("simuliert") is True
-    return (not record.get("kasse") and (not tse or test_signatur)
+    return (not record.get("vertragsbezug") and not record.get("kasse") and (not tse or test_signatur)
             and not typ.startswith(("kasse", "tse", "z-bon", "z-bericht")))
 
 

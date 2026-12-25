@@ -28,10 +28,21 @@ def ist_finanzbeleg(rec):
             and doktyp(rec.get("typ", "")).get("zaehlt_betrag", True))
 
 
+def ist_betragswirksam(rec):
+    """Aktiver Geschäftsbetrag, nicht bloßer Zahlungsnachweis.
+
+    Zahlungsquittungen zu einer Rechnung bleiben in der Belegübersicht
+    Finanzdokumente, zählen aber keinen zweiten Umsatz. Unabhängige
+    Kassenquittungen ohne Rechnungsbezug bleiben voll wirksam.
+    """
+    from core.sammelrechnung import ist_sammelbeleg
+    return (ist_finanzbeleg(rec) and not ist_sammelbeleg(rec) and not rec.get("entwurf")
+            and rec.get("status") not in ("entwurf", "storniert", "abgebrochen")
+            and not (rec.get("typ") == "Quittung" and rec.get("quittung_fuer")))
+
+
 def ist_aktiver_ausgangsbeleg(rec):
-    return (not rec.get("entwurf")
-            and rec.get("status") not in ("entwurf", "storniert")
-            and ist_finanzbeleg(rec) and not ist_eingang(rec))
+    return ist_betragswirksam(rec) and not ist_eingang(rec)
 
 
 def belegdatum(wert):
@@ -49,7 +60,8 @@ def forderungsstand(records, heute):
         if (rec.get("status") not in ("ausstehend", "teilweise")
                 or not ist_aktiver_ausgangsbeleg(rec)):
             continue
-        rest = rec.get("gesamtbetrag", 0) - rec.get("bezahlter_betrag", 0)
+        rest = max(0., rec.get("gesamtbetrag", 0) - rec.get("bezahlter_betrag", 0))
+        if rest <= 0:continue
         offen += rest
         datum = belegdatum(rec.get("faellig"))
         if datum is not None:
