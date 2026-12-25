@@ -22,19 +22,38 @@ from PySide6.QtWidgets import (
     QDialog, QScrollArea, QFrame, QLineEdit, QSizePolicy,
 )
 
-from settings import load_settings, save_settings
+# Server UI can display the pure registry without importing local settings
+# or POS storage. Keep the public functions for the original local callers.
+def load_settings(*args, **kwargs):
+    from settings import load_settings as fn
+    return fn(*args, **kwargs)
+
+
+def save_settings(*args, **kwargs):
+    from settings import save_settings as fn
+    return fn(*args, **kwargs)
+
 
 try:
-    from pos.shortcuts import (
-        AKTIONEN as _KASSE_AKTIONEN,
-        DEFAULT_SHORTCUTS as _KASSE_DEFAULTS,
-        aktives_profil as _kasse_aktives_profil,
-        load_shortcut_profile as _kasse_profile_laden,
-        save_shortcut_profile as _kasse_profile_speichern,
-    )
-except Exception:                       # Kasse optional (Modul aus)
-    _KASSE_AKTIONEN = []
-    _KASSE_DEFAULTS = {}
+    from pos.shortcut_catalog import AKTIONEN as _KASSE_AKTIONEN, DEFAULT_SHORTCUTS as _KASSE_DEFAULTS
+except ImportError:
+    _KASSE_AKTIONEN=[];_KASSE_DEFAULTS={}
+
+
+def _kasse_aktives_profil():
+    from pos.shortcuts import aktives_profil
+    return aktives_profil()
+
+
+def _kasse_profile_laden():
+    from pos.shortcuts import load_shortcut_profile
+    return load_shortcut_profile()
+
+
+def _kasse_profile_speichern(profil):
+    from pos.shortcuts import save_shortcut_profile
+    return save_shortcut_profile(profil)
+
 
 KASSE_PREFIX = "kasse:"   # Zeilen-Prefix: gehört ins Kasse-Profil
 
@@ -279,10 +298,11 @@ class ShortcutOverlay(QDialog):
     editierbar, nichts feuert beim Klick.
     """
 
-    def __init__(self, app, parent=None):
+    def __init__(self, app, parent=None, *, preference_provider=None):
         parent = parent or app
         super().__init__(parent)
         self.app = app
+        self._preference_provider=preference_provider
         self.setObjectName("ShortcutOverlay")
         self.setWindowTitle("Tastenkürzel")
         self.setModal(True)
@@ -311,8 +331,12 @@ class ShortcutOverlay(QDialog):
     # ------------------------------------------------------------ Inhalt
     def _baue_tabelle(self):
         """Einträge je Bereich sammeln (nur aktive) und rendern."""
-        belegung = load_belegung()
-        kasse = kasse_belegung()
+        p=self._preference_provider
+        belegung = p.load() if p is not None else load_belegung()
+        if p is not None:
+            mgr=self.app.tastatur_manager
+            belegung={key:seq for key,seq in belegung.items() if mgr.available(key)}
+        kasse = {} if p is not None else kasse_belegung()
 
         zeilen = []              # (bereich, seq, label)
         for key, label, _std, bereich in REGISTRY:
@@ -372,7 +396,7 @@ class ShortcutOverlay(QDialog):
 
     # ------------------------------------------------- Offen/Zu-Verwaltung
     @classmethod
-    def toggle(cls, app, parent=None):
+    def toggle(cls, app, parent=None, *, preference_provider=None):
         """Overlay umschalten: offen -> zu; zu/geschlossen -> auf (neue
         Belegung). Geschlossene Reste werden aufgeräumt."""
         bestehend = app.window().findChild(QDialog, "ShortcutOverlay")
@@ -382,7 +406,7 @@ class ShortcutOverlay(QDialog):
         if bestehend is not None:
             bestehend.setParent(None)   # sofort aus den Children raus
             bestehend.deleteLater()
-        ov = cls(app, parent)
+        ov = cls(app, parent, preference_provider=preference_provider)
         ov.show()
         ov.raise_()
         ov.activateWindow()
@@ -532,19 +556,20 @@ class TastaturPanel(QWidget):
     Kassenverwaltung verwaltet.
     """
 
-    def __init__(self, app):
+    def __init__(self, app, *, preference_provider=None):
         super().__init__()
         self.app = app
+        self._preference_provider=preference_provider
         v = QVBoxLayout(self)
 
         kopf = QHBoxLayout()
         kopf.addWidget(QLabel(
             "Tastenkombinationen – leeres Feld deaktiviert die Aktion."))
         kopf.addStretch()
-        b_speichern = QPushButton("Speichern && aktivieren")
+        b_speichern = self.b_speichern = QPushButton("Speichern && aktivieren")
         b_speichern.clicked.connect(self._speichern)
         kopf.addWidget(b_speichern)
-        b_reset = QPushButton("Zurücksetzen")
+        b_reset = self.b_reset = QPushButton("Zurücksetzen")
         b_reset.setProperty("class", "secondary")
         b_reset.clicked.connect(self._zuruecksetzen)
         kopf.addWidget(b_reset)
@@ -615,19 +640,23 @@ class TastaturPanel(QWidget):
             it.setData(Qt.UserRole, key)
             it.setFlags(it.flags() & ~Qt.ItemIsEditable)
             self.table.setItem(i, 0, it)
-            self.table.setCellWidget(i, 1, KeySequenceEdit())
+            edit=KeySequenceEdit()
+            if preference_provider is not None:edit.setMaximumSequenceLength(1)
+            self.table.setCellWidget(i, 1, edit)
             b = QTableWidgetItem(bereich)
             b.setFlags(b.flags() & ~Qt.ItemIsEditable)
             self.table.setItem(i, 2, b)
         v.addWidget(self.table, 1)
 
-        aktiv = _kasse_aktives_profil() if _KASSE_AKTIONEN else "-"
+        aktiv = _kasse_aktives_profil() if preference_provider is None and _KASSE_AKTIONEN else "-"
         hinweis = QLabel(
             f"Einträge mit Bereich 'Kasse (POS)' gelten nur im Kassen-Tab "
             f"und werden im aktiven Profil '{aktiv}' gespeichert (Profile: "
             f"Kassenverwaltung → Shortcuts). Seiten-Einträge feuern nur, "
             f"wenn die passende Seite aktiv ist – so teilen sich z. B. "
             f"Kunden- und Artikel-Speichern Strg+S.")
+        if preference_provider is not None:
+            hinweis.setText("Grau hinterlegte Aktionen sind in der aktuellen Server-Freigabe nicht verfügbar. F11 bleibt für den Fenstermodus reserviert.")
         hinweis.setStyleSheet("color: #8a8a8a;")
         hinweis.setWordWrap(True)
         v.addWidget(hinweis)
@@ -648,12 +677,22 @@ class TastaturPanel(QWidget):
 
     def refresh(self):
         """Tabelle mit gespeicherten/Standard-Belegungen füllen."""
-        global_belegung = load_belegung()
-        kasse_belegung_werte = kasse_belegung()
+        p=self._preference_provider
+        global_belegung = p.load() if p is not None else load_belegung()
+        kasse_belegung_werte = {} if p is not None else kasse_belegung()
+        if p is not None:
+            active=p.active
+            self.b_speichern.setEnabled(active);self.b_reset.setEnabled(active)
         for i, (key, _label, _bereich, _k) in enumerate(self._meta):
             seq = kasse_belegung_werte.get(key) if key.startswith(
                 KASSE_PREFIX) else global_belegung.get(key, "")
-            self._setzen(i, seq)
+            if p is not None:
+                available=p.active and self.app.tastatur_manager.available(key)
+                self.table.cellWidget(i,1).setEnabled(available)
+                item=self.table.item(i,0);item.setFlags(item.flags()|Qt.ItemIsEnabled if available else item.flags() & ~Qt.ItemIsEnabled)
+                item.setToolTip("" if available else "Nicht im aktuellen Server-Arbeitsplatz freigegeben")
+                if not available:seq=""
+            self._setzen(i, seq or "")
 
     # --------------------------------------------------------- speichern
     def _sammeln(self):
@@ -666,7 +705,8 @@ class TastaturPanel(QWidget):
         """
         werte, belegt = {}, {}      # seq -> (scope, label)
         for i, (key, label, _bereich, _k) in enumerate(self._meta):
-            seq = self.table.cellWidget(i, 1).keySequence().toString()
+            if self._preference_provider is not None and not self.app.tastatur_manager.available(key):continue
+            seq = self.table.cellWidget(i, 1).keySequence().toString(QKeySequence.PortableText if self._preference_provider is not None else QKeySequence.NativeText)
             werte[key] = seq
             if not seq:
                 continue
@@ -689,6 +729,13 @@ class TastaturPanel(QWidget):
         werte = self._sammeln()
         if werte is None:
             return
+        p=self._preference_provider
+        if p is not None:
+            try:p.save(werte)
+            except (ValueError,RuntimeError,PermissionError) as exc:
+                QMessageBox.warning(self,"Tastatur",str(exc));return
+            self.app.tastatur_manager.apply()
+            return
         save_belegung({k: v for k, v in werte.items()
                        if not k.startswith(KASSE_PREFIX)})
         kasse_werte = {k[len(KASSE_PREFIX):]: v for k, v in werte.items()
@@ -703,11 +750,19 @@ class TastaturPanel(QWidget):
             "Tastenkombinationen gespeichert und sofort aktiv.")
 
     def _zuruecksetzen(self):
+        p=self._preference_provider
+        token=p.scope_token if p is not None else None
         if QMessageBox.question(
                 self, "Zurücksetzen",
                 "Alle Tastenkombinationen auf den Standard zurücksetzen?",
                 QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
+        if p is not None:
+            if not p.active or token is not p.scope_token:return
+            try:p.reset()
+            except (ValueError,RuntimeError,PermissionError) as exc:
+                QMessageBox.warning(self,"Tastatur",str(exc));return
+            self.app.tastatur_manager.apply();self.refresh();return
         save_belegung(dict(DEFAULT_TASTATUR))
         if _KASSE_AKTIONEN:
             kasse_speichern_belegung(dict(_KASSE_DEFAULTS))

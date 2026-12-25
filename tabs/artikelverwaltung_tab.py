@@ -117,7 +117,9 @@ class ArtikelverwaltungTab(QWidget):
         outer.setSpacing(12)
 
         # Aktionszeile (im Ribbon-Modus ausgeblendet – Band übernimmt)
-        arow = QHBoxLayout()
+        self._native_article_actions = QWidget()
+        arow = QHBoxLayout(self._native_article_actions)
+        arow.setContentsMargins(0,0,0,0)
         self.b_neu = QPushButton("Artikel anlegen …")
         self.b_neu.setProperty("class", "secondary")
         self.b_neu.setProperty("_dyn", True)
@@ -130,7 +132,7 @@ class ArtikelverwaltungTab(QWidget):
         # statischer Hinweis über der Tabelle wiederholt werden.
         self.lbl_ziel_ort.hide()
         arow.addStretch()
-        outer.addLayout(arow)
+        outer.addWidget(self._native_article_actions)
 
         srow = QHBoxLayout()
         srow.addWidget(QLabel("Suchen:"))
@@ -235,7 +237,7 @@ class ArtikelverwaltungTab(QWidget):
         self._neues_foto = None
         self._aktualisiere_bearbeitungsaktionen()
         if self._server_source:
-            self.b_neu.setVisible(not self._data_source.read_only)
+            self._sync_server_native_actions()
             self.modus_combo.setEnabled(False)
             for col in (2, 3, 5):
                 self.tree.setColumnHidden(col, True)
@@ -247,12 +249,28 @@ class ArtikelverwaltungTab(QWidget):
             self.b_foto_weg.setEnabled(False)
             self.b_ki.setEnabled(False)
 
+    def set_native_create_visible(self, visible):
+        """One native page action row; hide the empty row with the command."""
+        self.b_neu.setVisible(bool(visible))
+        self._native_article_actions.setVisible(bool(visible))
+
+    def _sync_server_native_actions(self):
+        if not self._server_source:
+            return
+        covers=getattr(self.app,"server_ribbon_covers",None)
+        covered_create=bool(callable(covers) and covers("Artikel","artikel.neu"))
+        covered_save=bool(callable(covers) and covers("Artikel","artikel.speichern"))
+        writable=not self._data_source.read_only
+        self.set_native_create_visible(writable and not covered_create)
+        popup=getattr(getattr(self,"detail_manager",None),"dialog",None)
+        self.b_save.setVisible(bool(self.panel.isVisible() and writable and (not covered_save or popup is not None)))
+
     def _aktualisiere_bearbeitungsaktionen(self, *_):
         offen = bool(self.panel.isVisible())
         hat_name = bool(self.e_name.text().strip())
         gespeichert = bool(self._original_name)
         if self._server_source:
-            self.b_save.setVisible(offen and not self._data_source.read_only)
+            self._sync_server_native_actions()
             self.b_save.setEnabled(bool(offen and hat_name and self.detail_edit_mode.editing
                 and self.e_artikelnr.text().strip() and not self._data_source.read_only))
             self.b_del.hide()
@@ -1202,7 +1220,7 @@ class ArtikelverwaltungTab(QWidget):
             raise RuntimeError("Keine Server-Artikelansicht.")
         self.clear_server_product_view()
         self._data_source = source
-        self.b_neu.setVisible(not source.read_only)
+        self._sync_server_native_actions()
         self.setEnabled(True)
         self.refresh()
 

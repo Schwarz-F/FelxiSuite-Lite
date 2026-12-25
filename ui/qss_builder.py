@@ -429,12 +429,12 @@ QMenu#ribbonSubMenu {{ background: {bg_panel}; color: {text};
 QMenu#ribbonSubMenu::item:selected {{ background: {accent_rgba}; }}
 QPushButton#FileTab {{ background: {accent}; color: {accent_text}; }}
 QPushButton#FileTab:hover {{ background: {accent_hover}; }}
-QPushButton#RibbonCollapse {{ color: {muted}; }}
+QPushButton#RibbonCollapse {{ color: {text}; }}
 QPushButton#RibbonCollapse:hover {{ background: {hover}; color: {text}; }}
 QPushButton#ribbonTabArrow:hover {{ background: {hover}; color: {text}; }}
 QFrame#ribbonBody {{
     background: {bg_panel}; }}
-QFrame#compactCommandRibbon, QFrame#browserCommandRibbon {{
+QFrame#compactCommandRibbon {{
     background: {bg_panel}; border-bottom-color: {border}; }}
 QFrame#compactCommandRibbon QToolButton:hover {{ background: {hover}; }}
 QFrame[kassenKompakt="true"] QToolButton:enabled {{ color: {text}; }}

@@ -432,8 +432,9 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
                     info=row["name"] if row["parent_id"] in parents else row["name"]+" | Auftrag "+row["parent_number"]
                     from datetime import date
                     stamp=date.fromisoformat(row["document_date"]).strftime("%d.%m.%Y") if row.get("document_date") else ""
-                    node=BelegBaumKnoten(["",row["kind"]+" (Entwurf)",info,row["company"],
-                                        stamp,"","",gross,"","","Entwurf",""])
+                    archive_no=row.get("archive_number", "")
+                    node=BelegBaumKnoten([archive_no,row["kind"]+ ("" if archive_no else " (Entwurf)"),info,row["company"],
+                                        stamp,"","",gross,"","","Intern archiviert" if archive_no else "Entwurf",""])
                 else:
                     node = BelegBaumKnoten(["", "Auftragsentwurfsstand", row["name"], row["company"],
                                             "", "", "", gross, "", "", "Entwurfsstand", ""])
@@ -461,7 +462,7 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
             self.filter_grid.setColumnStretch(column, (2 if column < 3 else 1)
                                              if column < columns and column != 5 else 0)
         for index, cell in enumerate(self._filter_cells):
-            sidebar = getattr(self.app, '_ansicht_modus', 'sidebar') in ('sidebar', 'browser')
+            sidebar = getattr(self.app, '_ansicht_modus', 'sidebar') == 'sidebar'
             cell._filter_label.setVisible(not sidebar and index in (1, 3, 4))
             cell.layout().setDirection(QVBoxLayout.LeftToRight)
             cell.layout().setSpacing(6)

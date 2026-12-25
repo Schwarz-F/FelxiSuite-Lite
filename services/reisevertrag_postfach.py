@@ -22,9 +22,7 @@ def automatische_antworten_abrufen(datenprofil, aerion_quellen=None):
         if reisevertrag.postfach(profil).get('automatisch'):
             try:
                 quelle = (aerion_quellen or {}).get(profil.get("profil_name"))
-                if quelle is None:
-                    antworten_abrufen(profil)
-                elif quelle is not False:
+                if callable(quelle):
                     antworten_abrufen(profil, transport=quelle)
             except (ValueError, RuntimeError, OSError, SQLiteError):
                 logging.getLogger(__name__).info('Automatischer IMAP-Abruf fehlgeschlagen')

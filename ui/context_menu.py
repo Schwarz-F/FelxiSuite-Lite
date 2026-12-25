@@ -295,8 +295,7 @@ def attach_window_context_menu(widget, app):
             return
         menu.addSeparator()
         modes = menu.addMenu('Oberflächenmodus')
-        for title, mode in [('Sidebar', 'sidebar'), ('Ribbon', 'ribbon'),
-                            ('Browser', 'browser'), ('Rahmenlos', 'frameless')]:
+        for title, mode in [('Sidebar', 'sidebar'), ('Ribbon', 'ribbon')]:
             action = modes.addAction(title)
             action.setCheckable(True)
             action.setChecked(getattr(app, '_ansicht_modus', 'sidebar') == mode)

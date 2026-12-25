@@ -35,8 +35,26 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFrame,
                                QFormLayout, QTreeWidgetItem, QTableWidget,
                                QHeaderView, QTreeWidget,
                                QAbstractItemView, QTableWidgetItem, QTabWidget)
-from core.storage import (load_belege, load_kunden, load_artikelstamm,
-                          load_kasse_state)  # noqa: F401 (load_belege als Fallback)
+# Local-only loaders remain patchable for tests and resolve dynamically; a
+# server-mode import must not capture a temporarily disabled local loader.
+def load_belege(*args, **kwargs):
+    from core import storage
+    return storage.load_belege(*args, **kwargs)
+
+
+def load_kunden(*args, **kwargs):
+    from core import storage
+    return storage.load_kunden(*args, **kwargs)
+
+
+def load_artikelstamm(*args, **kwargs):
+    from core import storage
+    return storage.load_artikelstamm(*args, **kwargs)
+
+
+def load_kasse_state(*args, **kwargs):
+    from core import storage
+    return storage.load_kasse_state(*args, **kwargs)
 from core import dashboards as _dash
 from core.beleg_regeln import belegdatum as _parse_date, forderungsstand
 from ui.sizing import editable_columns
@@ -222,7 +240,12 @@ class DashboardTab(QWidget):
     def _auto_refresh(self):
         """Tick des Timers: nur aktualisieren, wenn der Tab sichtbar ist."""
         if self.isVisible():
-            self.refresh()
+            if self._server_dashboard_source is not None:
+                request = getattr(self.app, 'request_dashboard_refresh', None)
+                if request is not None:
+                    request()
+            else:
+                self.refresh()
         # Stempel-Uhr sekündlich mitführen (billig, kein Rechenwerk)
         try:
             from datetime import datetime as _dt
@@ -236,9 +259,6 @@ class DashboardTab(QWidget):
         # nächsten Timer erfolgen. Die Kacheln müssen zu diesem Zeitpunkt
         # bereits in der tatsächlichen Viewportgröße gepackt sein.
         self.root.activate()
-        if self._server_dashboard_source is not None:
-            self.refresh()
-            return  # Server-Abruf erfolgt durch den gemeinsamen Controller.
         self._arrange_grid()
         self._timer.start()
 
@@ -262,8 +282,6 @@ class DashboardTab(QWidget):
         outer.addWidget(host, 1)
 
         self._build_topbar()
-        if self._server_dashboard_source is not None:
-            return
         self._build_stempel()
         self._build_grid()
         self._build_wechsler(outer)
@@ -290,9 +308,6 @@ class DashboardTab(QWidget):
         col.addWidget(self.lbl_date)
         bar.addWidget(self._greet_host)
         bar.addStretch(1)
-        if self._server_dashboard_source is not None:
-            self._build_server_cards(bar)
-            return
 
         # KPI-Kacheln (mitte, kompakt in einer Zeile)
         self._kpi_host = QWidget()
@@ -376,60 +391,97 @@ class DashboardTab(QWidget):
         self.root.addLayout(bar)
         self.root.addWidget(self._kpi_host)
 
-    def _build_server_cards(self, bar):
-        """Dieselben nativen KPI-Karten, ausschliesslich serverseitige Bestandszaehler."""
-        self.root.addLayout(bar)
-        self._server_status = QLabel("")
-        self._server_status.setWordWrap(True)
-        self._server_status.setProperty("themeKpiLabel", True)
-        self.root.addWidget(self._server_status)
-        self._kpi_host = QWidget()
-        self._kpi_row = QGridLayout(self._kpi_host)
-        self._kpi_row.setContentsMargins(0, 0, 0, 0)
-        self._kpi_row.setSpacing(10)
-        self._server_cards = {key: self._kpi_card(label, ACCENT) for key, label in (
-            ("customers", "Kunden"), ("products", "Artikel"),
-            ("suppliers", "Lieferanten"), ("order_drafts", "Auftragsentwurfsstände"))}
-        for card in self._server_cards.values():
-            card["frame"].setParent(self._kpi_host)
-            card["frame"].hide()
-        self.root.addWidget(self._kpi_host)
-        self.root.addStretch(1)
+    def _server_can(self, resource, action="read"):
+        session = getattr(self.app, "session", None)
+        source = self._server_dashboard_source
+        return bool(source is not None and source.authorized and session is not None
+                    and not getattr(session, "expired", False)
+                    and session.allowed(resource, action))
 
-    def _server_pack_cards(self):
-        columns = 4 if self.width() >= 1080 else 2 if self.width() >= 500 else 1
-        index = 0
-        for card in self._server_cards.values():
-            frame = card["frame"]
-            self._kpi_row.removeWidget(frame)
-            if not frame.isHidden():
-                self._kpi_row.addWidget(frame, index // columns, index % columns)
-                index += 1
-        for col in range(4):
-            self._kpi_row.setColumnStretch(col, 1 if col < min(columns, index) else 0)
-        self._kpi_row.invalidate()
-        self.root.activate()
-        self._kpi_row.activate()
-        self._kpi_row.setGeometry(self._kpi_host.contentsRect())
+    def _server_unavailable(self, layout, text="Im Serverbetrieb noch nicht verfügbar."):
+        self._clear_layout(layout)
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setProperty("themeKpiLabel", True)
+        layout.addWidget(label)
 
     def _refresh_server(self):
+        """Original-Widgetbaum mit zentralem Snapshot; niemals lokalen Storage öffnen."""
         source = self._server_dashboard_source
-        self.lbl_greet.setText("Dashboard")
-        self.lbl_date.setText(datetime.now().strftime("%d.%m.%Y"))
-        if not source.authorized:
-            status = "Kein freigegebener Unternehmenskontext."
-        elif not source.loaded:
-            status = "Server-Kennzahlen noch nicht geladen."
-        elif not source.counts():
-            status = "Keine Server-Kennzahlen verfügbar."
-        else:
-            status = "Server-Kennzahlen · Finanz-, Kassen- und weitere Auswertungen noch nicht verfügbar."
-        self._server_status.setText(status)
         counts = source.counts() if source.authorized and source.loaded else {}
-        for key, card in self._server_cards.items():
-            card["value"].setText(format(counts[key], ",d").replace(",", ".") if key in counts else "–")
-            card["frame"].setVisible(key in counts)
-        self._server_pack_cards()
+        absent = ("Im Serverbetrieb noch nicht verfügbar." if source.loaded else
+                  "Serverdaten werden geladen." if source.authorized else
+                  "Kein freigegebener Unternehmenskontext.")
+        # Derselbe Standard und dasselbe responsive Raster wie lokal. Der
+        # Layout-/Widget-Designer benötigt noch einen zentralen Speicher.
+        if not hasattr(self, '_widget_order'):
+            self._widget_order = list(self._builtin_grid)
+            self._apply_header_state()
+        self._enabled_tiles = set(_dash.STANDARD_KACHELN)
+        self.stempel_frame.hide()
+        if self.wechsler.count() == 0:
+            self.wechsler.blockSignals(True)
+            self.wechsler.addTab(_dash.STANDARD_NAME)
+            self.wechsler.blockSignals(False)
+        self._dash_names = [_dash.STANDARD_NAME]
+        unavailable_layout = "Zentrale Dashboard-Konfiguration noch nicht verfügbar."
+        for control in (self.b_dash_neu, self.b_dash_edit, self.b_eigene_verwalten):
+            control.setEnabled(False)
+            control.setToolTip(unavailable_layout)
+        self.wechsler.setToolTip(unavailable_layout)
+        today = date.today()
+        session = getattr(self.app, 'session', None)
+        user = getattr(session, 'user', {}) if source.authorized else {}
+        name = (user.get('display_name') or user.get('name') or '') if isinstance(user, dict) else ''
+        firstname = name.split()[0] if isinstance(name, str) and name.split() else ''
+        self.lbl_greet.setTextFormat(Qt.PlainText)
+        self.lbl_greet.setText(f"{_greeting()}{', ' + firstname if firstname else ''}")
+        tage = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+        monate = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
+        self.lbl_date.setText(f"{tage[today.weekday()]}, {today.day}. {monate[today.month - 1]} {today.year}")
+        for card in (self.kpi_umsatz, self.kpi_offen, self.kpi_ueberf,
+                     self.kpi_kosten, self.kpi_zu_bezahlen, self.kpi_kasse):
+            card['value'].setText('—')
+            card['frame'].setToolTip(absent)
+            card['frame'].setEnabled(False)
+            card['frame'].setCursor(Qt.ArrowCursor)
+        for action in (self.b_rechnung, self.b_kasse, self.btn_kasse_oeffnen):
+            action.setEnabled(False)
+            action.setToolTip(absent)
+        can_new = getattr(self.app, 'dashboard_customer_create_available', None)
+        self.b_kunde.setEnabled(bool(self._server_can('customers', 'write') and can_new and can_new()))
+        self.b_kunde.setToolTip("Neuer Kunde" if self.b_kunde.isEnabled() else "Kundenanlage nicht freigegeben.")
+        self._docs_all.setEnabled(self._server_can('order-drafts'))
+        self._fill_server_docs(source.recent_orders(),absent)
+        self.lbl_kasse_status.setText('Nicht verfügbar')
+        self.lbl_kasse_status.setStyleSheet(f"color: {TEXT_DIM}; font-weight: 600; font-size: 13px;")
+        self.lbl_kasse_sub.setText(absent)
+        self._server_unavailable(self.faell_lay, absent)
+        self._server_unavailable(self.warn_lay, absent)
+        self._clear_layout(self.wo_lay)
+        customer_week = counts.get('customers_created_7d')
+        formatted = format(customer_week, ',d').replace(',', '.') if customer_week is not None else '—'
+        self.wo_lay.addWidget(self._row('Belege erstellt', '—'))
+        self.wo_lay.addWidget(self._row('Neue Kunden (Serveranlage)', formatted))
+        self.wo_lay.addWidget(self._row('Mahnungen versendet', '—'))
+        # Nicht angebundenes Diagramm bleibt als originales Panel vorhanden.
+        # Keine leeren Nullbalken malen, die fälschlich Umsatzfreiheit behaupten.
+        self.lbl_chart_summe.setText('—')
+        self._server_unavailable(self.chart_lay, absent)
+        # Eigene Liste bleibt eine eigene Liste; weder Firmenbestand noch
+        # lokale benutzerdefinierte Inhalte werden als eigener Inhalt ausgegeben.
+        self.tv_eigene.clear()
+        self.tv_eigene.setHeaderLabels(['Eintrag', 'Notiz', 'Status'])
+        self.tv_eigene.addTopLevelItem(QTreeWidgetItem(['Nicht verfügbar', absent, '']))
+        self._eigene_filtern()
+        def count_tooltip(key, label):
+            value = format(counts[key], ',d').replace(',', '.') if key in counts else '—'
+            return f"{label}: {value}"
+        self.b_kunde.setToolTip(self.b_kunde.toolTip() + '\n' + count_tooltip('customers', 'Kunden gesamt'))
+        self._docs_all.setToolTip(count_tooltip('order_drafts', 'Offene Auftragsentwürfe'))
+        self._builtin_grid['warnungen'].setToolTip('\n'.join((count_tooltip('products', 'Artikel gesamt'),
+                                                            count_tooltip('suppliers', 'Lieferanten gesamt'))))
+        self._arrange_grid()
 
     def set_server_dashboard_source(self, source):
         if self._server_dashboard_source is None or source is None:
@@ -470,6 +522,8 @@ class DashboardTab(QWidget):
     def _kpi_geklickt(self, art):
         """KPI-Kachel angeklickt: in Aufträge (mit passendem Filter) bzw.
         Kassenverwaltung springen."""
+        if self._server_dashboard_source is not None:
+            return
         if art == "kasse":
             # Kassenverwaltung hat Unterseiten -> per Tab-Titel anspringen
             tabs = self.app.tabs
@@ -555,6 +609,8 @@ class DashboardTab(QWidget):
         self.root.addWidget(frame)
 
     def _stempel(self, art):
+        if self._server_dashboard_source is not None:
+            return
         per = getattr(self.app, "personal_tab", None)
         if per is None or not hasattr(per, "_stempel_mit_pause"):
             return
@@ -566,6 +622,8 @@ class DashboardTab(QWidget):
         self.refresh()
 
     def _stempel_pause(self):
+        if self._server_dashboard_source is not None:
+            return
         per = getattr(self.app, "personal_tab", None)
         if per is None or not hasattr(per, "_portal_pause_toggle"):
             return
@@ -592,6 +650,7 @@ class DashboardTab(QWidget):
         b_all.setProperty("class", "ghost")
         b_all.clicked.connect(self._zu_auftraegen)
         head.addWidget(b_all)
+        self._docs_all = b_all
         docs_lay.addLayout(head)
         self.docs_lay = QVBoxLayout()
         self.docs_lay.setSpacing(0)
@@ -911,6 +970,8 @@ class DashboardTab(QWidget):
         self._studio = None
 
     def _edit_toggled(self, active):
+        if getattr(self, '_server_dashboard_source', None) is not None:
+            return
         self._edit_mode = active
         for handle in self._drag_handles.values():
             handle.setVisible(active)
@@ -929,6 +990,8 @@ class DashboardTab(QWidget):
         return (_session_login(self.app), dash.get('name', 'Standard'))
 
     def _save_widgets(self):
+        if self._server_dashboard_source is not None:
+            return
         dash = self._aktuelles_dash() or {}
         login, name = self._layout_ident(dash)
         layout = {'order': list(self._widget_order),
@@ -1139,10 +1202,6 @@ class DashboardTab(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._server_dashboard_source is not None:
-            if hasattr(self, '_server_cards'):
-                self._server_pack_cards()
-            return
         if not hasattr(self, '_responsive_header'):
             return
         self._responsive_header.setDirection(QBoxLayout.LeftToRight)
@@ -1150,6 +1209,8 @@ class DashboardTab(QWidget):
         self._arrange_grid()
 
     def _move_widget(self, source, target):
+        if self._server_dashboard_source is not None:
+            return
         order = self._widget_order
         if source not in order or target not in order or source == target:
             return
@@ -1159,6 +1220,8 @@ class DashboardTab(QWidget):
         self._save_widgets()
 
     def _widget_add(self):
+        if self._server_dashboard_source is not None:
+            return
         if len(self._widget_specs) >= 40:
             QMessageBox.information(self, 'Dashboard', 'Maximal 40 eigene Widgets je Dashboard.')
             return
@@ -1181,6 +1244,8 @@ class DashboardTab(QWidget):
         self._save_widgets()
 
     def _widget_edit(self, key):
+        if self._server_dashboard_source is not None:
+            return
         old = next((x for x in self._widget_specs if x['id'] == key), None)
         if old is None:
             return
@@ -1194,6 +1259,8 @@ class DashboardTab(QWidget):
         self._save_widgets()
 
     def _widget_remove(self, key):
+        if self._server_dashboard_source is not None:
+            return
         self._widget_specs = [w for w in self._widget_specs if w['id'] != key]
         if key in self._widget_order:
             self._widget_order.remove(key)
@@ -1232,6 +1299,8 @@ class DashboardTab(QWidget):
         return liste
 
     def _wechsler_gewechselt(self, idx):
+        if self._server_dashboard_source is not None:
+            return
         name = self.wechsler.tabText(idx) if idx >= 0 else ""
         if not name:
             return
@@ -1241,6 +1310,8 @@ class DashboardTab(QWidget):
     def _wechsler_menu(self, pos):
         """Kontextmenü des Wechslers: umbenennen, Standard, löschen,
         Kacheln anpassen."""
+        if self._server_dashboard_source is not None:
+            return
         idx = self.wechsler.tabAt(pos)
         if idx < 0:
             return
@@ -1256,6 +1327,8 @@ class DashboardTab(QWidget):
         menu.exec(self.wechsler.mapToGlobal(pos))
 
     def _dash_umbenennen(self, name):
+        if self._server_dashboard_source is not None:
+            return
         neu, ok = QInputDialog.getText(self, "Dashboard umbenennen",
                                        "Neuer Name:", text=name)
         neu = (neu or "").strip()
@@ -1275,12 +1348,16 @@ class DashboardTab(QWidget):
         self.refresh()
 
     def _dash_standard_setzen(self, name):
+        if self._server_dashboard_source is not None:
+            return
         konf = _dash.load_konfig()
         konf["standard"] = name
         _dash.save_konfig(konf)
         self.refresh()
 
     def _dash_loeschen(self, name):
+        if self._server_dashboard_source is not None:
+            return
         if len(self._dash_names) <= 1:
             return QMessageBox.information(
                 self, "Dashboard",
@@ -1301,6 +1378,8 @@ class DashboardTab(QWidget):
     def _dash_editor(self, name):
         """Editor: neues Dashboard anlegen (name=None) oder bestehendes
         bearbeiten — Kacheln auswählen, Nutzern freigeben."""
+        if self._server_dashboard_source is not None:
+            return
         dlg = DashboardEditorDialog(self, name)
         if dlg.exec() == QDialog.Accepted and dlg.ergebnis:
             konf = _dash.load_konfig()
@@ -1576,6 +1655,32 @@ class DashboardTab(QWidget):
         self.b_stempel_gehen.setEnabled(hat and bool(arbeit))
 
     # ---------------------------------------------------- Letzte Dokumente
+    def _fill_server_docs(self, records, absent):
+        if records is None:
+            self._server_unavailable(self.docs_lay,absent);return
+        self._clear_layout(self.docs_lay)
+        if not records:
+            empty=QLabel("Noch keine zentralen Dokumentstände vorhanden.")
+            empty.setStyleSheet(f"color: {TEXT_FAINT}; padding: 8px 2px;")
+            self.docs_lay.addWidget(empty);return
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        for rec in records:
+            status=rec["status"]
+            if status=="draft":label,farbe="Entwurf",TEXT_DIM
+            elif status=="confirmed_internal":label,farbe="Intern bestätigt",ST_PARTIAL
+            elif rec.get("archive_number"):label,farbe="Intern archiviert",ST_PARTIAL
+            else:label,farbe="Entwurf",TEXT_DIM
+            badge=f"<span style='color:{farbe}; background:transparent;'>{label}</span>"
+            number=rec.get("number") or rec.get("kind") or "Auftragsentwurf"
+            amount=_eur(rec["gross"]) if rec.get("gross") else "–"
+            row=self._doc_row(number,rec["name"],badge,amount,rec)
+            row.setProperty("serverRecentDoc",True)
+            stamp=datetime.fromisoformat(rec["changed_at"]).astimezone(ZoneInfo("Europe/Berlin"))
+            from html import escape
+            row.setToolTip("<qt>"+escape(f"{number} · {label} · Serverstand {stamp:%d.%m.%Y %H:%M}")+"<br>"+escape(rec["name"])+"</qt>")
+            self.docs_lay.addWidget(row)
+
     def _fill_docs(self, records):
         from core.beleg_regeln import anzeigebetrag
         self._clear_layout(self.docs_lay)
@@ -1613,16 +1718,19 @@ class DashboardTab(QWidget):
         h.setContentsMargins(2, 7, 2, 7)
         h.setSpacing(10)
         l_num = QLabel(nummer)
+        l_num.setTextFormat(Qt.PlainText)
         l_num.setStyleSheet(
             f"font-family: {MONO}; color: {TEXT_DIM}; border: none;"
             "background: transparent;")
         l_num.setFixedWidth(156)
         l_num.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        l_num.setToolTip(nummer)
+        from html import escape
+        l_num.setToolTip("<qt>"+escape(nummer)+"</qt>")
         l_empf = QLabel(empf)
+        l_empf.setTextFormat(Qt.PlainText)
         l_empf.setStyleSheet("border: none; background: transparent;")
         l_empf.setMinimumWidth(100)
-        l_empf.setToolTip(empf)
+        l_empf.setToolTip("<qt>"+escape(empf)+"</qt>")
         h.addWidget(l_num)
         h.addWidget(l_empf, 1)
         badge = QLabel(badge_html)
@@ -1807,6 +1915,8 @@ class DashboardTab(QWidget):
     def _eigene_verwalten(self):
         """Dialog: Titel, Spalten und Einträge der eigenen Liste
         bearbeiten (Custom-Element für jedes Dashboard)."""
+        if self._server_dashboard_source is not None:
+            return
         dlg = _EigeneListeDialog(self,
                                  _dash.load_tile_daten("eigene_liste"))
         if dlg.exec() == QDialog.Accepted:
@@ -1815,31 +1925,49 @@ class DashboardTab(QWidget):
 
     # ------------------------------------------------------------- Aktionen
     def _dokument_oeffnen(self, rec):
+        if self._server_dashboard_source is not None:
+            callback=getattr(self.app,"dashboard_document_preview",None)
+            if callback and self._server_can("order-drafts"):callback(rec)
+            return
         from ui.vorschau_dialog import VorschauDialog
         VorschauDialog(self.app, rec, self).exec()
 
     def _zu_auftraegen(self):
+        if self._server_dashboard_source is not None and not self._server_can('order-drafts'):
+            return
         self.app.tabs.setCurrentWidget(self.app.uebersicht_tab)
 
     def _neue_rechnung(self):
         """Direkt den DokumentEditor für eine Rechnung öffnen."""
+        if self._server_dashboard_source is not None:
+            return
         from ui.dokument_editor import DokumentEditor
         dlg = DokumentEditor(self.app, "Rechnung", parent=self)
         if dlg.exec() and dlg.created_record:
             self.refresh()
 
     def _neuer_kunde(self):
+        if self._server_dashboard_source is not None:
+            callback = getattr(self.app, 'dashboard_create_customer', None)
+            available = getattr(self.app, 'dashboard_customer_create_available', None)
+            if self._server_can('customers', 'write') and callback and available and available():
+                callback()
+            return
         self.app.tabs.setCurrentWidget(self.app.kunden_tab)
         if hasattr(self.app.kunden_tab, "neu"):
             self.app.kunden_tab.neu()
 
     def _zur_kasse(self):
+        if self._server_dashboard_source is not None:
+            return
         if getattr(self.app, "kasse_tab", None):
             self.app.tabs.setCurrentWidget(self.app.kasse_tab)
 
     def _kasse_oeffnen(self):
         # Öffnung immer über die Kasse – dort werden Verkaufsort und
         # ggf. Zahlterminal abgefragt.
+        if self._server_dashboard_source is not None:
+            return
         if getattr(self.app, "kasse_tab", None):
             self.app.tabs.setCurrentWidget(self.app.kasse_tab)
             self.app.kasse_tab._kasse_oeffnen()

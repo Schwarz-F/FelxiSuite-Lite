@@ -16,14 +16,6 @@ from ui.preview_scaling import PreviewScaleCache, pdf_seiten_im_speicher_erlaubt
 
 
 class VorschauDialog(QDialog):
-    def exec(self):
-        if self._festes_pdf is not None:
-            # Contract PDFs retain the modal workflow of the contract archive.
-            return super().exec()
-        from ui.browser_shell import browser_exec
-        embedded = browser_exec(self)
-        return super().exec() if embedded is None else embedded
-
     def __init__(self, app, rec, parent=None, *, festes_pdf=None, pdf_aktionen=None, titel=None):
         """A fixed PDF uses the same viewer without order-specific rendering/actions."""
         super().__init__(parent)

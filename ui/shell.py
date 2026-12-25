@@ -60,6 +60,7 @@ ICONS = {
                       'v.09a1.65 1.65 0 001 1.51h0a1.65 1.65 0 001.82-.33l.06-.06a2 2 0 11'
                       '2.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82v0a1.65 1.65 0 001.51 1H21a2 2 0 010 4'
                       'h-.09a1.65 1.65 0 00-1.51 1z"/>'),
+    "Administration": '<path d="M4 3h16v7H4zM4 14h16v7H4zM7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/>',
     "_default": '<path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>',
 }
 
@@ -75,6 +76,7 @@ SUBTITLES = {
     "Personal": "Mitarbeiter, Zeiterfassung, Lohn",
     "Dokumente & Vorlagen": "Dokumenttypen, Nummernkreise & Design",
     "Einstellungen": "Firma, Drucker, Benutzer & Rechte",
+    "Administration": "Serverstatus, Statistiken und Einstellungen",
 }
 
 GROUPS = {
@@ -89,6 +91,7 @@ GROUPS = {
     "Personal": "Betrieb",
     "Dokumente & Vorlagen": "System",
     "Einstellungen": "System",
+    "Administration": "System",
 }
 
 # Icons für Drill-Down-Unterseiten (Schlüssel = Untertitel)
@@ -664,6 +667,12 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         th.addWidget(self.ticket_bell)
         th.addWidget(self.b_sperren)
         th.addWidget(self.user_btn)
+        # DWM zeichnet bei AeroUI die drei nativen Windows-Schaltflächen
+        # rechts oben. Kein QWidget darf deren Hit-Test-Fläche überdecken.
+        self.native_caption_spacer = QWidget()
+        self.native_caption_spacer.setFixedWidth(0)
+        self.native_caption_spacer.hide()
+        th.addWidget(self.native_caption_spacer)
         self.btn_file = QPushButton("Datei")
         self.btn_file.setObjectName("FileTab")
         self.btn_file.setProperty("class", "secondary")
@@ -1179,6 +1188,19 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         super().resizeEvent(event)
         self._fit_topbar()
 
+    def set_native_caption_reserve(self, breite):
+        """Platz für die nativen Windows-Fensterknöpfe freihalten."""
+        breite = max(0, breite)
+        spacer = self.native_caption_spacer
+        changed = spacer.minimumWidth() != breite
+        if changed:
+            spacer.setFixedWidth(breite)
+        if spacer.isHidden() == bool(breite):
+            spacer.setVisible(breite > 0)
+            changed = True
+        if changed:
+            self._fit_topbar()
+
     def _fit_topbar(self):
         if not hasattr(self, 'search_edit'):
             return
@@ -1187,7 +1209,7 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         if narrow != getattr(self, '_responsive_collapsed', None) and narrow != self._collapsed:
             self.toggle_sidebar()
         self._responsive_collapsed = narrow
-        available = self.width() - self.sidebar.width()
+        available = self.width() - self.sidebar.width() - self.native_caption_spacer.width()
         self.search_edit.setFixedWidth(max(110, min(300, available // 4)))
         self.company_pick.setFixedWidth(max(100, min(220, available // 5)))
         self.lbl_sub.setVisible(available >= 1000)

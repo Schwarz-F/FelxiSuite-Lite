@@ -5,10 +5,30 @@ from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QHBoxLayout, QInp
                                QMessageBox, QPlainTextEdit, QPushButton, QTabWidget,
                                QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from core.storage import load_profiles
-from ui.kundenkommunikation import Kundenkommunikation
-from services import aerion_mail as mail, reise_kommunikation as dienst
-from services.pdf_service import im_hintergrund_mit_fortschritt
+# Import the legacy customer/travel implementation only on the local path.
+# In particular its PDF rendering imports load local design state at import
+# time, which is not appropriate for an authenticated server workspace.
+from services import aerion_mail as mail
+
+
+def load_profiles():
+    from core.storage import load_profiles as load
+    return load()
+
+
+def im_hintergrund_mit_fortschritt(*args,**kwargs):
+    from services.pdf_service import im_hintergrund_mit_fortschritt as run
+    return run(*args,**kwargs)
+
+
+def __getattr__(name):
+    # Keep the existing module address for local tests/extensions while
+    # avoiding eager imports when the central provider is injected.
+    if name=="dienst":
+        from services import reise_kommunikation
+        globals()[name]=reise_kommunikation
+        return reise_kommunikation
+    raise AttributeError(name)
 
 
 class KundenReiseKommunikation(QWidget):
@@ -19,6 +39,8 @@ class KundenReiseKommunikation(QWidget):
         return dienst.sichtbarer_eingang(profil, self._mail_scope(profil)) if profil else {}
 
     def __init__(self, app):
+        from ui.kundenkommunikation import Kundenkommunikation
+        if "dienst" not in globals():__getattr__("dienst")
         super().__init__()
         self.app = app
         self.profil = None
@@ -287,18 +309,18 @@ class KundenReiseKommunikation(QWidget):
 
 
 class KommunikationTab(QWidget):
-    """Integrierte Mailarbeitsfläche mit fachlichen Mailkategorien."""
-    def __init__(self, app):
+    """Integrierte Mailarbeitsfläche, lokale oder injizierte zentrale Daten."""
+    def __init__(self, app, data_source=None):
         super().__init__()
         from PySide6.QtWidgets import QStackedWidget
         from ui.aerion_mail_tab import AerionMailTab
-        self.app=app
+        self.app=app;self.data_source=data_source
         root=QVBoxLayout(self)
         root.setContentsMargins(3,0,3,3);root.setSpacing(0)
         self.stack=QStackedWidget();root.addWidget(self.stack,1)
-        self.legacy=KundenReiseKommunikation(app)
-        self.legacy.use_inline_navigation()
-        self.mail=AerionMailTab(self,self.legacy)
+        self.legacy=KundenReiseKommunikation(app) if data_source is None else None
+        if self.legacy is not None:self.legacy.use_inline_navigation()
+        self.mail=AerionMailTab(self,self.legacy,data_source=data_source)
         self.stack.addWidget(self.mail)
         self.stack.setCurrentWidget(self.mail)
     def __getattr__(self,name):
@@ -309,15 +331,26 @@ class KommunikationTab(QWidget):
     def show_legacy(self):
         self.mail.select_business("kunden")
     def show_mail(self):
-        self.mail.select_inbox()
+        if self.data_source is None:self.mail.select_inbox()
+        elif self.active() and self.data_source.bound.inbox:self.mail._select_ref({"all":True})
     def refresh(self):
         self.mail.refresh()
-        self.legacy.refresh()
+        if self.legacy is not None:self.legacy.refresh()
     def privacy_changed(self):
         self.app._mail_scope_generation = getattr(self.app, "_mail_scope_generation", 0)+1
         self.mail.privacy_changed()
-        self.legacy.clear_private()
-        if not (getattr(self.app,"_gesperrt",False) or getattr(self.app,"_logged_out",False)):
-            self.refresh()
+        if self.legacy is not None:
+            self.legacy.clear_private()
+            if not (getattr(self.app,"_gesperrt",False) or getattr(self.app,"_logged_out",False)):
+                self.refresh()
     def reiseplanung_anzeigen(self,beleg):
-        return self.mail.reiseplanung_anzeigen(beleg)
+        return self.mail.reiseplanung_anzeigen(beleg) if self.legacy is not None else False
+    def bind(self,client,session):
+        if self.data_source is not None:
+            from ui.aerion_server_binding import bind
+            bind(self.mail,client,session)
+    def active(self):return bool(self.data_source and self.data_source.active())
+    def activate(self):
+        if self.active():self.mail.refresh()
+    def clear_scope(self):
+        if self.data_source is not None:self.mail.privacy_changed()

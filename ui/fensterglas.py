@@ -190,7 +190,12 @@ def _glas_qss(palette, stufe, *, nativ=False, dialog_root=False):
 {shell} QStackedWidget#fensterglasArbeitsflaeche {{
     background-color: {arbeitsflaeche}; }}
 {shell} QWidget[wwsListenSeite="true"] {{ background-color: transparent; }}
-{shell} QFrame#ribbonTopbar, {shell} QFrame#ribbonTabBar {{ background: {titelgrund}; }}
+{shell} QFrame#ribbonTopbar, {shell} QFrame#ribbonTabBar,
+{shell} QFrame#topbar {{ background: {titelgrund}; }}
+{shell} QFrame#sidebar, {shell} QFrame#sbFooter {{ background: {rgba(panel, gruppe)}; }}
+{shell} QWidget#mainCol, {shell} QWidget#navHost, {shell} QWidget#subNavHost,
+{shell} QScrollArea#navScroll, {shell} QScrollArea#navScroll > QWidget,
+{shell} QScrollArea#navScroll QStackedWidget {{ background: transparent; }}
 QMainWindow#fensterglasHauptfenster QStatusBar {{ background: {rgba(fenster, leiste)}; }}
 {shell} QFrame#dashboardWechslerHost, {shell} QFrame#personalPortalTabHost,
 {shell} QFrame#compactCommandRibbon {{ background-color: {rgba(panel, leiste)}; }}
@@ -651,8 +656,9 @@ class FensterGlas(QObject):
         shell = self.fenster.centralWidget()
         if shell is None:
             return
-        for leiste in (shell.topbar, shell.tabbar):
-            leiste.update()  # Ganze Leisten statt nur des neu freigelegten Qt-Streifens.
+        for leiste in (getattr(shell, "topbar", None), getattr(shell, "tabbar", None)):
+            if leiste is not None:
+                leiste.update()  # Ganze Leisten statt nur des neu freigelegten Qt-Streifens.
         self.fenster.update(self.transparenter_kopf())
         if rahmen.active:
             rahmen.caption_neu_zeichnen()
@@ -663,9 +669,10 @@ class FensterGlas(QObject):
         if not (self.aktiv and self._dwm_rahmen and self._dwm_rahmen.active):
             return QRect()
         shell = self.fenster.centralWidget()
-        if shell is None or not hasattr(shell, "tabbar"):
+        leiste = getattr(shell, "tabbar", None) or getattr(shell, "topbar", None)
+        if leiste is None:
             return QRect()
-        ende = shell.tabbar.mapTo(self.fenster, QPoint(0, shell.tabbar.height())).y()
+        ende = leiste.mapTo(self.fenster, QPoint(0, leiste.height())).y()
         return QRect(0, 0, self.fenster.width(), ende)
 
     def arbeitsflaeche_malen(self, pinsel):

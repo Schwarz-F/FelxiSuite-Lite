@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
 from core.optional_dependencies import excel_bibliothek as _excel_bibliothek
 
 from core.storage import load_artikelstamm
-from core.berechnung import compute_tax_breakdown
+from core.berechnung import compute_tax_breakdown,brutto_summe,nachlass_betrag,nachlass_positionen
+from core.dokument_rabatt import anlegen,rabattfaehig,positionsbetrag,synchronisieren,verschieben,auswahl_entfernen,belegrabatt_anlegen,belegrabatte_sync
+from copy import deepcopy
 from core.positionen_bearbeitung import position_aendern
-from ui.positionen_tabellen import fuelle_positionstabelle
+from ui.positionen_tabellen import fuelle_positionstabelle,rabattspalte_einrichten,rabattzelle_aendern
 from ui.sizing import fit_to_screen
 
 COL_NAME, COL_NR, COL_BEM, COL_MENGE, COL_PREIS, COL_MWST, COL_SUMME = \
@@ -85,6 +87,7 @@ class PositionenWidget(QWidget):
         self.table.setHorizontalHeaderLabels(
             ["Artikelname", "Artikelnr", "Bemerkung", "Menge",
              "Einzelpreis", "MwSt %", "Summe"])
+        rabattspalte_einrichten(self.table,7)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
         hdr.setSectionResizeMode(COL_BEM, QHeaderView.Stretch)
@@ -190,48 +193,29 @@ class PositionenWidget(QWidget):
         self.table.editItem(self.table.item(len(self.items) - 1, COL_NAME))
 
     def _rabatt(self):
-        if getattr(self, "_rabatt_offen", False):
-            return
-        self._rabatt_offen = True
+        if getattr(self,"_rabatt_offen",False):return
+        from pos.rabatt_dialog import RabattDialog
+        self._rabatt_offen=True
         try:
-            gesamt = sum(i["menge"] * i["preis"] for i in self.items)
-            if gesamt <= 0:
-                return QMessageBox.information(
-                    self, "Rabatt", "Keine Positionen vorhanden.")
-            text, ok = QInputDialog.getText(
-                self, "Rabatt",
-                "Rabatt eingeben (z. B. '10%' oder '5.00'):")
-            if not ok or not text.strip():
-                return
-            text = text.strip().replace(",", ".")
+            total=brutto_summe(self.items)
+            rows=self._sel_rows();index=rows[0] if len(rows)==1 else None
+            position=None
+            if index is not None and 0<=index<len(self.items) and rabattfaehig(self.items[index]):
+                available=brutto_summe([self.items[index]])
+                if available>0:position=(self.items[index].get("name","Artikel"),available)
+            if total<=0 and position is None:return QMessageBox.information(self,"Rabatt","Keine rabattfähigen Positionen vorhanden.")
+            vorher=deepcopy(self.items)
+            dlg=RabattDialog(total,self,position=position)
+            if dlg.exec()!=QDialog.Accepted or dlg.rabatt is None:return
+            if vorher!=self.items:return QMessageBox.warning(self,"Rabatt","Der Beleg hat sich geändert. Bitte erneut auswählen.")
+            wert,unit=dlg.rabatt
             try:
-                if text.endswith("%"):
-                    prozent = float(text[:-1])
-                    betrag = round(gesamt * prozent / 100, 2)
-                    name = f"Rabatt ({prozent:g}%)"
+                if dlg.positionsrabatt and position is not None:anlegen(self.items,index,wert,unit)
                 else:
-                    betrag = round(float(text), 2)
-                    name = "Rabatt"
-            except ValueError:
-                return QMessageBox.warning(self, "Rabatt",
-                                           "Ungültige Eingabe.")
-            if betrag <= 0 or betrag - gesamt > 0.005:
-                return QMessageBox.warning(self, "Rabatt",
-                                           "Ungültiger Rabattbetrag.")
-            mwst_text, ok = QInputDialog.getItem(
-                self, "Rabatt", "MwSt-Satz des Rabatts:",
-                ["0", "7", "19"], 0, False)
-            if not ok:
-                return
-            self.items.append({"name": name, "artikelnr": "",
-                               "beschreibung": "Preisnachlass",
-                               "menge": 1,
-                               "preis": -min(betrag, gesamt),
-                               "mwst": float(mwst_text),
-                               "aus_lager": False})
-            self._render()
-        finally:
-            self._rabatt_offen = False
+                    belegrabatt_anlegen(self.items,wert,unit)
+                self._render()
+            except ValueError as exc:QMessageBox.warning(self,"Rabatt",str(exc))
+        finally:self._rabatt_offen=False
     # ------------------------------------------------------ Zeilenaktionen
     def _sel_rows(self):
         return sorted({i.row() for i in self.table.selectedIndexes()})
@@ -243,19 +227,21 @@ class PositionenWidget(QWidget):
         r = rows[0]
         if not 0 <= r + delta < len(self.items):
             return
-        self.items[r], self.items[r + delta] = \
-            self.items[r + delta], self.items[r]
+        n=verschieben(self.items,r,delta)
         self._render()
-        self.table.selectRow(r + delta)
+        self.table.selectRow(n)
 
     def _duplizieren(self):
         for r in reversed(self._sel_rows()):
-            self.items.insert(r + 1, dict(self.items[r]))
+            kopie=dict(self.items[r])
+            if kopie.get("doc_rabatt_ziel") or kopie.get("pos_rabatt_ziel") or kopie.get("doc_belegrabatt_id"):continue
+            kopie.pop("doc_position_id",None)
+            kopie.pop("pos_position_id",None)
+            self.items.insert(r + 1,kopie)
         self._render()
 
     def _entfernen(self):
-        for r in reversed(self._sel_rows()):
-            del self.items[r]
+        auswahl_entfernen(self.items,self._sel_rows())
         self._render()
 
     def _alle_leeren(self):
@@ -272,6 +258,13 @@ class PositionenWidget(QWidget):
         zeile, spalte = item.row(), item.column()
         if not 0 <= zeile < len(self.items):
             return
+        if spalte==8:
+            try:rabattzelle_aendern(self.items,zeile,item.text())
+            except ValueError as exc:QMessageBox.warning(self,"Rabatt",str(exc))
+            self._render();return
+        if self.items[zeile].get("doc_rabatt_ziel") or self.items[zeile].get("doc_belegrabatt_id"):
+            self._render()
+            return
         from ui.positions_dates import change_date
         if spalte == 7:
             change_date(self, item, 7)
@@ -286,6 +279,8 @@ class PositionenWidget(QWidget):
 
     # ------------------------------------------------------ Darstellung
     def _render(self):
+        synchronisieren(self.items)
+        belegrabatte_sync(self.items)
         self._updating = True
         try:
             fuelle_positionstabelle(self.table, self.items, mit_artikelnr=True)
@@ -396,11 +391,6 @@ class PositionenEditor(QDialog):
     Arbeitet auf einer KOPIE der übergebenen Positionsliste; bei OK wird
     self.items übernommen (wie bisher).
     """
-
-    def exec(self):
-        from ui.browser_shell import browser_exec
-        embedded = browser_exec(self)
-        return super().exec() if embedded is None else embedded
 
     def __init__(self, items, parent=None):
         super().__init__(parent)

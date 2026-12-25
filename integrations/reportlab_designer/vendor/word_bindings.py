@@ -44,7 +44,7 @@ def _values(context, rec):
     values.update({"empfaenger."+k:v for k,v in kunde.items() if isinstance(v,(str,int,float))})
     rows=[];total=Decimal(0);netto=Decimal(0);taxes={}
     for i,item in enumerate(context.get("positionen",[]),1):
-        qty=money(item.get("menge"));price=money(item.get("preis"));rate=money(item.get("mwst"));gross=qty*price
+        qty=money(item.get("menge"));price=money(item.get("preis"));rate=money(item.get("mwst"));gross=money(item["gesamt"]) if item.get("_rabatt_gebunden") else qty*price
         total+=gross;netto+=gross/(1+rate/100)
         taxes[rate]=taxes.get(rate,Decimal(0))+gross
         try:
@@ -58,7 +58,8 @@ def _values(context, rec):
                      "item.artikelnr":"" if note else item.get("artikelnr","-"),
                      "item.menge":"" if note else f"{qty:g}",
                      "item.preis":"" if note else f"{price:.2f} EUR",
-                     "item.gesamt":"" if note else f"{gross:.2f} EUR",
+                     "item.gesamt":"" if note else (f"{item['belastung_brutto']:.2f} EUR\n-{item['rabatt_abzug']:.2f} EUR" if item.get("_rabatt_gebunden") else f"{gross:.2f} EUR"),
+                     "item.rabatt":"" if note else item.get("rabatt_fmt",""),
                      "item.mwst":"" if note else f"{rate:g}%"})
     values.setdefault("bestellnr_label", "Referenz")
     values.setdefault("preise_anzeigen","1")
@@ -207,11 +208,34 @@ def binde_word_spec(spec, context):
                 children={x["id"]:x for x in node.get("children",[])}
                 source_rows = p.get("data", [])
                 source_heights = table_row_heights(p.get("rowHeights"), len(source_rows))
-                data=[]; newchildren=[]; indexmap={}; heights=[]
+                data=[]; newchildren=[]; indexmap={}; heights=[]; discount_pairs=[]
                 for i,row in enumerate(source_rows):
                     start=len(data)
                     repeats=rows if i in p["wordRepeatRows"] else [None]
                     for repeat_index, item in enumerate(repeats):
+                        # A compact position contains name, quantity/price and an
+                        # optional multi-line description. The deduction must be
+                        # at the same physical baseline as its caption, even if
+                        # the description wraps. Split only the logical item's
+                        # presentation into a borderless continuation row.
+                        discount=None
+                        if item and item.get("item.rabatt") and p.get("wordPositionTable") and p.get("borders")=="none":
+                            amounts=str(item.get("item.gesamt", "")).splitlines()
+                            label="Rabatt: "+str(item["item.rabatt"])
+                            desc=str(item.get("item.beschreibung", ""))
+                            columns={}
+                            for column,source_cell in enumerate(row):
+                                if not isinstance(source_cell,dict):continue
+                                for nid in source_cell.get("nodes",[]):
+                                    candidate=children.get(nid,{})
+                                    raw=candidate.get("props",{}).get("text", "")
+                                    for field in ("beschreibung","gesamt"):
+                                        if candidate.get("type")=="paragraph" and "{{item."+field+"}}" in raw:
+                                            columns[field]=(column,candidate)
+                            if (len(amounts)==2 and amounts[1].startswith("-") and desc.endswith(label)
+                                and set(columns)=={"beschreibung","gesamt"} and columns["beschreibung"][0]!=columns["gesamt"][0]):
+                                discount=(label,amounts[1],columns)
+                                item={**item,"item.beschreibung":desc[:-len(label)].rstrip("\n"),"item.gesamt":amounts[0]}
                         if source_heights is not None:
                             heights.append(source_heights[i])
                         newrow=[]
@@ -226,6 +250,26 @@ def binde_word_spec(spec, context):
                                 mark(node,f"data:{len(data)}:{col}",cell,repeat_index if item is not None else row_index)
                                 newrow.append(text(cell,item) if isinstance(cell,str) else cell)
                         data.append(newrow)
+                        if discount:
+                            label,abzug,columns=discount
+                            main_index=len(data)-1
+                            continuation=["" for _ in row]
+                            for field,value in (("beschreibung",label),("gesamt",abzug)):
+                                col,template=columns[field]
+                                sub=copy.deepcopy(template)
+                                sub["id"]=template["id"]+"_discount_row"+str(repeat_index)
+                                # Preserve the selected column's original font/style;
+                                # use only the explicit rebate label or signed amount.
+                                raw=template["props"].get("text", "")
+                                font=re.match(r"(<font\b[^>]*>).*?</font>\s*$",raw,re.S)
+                                token="{{item.rabatt}}" if field=="beschreibung" else "{{item.gesamt}}"
+                                sub["props"]["text"]=(font[1]+token+"</font>") if font else token
+                                visit([sub],{**item,"item.rabatt":label,"item.gesamt":abzug},repeat_index)
+                                newchildren.append(sub)
+                                continuation[col]={"nodes":[sub["id"]]}
+                            data.append(continuation)
+                            if source_heights is not None:heights.append(None)
+                            discount_pairs.append((main_index,len(data)-1,len(str(item.get("item.beschreibung", "")))<900 and str(item.get("item.beschreibung", "")).count("\n")<12))
                     indexmap[i]=(start,max(start,len(data)-1))
                 p["data"]=data
                 if source_heights is not None:
@@ -234,6 +278,14 @@ def binde_word_spec(spec, context):
                     if isinstance(cmd,list) and len(cmd)>2:
                         if cmd[1][1]>=0: cmd[1][1]=indexmap[cmd[1][1]][0]
                         if cmd[2][1]>=0: cmd[2][1]=indexmap[cmd[2][1]][1]
+                if discount_pairs:
+                    cmds=p.setdefault("commands",[])
+                    for upper,lower,keep_together in discount_pairs:
+                        # No new visible position number, date, charge separator
+                        # or extra vertical cell margin between both halves.
+                        cmds.extend([["BOTTOMPADDING",[0,upper],[-1,upper],0],
+                                     ["TOPPADDING",[0,lower],[-1,lower],0]])
+                        if keep_together:cmds.append(["NOSPLIT",[0,upper],[-1,lower]])
                 node["children"]=newchildren
                 p.pop("wordRepeatRows",None)
                 continue

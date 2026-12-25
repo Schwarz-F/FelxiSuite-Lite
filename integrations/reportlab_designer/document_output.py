@@ -153,6 +153,30 @@ def _girocode_im_layout(spec, qr_data):
     return result
 
 
+def _paypal_im_layout(spec, data):
+    """Separates, verschiebbares Bild mit Beschriftung, ohne Girocode zu ersetzen."""
+    from copy import deepcopy
+    result=deepcopy(spec)
+    story=result.setdefault("story",[])
+    def walk(nodes):
+        for node in nodes:
+            yield node
+            yield from walk(node.get("children") or [])
+    root_nodes=list(walk(story))
+    for nodes in (result.get("decorations") or {}).values():root_nodes.extend(walk(nodes))
+    placed=[n for n in root_nodes if (n.get("props") or {}).get("sortwareImageId")=="zahlung.paypal_qr"]
+    if placed:
+        for node in placed:node["props"]["file"]=data
+        if not data:story[:]=[n for n in story if n.get("id") not in ("paypal_qr_caption","paypal_qr_image")]
+    elif data:
+        index=next((i+1 for i,n in enumerate(story) if any("PayPal" in str(c.get("props",{}).get("text","")) for c in walk([n]))),len(story))
+        story[index:index]=[
+            {"id":"paypal_qr_caption", "type":"paragraph", "props":{"text":"PayPal-Zahlung (QR)"}, "children":[]},
+            {"id":"paypal_qr_image", "type":"image", "props":{"sortwareImageId":"zahlung.paypal_qr","file":data,"width":"28mm","height":"28mm","hAlign":"left"}, "children":[]},
+        ]
+    return result
+
+
 def _leistungsdatum_im_kopf(spec, leistungsinfo):
     """Show an actual invoice service date in the header, above 'Fällig am'.
 
@@ -269,6 +293,8 @@ def dokument_rendern(pdf_path, *, bibliothek, dokumenttyp, unternehmen,
         from .vendor.document_header import beleginfos_in_dokument
         bound = beleginfos_in_dokument(bound, gebunden=True)
     bound = _girocode_im_layout(bound, qr_data)
+    from core.paypal_zahlung import qr_png_data
+    bound = _paypal_im_layout(bound, qr_png_data(record))
     # Der Designer rendert seine originale Vorlage. Das nachgeschaltete
     # Drucklayout reserviert die Anschriftzone ohne Eingriff in die Spec.
     from .vendor.app.spec import load_spec

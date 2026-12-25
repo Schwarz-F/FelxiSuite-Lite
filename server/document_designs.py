@@ -170,16 +170,22 @@ def save_binding(code:str,payload:BindingCommand,request:Request,if_match:str|No
         _record(conn,ctx,op,digest,result)
         return result
 
+def resolve_binding_snapshot(conn,ctx,code):
+    """Use the caller's authorized transaction and return exact immutable versions."""
+    if code not in TYPE_CODES:raise HTTPException(404,"Document type unavailable")
+    row=_binding_rows(conn,ctx).get(code)
+    out={**_scope_dto(ctx),"binding":_binding(row,code,ctx),"template":None,"output":None}
+    if row:
+        for role in ("template","output"):
+            design=_get(conn,ctx,row[role+"_id"],row[role+"_revision"])
+            if not design or design["kind"]!=role:raise HTTPException(409,"Referenced design unavailable")
+            out[role]=_design(design,ctx,True)
+    return out
+
+
 @router.get("/document-type-designs/{code}/resolved")
 def resolved_binding(code:str,request:Request,ctx:AuthContext=Depends(require_context)):
-    if code not in TYPE_CODES:raise HTTPException(404,"Document type unavailable")
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request)
-        row=_binding_rows(conn,ctx).get(code)
-        out={**_scope_dto(ctx),"binding":_binding(row,code,ctx),"template":None,"output":None}
-        if row:
-            for role in ("template","output"):
-                design=_get(conn,ctx,row[role+"_id"],row[role+"_revision"])
-                if not design or design["kind"]!=role:raise HTTPException(409,"Referenced design unavailable")
-                out[role]=_design(design,ctx,True)
+        out=resolve_binding_snapshot(conn,ctx,code)
         return JSONResponse(out,headers={"Cache-Control":"no-store"})

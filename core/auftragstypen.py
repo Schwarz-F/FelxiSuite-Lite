@@ -22,7 +22,8 @@ import json
 from copy import deepcopy
 
 from core import storage as _S
-from core.storage import data_dir
+def data_dir():
+    return _S.data_dir()
 
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".beleg_generator")
 PATH = os.path.join(DATA_DIR, "auftragstypen.json")

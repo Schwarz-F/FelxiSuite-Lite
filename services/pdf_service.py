@@ -403,6 +403,9 @@ class PdfService:
                     os.close(fd);backup=Path(name)
                     shutil.copyfile(dest,backup)
                 with storage.transaction():
+                    if self.app is not None:
+                        from services.aerion_mail import require_reiseantwortkonto
+                        require_reiseantwortkonto(self.app,rec)
                     angebot=reisevertrag.bereitstellen(rec)
                     temp.write_bytes(reisevertrag.angebot_pdf_bytes(angebot))
                     if temp.stat().st_size==0:

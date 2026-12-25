@@ -103,6 +103,7 @@ def platzhalter_hilfe():
          "E-Mail und Telefonnummer des Betriebs"),
         ("{{firma.logo}}", "Firmenlogo an dieser Stelle einfügen"),
         ("{{zahlung.qr}}", "Girocode für eine Überweisung einfügen"),
+        ("{{zahlung.paypal_qr}}", "Separaten PayPal-Zahlungs-QR einfügen"),
         ("{{dokument.bilder}}", "Im Word-Roundtrip eingefügte Bilder"),
         ("{{hotels}} … {{/hotels}}", "Wiederholbarer Hotelblock für beliebig viele Reiseoptionen"),
         ("{{reise.gesamtpreis_anzeige}}", "Reise-Gesamtpreis bzw. bekannter Reisepreis mit Hinweisen auf offene Kosten"),
@@ -457,7 +458,8 @@ def _item_werte(items):
     über {{freitext}} als Absätze (wie im nativen Builder)."""
     out = []
     pos_nr = 0
-    for it in items or []:
+    from core.dokument_rabatt import druckpositionen,belastung_text
+    for it in druckpositionen(items or []):
         if it.get("text") == "Freitext":
             continue
         pos_nr += 1
@@ -482,7 +484,8 @@ def _item_werte(items):
             "item.menge": "" if textzeile else f"{menge:g}",
             "item.einheit": "" if textzeile else str(it.get("einheit") or ""),
             "item.preis": "" if textzeile else f"{preis:.2f} EUR",
-            "item.gesamt": "" if textzeile else f"{menge * preis:.2f} EUR",
+            "item.gesamt": "" if textzeile else belastung_text(it,f"{menge*preis:.2f} EUR"),
+            "item.rabatt": "" if textzeile else str(it.get("rabatt_fmt", "")),
             "item.mwst": "" if textzeile else f"{float(it.get('mwst', 0) or 0):g}%",
         })
     return out
@@ -1356,6 +1359,21 @@ def fuelle_docx(vorlage_pfad, ziel_pfad, rec, company, meta,
     import tempfile
     hotel_bild_dir = tempfile.TemporaryDirectory(prefix="sortware-hotelfotos-")
     try:
+        # PayPal uses the same validated residual-EUR QR as the PDF renderer.
+        # Its temporary image must live through ZIP assembly and be cleaned on
+        # every path, including non-PayPal documents and failed conversion.
+        paypal_xml = ""
+        try:
+            from core.paypal_zahlung import qr_png_data
+            import base64
+            payload=qr_png_data(rec)
+            if payload.startswith("data:image/png;base64,"):
+                paypal_pfad=os.path.join(hotel_bild_dir.name,"paypal-qr.png")
+                with open(paypal_pfad,"wb") as file:
+                    file.write(base64.b64decode(payload.split(",",1)[1],validate=True))
+                paypal_xml=bilder.hinzufuegen(paypal_pfad,max_cm=2.5)
+        except Exception:
+            paypal_xml=""
         with zipfile.ZipFile(vorlage_pfad) as zin:
             namen = zin.namelist()
             root = ET.fromstring(zin.read("word/document.xml"))
@@ -1410,6 +1428,7 @@ def fuelle_docx(vorlage_pfad, ziel_pfad, rec, company, meta,
                 _logo_nach_rechts(root)
             _bildmarker_ersetzen(root, "{{firma.logo}}", logo_xml)
             _bildmarker_ersetzen(root, "{{zahlung.qr}}", qr_xml)
+            _bildmarker_ersetzen(root, "{{zahlung.paypal_qr}}", paypal_xml)
             _bildmarker_ersetzen(root, "{{gutschein.barcode}}", barcode_xml)
             _bildmarker_ersetzen(root, "{{dokument.bilder}}",
                                  "".join(zusatz_bilder_xml))

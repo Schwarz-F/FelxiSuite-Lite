@@ -66,9 +66,10 @@ class DarstellungPanel(QWidget):
     """Vorlagen auswählen oder Farben bearbeiten, ohne jeden Tastendruck neu zu stylen."""
     VORSCHAU_PAUSE_MS = 260
 
-    def __init__(self, app, owner=None):
+    def __init__(self, app, owner=None, *, preference_provider=None):
         super().__init__()
         self.app, self.owner = app, owner
+        self._preference_provider = preference_provider
         self._laedt = False
         self._vorlage = ""
         self._vorschau_timer = QTimer(self)
@@ -77,6 +78,35 @@ class DarstellungPanel(QWidget):
         self._vorschau_timer.timeout.connect(self._live_anwenden)
         self._baue_ui()
         self._gespeicherten_stand_laden(anwenden=False)
+
+    def reload_preferences(self):
+        """Nach An-/Abmeldung und Mandantenwechsel: keine alte Vorschau behalten."""
+        self._vorschau_timer.stop()
+        self._meld()
+        self._gespeicherten_stand_laden()
+
+    def _scope_token(self):
+        p = self._preference_provider
+        return p.scope_token if p is not None else None
+
+    def _scope_unchanged(self, token):
+        p = self._preference_provider
+        return p is None or (p.active and p.scope_token is token)
+
+    def _lade_einstellungen(self):
+        p = self._preference_provider
+        if p is not None:
+            return p.load()
+        from settings import load_settings
+        return load_settings(include_secrets=False)
+
+    def _eigene_themes(self):
+        p = self._preference_provider
+        return p.list_themes() if p is not None else liste_themes()
+
+    def _theme_laden(self, name):
+        p = self._preference_provider
+        return p.load_theme(name) if p is not None else theme_laden(name)
 
     def _baue_ui(self):
         outer = QVBoxLayout(self)
@@ -253,7 +283,7 @@ class DarstellungPanel(QWidget):
             self._laedt = False
 
     def _vorschau_planen(self, *_):
-        if not self._laedt:
+        if not self._laedt and self._scope_unchanged(self._scope_token()):
             self._vorschau_timer.start()
 
     @staticmethod
@@ -273,6 +303,14 @@ class DarstellungPanel(QWidget):
 
     def _live_anwenden(self):
         self._vorschau_timer.stop()
+        p = self._preference_provider
+        if p is not None and not p.active:
+            # Der Anmeldebildschirm erhält die Standardpalette zurück, niemals
+            # die auslaufende Vorschau des alten Server-Arbeitsplatzes.
+            app = QApplication.instance()
+            if app is not None:
+                theme_anwenden(app)
+            return False
         t = self.aktuelles_theme()
         fehler = self._validieren(t)
         self._meld(fehler)
@@ -296,7 +334,7 @@ class DarstellungPanel(QWidget):
     def _themes_auffrischen(self, auswahl=None):
         self.lst_themes.clear()
         for quelle, items in (("vorlage", ((k, name) for k, (name, _) in VORLAGEN.items())),
-                              ("eigen", ((name, name) for name, _ in liste_themes()))):
+                              ("eigen", ((name, name) for name, _ in self._eigene_themes()))):
             for kennung, titel in items:
                 item = QListWidgetItem(titel)
                 item.setData(Qt.UserRole, (quelle, kennung))
@@ -307,15 +345,14 @@ class DarstellungPanel(QWidget):
         self._listenaktionen()
 
     def _gespeicherten_stand_laden(self, _checked=False, *, anwenden=True):
-        from settings import load_settings
-
-        einstellungen = load_settings(include_secrets=False)
+        einstellungen = self._lade_einstellungen()
         self._gespeicherter_fenstereffekt, self._gespeicherte_glasstufe = glas_einstellungen(einstellungen)
         self.fenstereffekt.setCurrentIndex(
             self.fenstereffekt.findData(self._gespeicherter_fenstereffekt))
         self.glasinhalt.setCurrentIndex(self.glasinhalt.findData(self._gespeicherte_glasstufe))
         self._fenstereffekt_status()
-        t = theme_aus_einstellungen(einstellungen)
+        p = self._preference_provider
+        t = p.active_theme() if p is not None else theme_aus_einstellungen(einstellungen)
         name = einstellungen.get("theme_aktiv") or ""
         if name and t:
             self._werte_in_ui(t)
@@ -330,6 +367,15 @@ class DarstellungPanel(QWidget):
             self._live_anwenden()
 
     def _fenstereffekt_status(self, *_):
+        if self._preference_provider is not None and not (self._preference_provider.active and getattr(self.app,"server_glass_supported",False)):
+            # Native HWND-/Cocoa-Lebenszyklusfreigabe bleibt lokal. Die
+            # regulären Theme-Deckkraftregler darunter funktionieren weiter.
+            self.fenstereffekt.setEnabled(False)
+            self.glasinhalt.setEnabled(False)
+            self.b_fenstereffekt.setEnabled(False)
+            self.fenstereffekt_status.setText("Native Fenstereffekte sind im Server-Arbeitsplatz noch nicht verfügbar.")
+            return
+        self.fenstereffekt.setEnabled(True)
         modus = fensterglas_modus(self.fenstereffekt.currentData())
         gespeichert = getattr(self, "_gespeicherter_fenstereffekt", "aus")
         stufe = fensterglas_stufe(self.glasinhalt.currentData())
@@ -353,20 +399,29 @@ class DarstellungPanel(QWidget):
                         "Nativer Effekt nicht aktiv. Die Oberfläche bleibt deckend.")
             else:
                 text = "Native Fensterunschärfe mit gestuften Inhaltsflächen. Systemvorgaben werden berücksichtigt."
+        if self._preference_provider is not None:
+            text=text.replace("beim nächsten Start", "bei der nächsten Anmeldung bzw. beim Firmenwechsel")
+            self.fenstereffekt.setToolTip("Natives Windows-Glas; Moduswechsel bei erneuter Anmeldung oder Firmenwechsel.")
         self.fenstereffekt_status.setText(text)
 
     def _fenstereffekt_speichern(self, _checked=False):
-        from settings import load_settings, save_settings
+        p=self._preference_provider
+        if p is not None and not (p.active and getattr(self.app,"server_glass_supported",False)):
+            return
         modus = fensterglas_modus(self.fenstereffekt.currentData())
         if modus != "aus" and not unterstuetzt(modus):
             return
         try:
-            s = load_settings(include_secrets=False)
             stufe = fensterglas_stufe(self.glasinhalt.currentData())
             modus_key, stufe_key = fensterglas_schluessel()
-            s[modus_key] = modus
-            s[stufe_key] = stufe
-            save_settings(s)
+            if p is not None:
+                p.persist_glass(modus,stufe)
+            else:
+                from settings import load_settings, save_settings
+                s = load_settings(include_secrets=False)
+                s[modus_key] = modus
+                s[stufe_key] = stufe
+                save_settings(s)
         except (OSError, ValueError, RuntimeError) as exc:
             self._meld(f"Fenstereffekt nicht gespeichert: {exc}")
             return
@@ -384,7 +439,7 @@ class DarstellungPanel(QWidget):
         if not auswahl:
             return
         quelle, kennung = auswahl
-        t = theme_vorlage(kennung) if quelle == "vorlage" else theme_laden(kennung)
+        t = theme_vorlage(kennung) if quelle == "vorlage" else self._theme_laden(kennung)
         if t:
             self._werte_in_ui(t, kennung if quelle == "vorlage" else "")
             self._live_anwenden()
@@ -397,27 +452,38 @@ class DarstellungPanel(QWidget):
         return name.strip() if ok else ""
 
     def _theme_schreiben(self, t, name, *, ueberschreiben=False):
-        from core import database
-        from core.theme import theme_pfad
-
+        p = self._preference_provider
+        token = self._scope_token()
         fehler = self._validieren(t)
         if fehler:
             self._meld(fehler)
             return False
-        if not ueberschreiben and database.json_exists(theme_pfad(name)):
+        if p is None:
+            from core import database
+            from core.theme import theme_pfad
+            vorhanden = database.json_exists(theme_pfad(name))
+        else:
+            vorhanden = p.load_theme(name) is not None
+        if not ueberschreiben and vorhanden:
             if QMessageBox.question(self, "Theme überschreiben", f"„{name}“ ersetzen?",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return False
+        if not self._scope_unchanged(token):
+            return False
         try:
-            theme_speichern({**t, "name": name})
+            if p is not None:
+                p.save_theme({**t, "name": name})
+            else:
+                theme_speichern({**t, "name": name})
         except (OSError, ValueError, RuntimeError) as exc:
             self._meld(f"Theme nicht gespeichert: {exc}")
             return False
         return True
 
     def _theme_speichern_unter(self):
+        token = self._scope_token()
         name = self._theme_name_erfragen(self.e_name.text().strip() or "Mein Theme")
-        if name and self._theme_schreiben(self.aktuelles_theme(), name):
+        if name and self._scope_unchanged(token) and self._theme_schreiben(self.aktuelles_theme(), name):
             self._vorlage = ""
             self.e_name.setText(name)
             self._themes_auffrischen(("eigen", name))
@@ -435,6 +501,10 @@ class DarstellungPanel(QWidget):
                 self._meld(f"„{name}“ gespeichert.")
 
     def _persistieren(self, name, kennung):
+        p = self._preference_provider
+        if p is not None:
+            p.persist_selection(name, kennung)
+            return
         from settings import load_settings, save_settings
 
         s = load_settings(include_secrets=False)
@@ -445,6 +515,9 @@ class DarstellungPanel(QWidget):
             self.owner.settings.update(theme_aktiv=name, theme_vorlage=kennung)
 
     def _speichern_aktivieren(self):
+        token = self._scope_token()
+        if not self._scope_unchanged(token):
+            return
         t = self.aktuelles_theme()
         fehler = self._validieren(t)
         if fehler:
@@ -455,9 +528,9 @@ class DarstellungPanel(QWidget):
         if not vorlage:
             if not name or (self._vorlage and name == theme_vorlage(self._vorlage)["name"]):
                 name = self._theme_name_erfragen(f"{name} (eigen)" if name else "Mein Theme")
-            if not name:
+            if not name or not self._scope_unchanged(token):
                 return
-            alt = theme_laden(name)
+            alt = self._theme_laden(name)
             if alt != {**t, "name": name} and not self._theme_schreiben(
                     t, name, ueberschreiben=bool(alt and self._auswahl() == ("eigen", name))):
                 return
@@ -477,16 +550,21 @@ class DarstellungPanel(QWidget):
         if not auswahl or auswahl[0] != "eigen":
             return
         name = auswahl[1]
+        token = self._scope_token()
         if QMessageBox.question(self, "Theme löschen", f"„{name}“ wirklich löschen?",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        from settings import load_settings
-
+        if not self._scope_unchanged(token):
+            return
+        p = self._preference_provider
         try:
-            aktiv = load_settings(include_secrets=False).get("theme_aktiv") == name
-            if aktiv:
-                self._persistieren("", "standard")
-            theme_loeschen(name)
+            aktiv = self._lade_einstellungen().get("theme_aktiv") == name
+            if p is not None:
+                p.delete_theme(name)
+            else:
+                if aktiv:
+                    self._persistieren("", "standard")
+                theme_loeschen(name)
         except (OSError, ValueError, RuntimeError) as exc:
             self._meld(f"Theme konnte nicht gelöscht werden: {exc}")
             return
@@ -497,17 +575,25 @@ class DarstellungPanel(QWidget):
         self._meld(f"„{name}“ gelöscht.")
 
     def _theme_importieren(self):
+        token = self._scope_token()
         pfad, _ = QFileDialog.getOpenFileName(self, "Theme importieren", "", "Theme-Dateien (*.json)")
-        if not pfad:
+        if not pfad or not self._scope_unchanged(token):
             return
+        p = self._preference_provider
+        def importieren(*, overwrite):
+            if p is not None:
+                return p.import_theme(pfad, overwrite=overwrite)
+            return theme_importieren(pfad, ueberschreiben=overwrite)
         try:
             try:
-                name, t = theme_importieren(pfad, ueberschreiben=False)
+                name, t = importieren(overwrite=False)
             except FileExistsError as exc:
                 if QMessageBox.question(self, "Theme überschreiben", f"„{exc}“ ersetzen?",
                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     return
-                name, t = theme_importieren(pfad)
+                if not self._scope_unchanged(token):
+                    return
+                name, t = importieren(overwrite=True)
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
             self._meld(f"Import fehlgeschlagen: {exc}")
             return
@@ -517,6 +603,7 @@ class DarstellungPanel(QWidget):
         self._meld(f"„{name}“ importiert, noch nicht aktiviert.")
 
     def _theme_exportieren(self):
+        token = self._scope_token()
         t = self.aktuelles_theme()
         fehler = self._validieren(t)
         if fehler:
@@ -524,7 +611,7 @@ class DarstellungPanel(QWidget):
             return
         pfad, _ = QFileDialog.getSaveFileName(
             self, "Theme exportieren", f"theme_{t['name'] or 'standard'}.json", "Theme-Dateien (*.json)")
-        if not pfad:
+        if not pfad or not self._scope_unchanged(token):
             return
         try:
             theme_exportieren(t, pfad)

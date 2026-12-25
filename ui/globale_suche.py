@@ -8,12 +8,11 @@ from PySide6.QtWidgets import (
     QDialog, QLabel, QMessageBox, QPushButton, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout,
 )
-from core import storage
-from core.record_operations import sammlungsseite
 from ui.sizing import fit_to_screen, editable_columns
 
 
 def _sammlung(path, section):
+    from core.record_operations import sammlungsseite
     position = -1
     while seite := sammlungsseite(path, section, position):
         for position, record in seite:
@@ -26,6 +25,7 @@ def _suchtext(*werte):
 
 def _suchtreffer(records, query):
     """Ein Schritt pro Datensatz, auch bei einer Suche ohne Treffer."""
+    from core import storage
     for rec in records:
         empf = rec.get("empfaenger") or {}
         positionen = " ".join(str(item.get("name") or "") for item in rec.get("items") or []
@@ -72,11 +72,13 @@ def _suchtreffer(records, query):
 
 
 class GlobaleSucheMixin:
-    def _globale_suche(self, query):
+    def _globale_suche(self, query, *, server_snapshot=None, register=None):
         """Öffnet die Suche über Belege, Kunden, Artikel und Personal."""
         if not query:
             return
-        schritte = _suchtreffer(tuple(self.belege_records), query.lower())
+        schritte = (iter(server_snapshot.hits) if server_snapshot is not None
+                    else _suchtreffer(tuple(self.belege_records), query.lower()))
+        deferred = []
         treffer = []
         seitengroesse = 100
         sichtlimit = seitengroesse
@@ -129,7 +131,10 @@ class GlobaleSucheMixin:
             elif treffer:
                 status.setText(f"{sichtbar} von {len(treffer)} Treffern")
             else:
-                status.setText("Keine Treffer in Belegen, Kunden, Artikeln oder Personal.")
+                status.setText("Keine Treffer in den freigegebenen zentralen Bereichen."
+                               if server_snapshot is not None else "Keine Treffer in Belegen, Kunden, Artikeln oder Personal.")
+            if server_snapshot is not None and not sucht and server_snapshot.limited:
+                status.setText(status.text()+" · Suchumfang begrenzt")
 
         def weitersuchen():
             nonlocal sucht, fehler
@@ -160,6 +165,8 @@ class GlobaleSucheMixin:
             """Rechtsklick/Manuell: zum Treffer im jeweiligen Programmteil."""
             bereich = item.text(0)
             data = item.data(0, Qt.UserRole)
+            if server_snapshot is not None:
+                deferred.append(("navigate",data));dlg.accept();return
             if bereich == "Beleg":
                 self.tabs.setCurrentWidget(self.uebersicht_tab)
                 self.uebersicht_tab.refresh()
@@ -179,6 +186,8 @@ class GlobaleSucheMixin:
             """Doppelklick: Objekt direkt in einem neuen Fenster öffnen."""
             bereich = item.text(0)
             data = item.data(0, Qt.UserRole)
+            if server_snapshot is not None:
+                deferred.append(("preview",data));dlg.accept();return
             if bereich == "Beleg":
                 rec = next((r for r in self.belege_records
                             if r.get("id") == data.get("id")), None)
@@ -213,7 +222,7 @@ class GlobaleSucheMixin:
             act_s = menu.addAction(f"In {ziel} anzeigen"
                                    if ziel else "Anzeigen")
             act_w = (menu.addAction("In Word \u00f6ffnen")
-                     if bereich == "Beleg" else None)
+                     if bereich == "Beleg" and server_snapshot is None else None)
             act = menu.exec(tree.viewport().mapToGlobal(pos))
             if act is act_v:
                 _vorschau(item)
@@ -245,11 +254,15 @@ class GlobaleSucheMixin:
         b.clicked.connect(dlg.reject)
         v.addWidget(b, alignment=Qt.AlignRight)
         dlg.finished.connect(timer.stop)
+        if server_snapshot is not None:
+            hint.setText(hint.text()+" · Zentral: "+", ".join(server_snapshot.areas))
+        if register is not None:register(dlg,tree)
         timer.start()
         dlg.exec()
+        return deferred[0] if deferred else None
 
     # ------------------------------------------------------------ Suchvorschau
-    def _kunde_vorschau(self, kunde, parent=None):
+    def _kunde_vorschau(self, kunde, parent=None, *, server_projection=False, register=None):
         """Kunde als Vorschau-Fenster (Details, ohne Bearbeiten)."""
         k = kunde or {}
         dlg = QDialog(self)
@@ -267,8 +280,8 @@ class GlobaleSucheMixin:
                   ("E-Mail", k.get("email", "")),
                   ("Telefon", k.get("telefon", "")),
                   ("USt-IdNr.", k.get("ustid", "")),
-                  ("Kauf auf Rechnung", "ja" if k.get("kauf_auf_rechnung")
-                   else "nein")]
+                  ("Kauf auf Rechnung", "Nicht verfügbar" if server_projection and "kauf_auf_rechnung" not in k
+                   else ("ja" if k.get("kauf_auf_rechnung") else "nein"))]
         for zeile in k.get("adresse_zeilen", []) or [
                 "\n".join([k.get("strasse", ""),
                            f"{k.get('plz', '')} {k.get('ort', '')}"]).strip()]:
@@ -280,9 +293,10 @@ class GlobaleSucheMixin:
         b = QPushButton("Schließen")
         b.clicked.connect(dlg.accept)
         v.addWidget(b, alignment=Qt.AlignRight)
+        if register is not None:register(dlg,tree)
         dlg.exec()
 
-    def _artikel_vorschau(self, artikel, parent=None):
+    def _artikel_vorschau(self, artikel, parent=None, *, server_projection=False, register=None):
         """Artikel als Vorschau-Fenster."""
         a = artikel or {}
         dlg = QDialog(self)
@@ -294,20 +308,24 @@ class GlobaleSucheMixin:
         tree.setHeaderLabels(["Feld", "Wert"])
         editable_columns(tree)
         bestand = a.get("bestand")
+        def price(field, suffix, digits, fallback):
+            return ("Nicht verfügbar" if server_projection and field not in a
+                    else f"{a.get(field,fallback):.{digits}f}{suffix}")
         for feld, wert in [
                 ("Name", a.get("name", "")),
                 ("Beschreibung", a.get("beschreibung", "")),
-                ("EK-Preis", f"{a.get('ek_preis', 0):.2f} EUR"),
-                ("VK-Preis", f"{a.get('vk_preis', 0):.2f} EUR"),
-                ("MwSt", f"{a.get('mwst', 19):.0f}%"),
-                ("Bestand", "∞" if bestand is None
-                 else f"{bestand:g}")]:
+                ("EK-Preis", price("ek_preis"," EUR",2,0)),
+                ("VK-Preis", price("vk_preis"," EUR",2,0)),
+                ("MwSt", price("mwst","%",0,19)),
+                ("Bestand", "Nicht verfügbar" if server_projection and bestand is None else ("∞" if bestand is None
+                 else f"{bestand:g}"))]:
             if str(wert or "").strip():
                 tree.addTopLevelItem(QTreeWidgetItem([feld, str(wert)]))
         v.addWidget(tree, 1)
         b = QPushButton("Schließen")
         b.clicked.connect(dlg.accept)
         v.addWidget(b, alignment=Qt.AlignRight)
+        if register is not None:register(dlg,tree)
         dlg.exec()
 
     def _mitarbeiter_vorschau(self, m, parent=None):

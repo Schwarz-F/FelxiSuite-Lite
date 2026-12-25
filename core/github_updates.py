@@ -13,20 +13,24 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'Schwarz-F/FelxiSuite-Lite'
 API = 'https://api.github.com/repos/' + REPO
-VERSION = '0.3.2'
+VERSION = '0.3.3'
 DIRS = set('application assets bon compatibility core documents domain integrations pdfs pos repositories services tabs ui wws server'.split())
 # Fixed entry points and platform artifacts, never arbitrary executable or data files.
 RELEASE_TOOLS = frozenset({
     'tools/install_signed_update.py','tools/build_aerion_engine.py','tools/server_pilot_demo.py',
+    'tools/build_server_mail_engine.py',
     'tools/server_domain_coverage.py','tools/server_inventory.py','tools/release_preflight.py',
     'tools/start_macos.command','tools/check_macos.py','tools/macos_smoke.py','tools/macos_glass_smoke.py',
     'scripts/migrate-local-to-server.bat','scripts/migrate-local-to-server.ps1',
     'scripts/server-devtest.ps1','scripts/server-devtest-backup.py','scripts/server-pilot-demo.ps1',
-    'scripts/server-pilot-client.ps1','server/Dockerfile','server/.dockerignore',
+    'scripts/server-pilot-client.ps1','server/Dockerfile','server/.dockerignore','server/Dockerfile.dockerignore',
     'integrations/aerion_engine/go.mod','integrations/aerion_engine/go.sum',
     'integrations/aerion_engine/LICENSE','integrations/aerion_engine/sortware-mail.exe',
     'integrations/aerion_engine/sortware-mail-darwin-arm64',
     'integrations/aerion_engine/sortware-mail-darwin-amd64',
+    'integrations/aerion_engine/sortware-server-mail.exe',
+    'integrations/aerion_engine/sortware-server-mail-linux-amd64',
+    'integrations/aerion_engine/sortware-server-mail-linux-arm64',
 })
 
 TEXTFORMATE = {'.py', '.md', '.txt', '.json', '.xml', '.svg', '.html', '.css',
@@ -142,6 +146,28 @@ def _pflichtdateien_pruefen(candidates):
     server = ROOT / "server"
     if (server / "app.py").is_file():
         required.update({"server/schema.sql", "server/Dockerfile", "server/.dockerignore"})
+        if (server / "payment_terms.py").is_file():
+            required.update({"server/payment_terms.sql", "core/payment_terms.py", "core/__init__.py"})
+        if (server / "design_render_process.py").is_file():
+            required.update({"server/Dockerfile.dockerignore", "server/requirements.txt",
+                "server/design_render.py", "server/design_render_process.py", "server/design_render_worker.py"})
+            required.update({
+                'integrations/__init__.py',
+                'integrations/reportlab_designer/__init__.py',
+                'integrations/reportlab_designer/vendor/__init__.py',
+                'integrations/reportlab_designer/vendor/sortware_bindings.py',
+                'integrations/reportlab_designer/vendor/document_header.py',
+                'integrations/reportlab_designer/vendor/output_formats.py',
+                'integrations/reportlab_designer/vendor/sortware_library.py',
+                'integrations/reportlab_designer/vendor/din_brief.py',
+                'integrations/reportlab_designer/vendor/app/__init__.py',
+                'integrations/reportlab_designer/vendor/app/render.py',
+                'integrations/reportlab_designer/vendor/app/spec.py',
+                'integrations/reportlab_designer/vendor/app/registry.py',
+                'integrations/reportlab_designer/vendor/app/signature_block.py',
+                'documents/__init__.py',
+                'documents/din_brief.py',
+            })
         required.update(p.relative_to(ROOT).as_posix() for p in server.glob("*.sql") if p.is_file())
     aerion = ROOT / "integrations" / "aerion_engine"
     if (aerion / "cmd" / "sortware-mail" / "main.go").is_file():
@@ -154,6 +180,11 @@ def _pflichtdateien_pruefen(candidates):
         })
         required.update(p.relative_to(ROOT).as_posix() for p in aerion.rglob("*.go")
                         if p.is_file() and not p.name.endswith("_test.go"))
+    if (aerion / "cmd" / "sortware-server-mail" / "main.go").is_file():
+        required.update({"tools/build_server_mail_engine.py",
+                         "integrations/aerion_engine/sortware-server-mail.exe",
+                         "integrations/aerion_engine/sortware-server-mail-linux-amd64",
+                         "integrations/aerion_engine/sortware-server-mail-linux-arm64"})
     missing = sorted(required - names)
     if missing:
         raise ValueError("Release unvollständig – folgende erforderliche Laufzeitdateien fehlen "
@@ -178,7 +209,7 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
                 rel = p.relative_to(ROOT).as_posix()
                 progress('Paket erstellen', i, len(candidates), rel)
                 daten = p.read_bytes()
-                if p.suffix.lower() in TEXTFORMATE or p.name in {'Dockerfile','LICENSE','.dockerignore'}:
+                if p.suffix.lower() in TEXTFORMATE or p.name in {'Dockerfile','LICENSE','.dockerignore','Dockerfile.dockerignore'}:
                     inhalt = daten.decode('utf-8-sig')
                     if rel == 'README.md':
                         inhalt = render(inhalt, tag)

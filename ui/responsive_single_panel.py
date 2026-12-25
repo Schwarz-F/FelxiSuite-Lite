@@ -97,13 +97,6 @@ class ResponsiveSinglePanel:
         else:
             dlg.layout().addWidget(self.detail, 1)
         self.detail.show()
-        shell = getattr(self.splitter.window(), 'tabs', None)
-        if getattr(shell, 'is_browser', False):
-            shell.exec_dialog(dlg)
-            # If the shell declines to open a tab, reattach the pane too.
-            if self.dialog is dlg:
-                dlg.reject()
-            return
         dlg.show()
 
     def restore_inline(self):

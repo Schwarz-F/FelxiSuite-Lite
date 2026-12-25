@@ -56,6 +56,13 @@ def create_app(config=None):
     cfg=config if config is not None else Config.from_env()
     app=FastAPI(title="Sortware Server (Pilot)",version="1",docs_url=None,redoc_url=None)
     app.state.db=Database(cfg)
+    from .mail_providers import ProviderRegistry
+    app.state.mail_providers=ProviderRegistry(cfg.mail_providers_json)
+    if cfg.central_inbox_pilot:
+        from .central_inbox import InboxCache
+        app.state.imap_providers=ProviderRegistry(cfg.imap_providers_json,allow_seen=cfg.central_inbox_seen_pilot)
+        app.state.central_inbox_seen=cfg.central_inbox_seen_pilot
+        app.state.inbox_cache=InboxCache()
     app.add_middleware(BodyLimit)
 
     @app.middleware("http")
@@ -95,8 +102,11 @@ def create_app(config=None):
 
     @app.get("/api/v1/capabilities")
     def capability():
-        return {"api_version":1,"auth_modes":["password"],"server_mode":"pilot",
-                "features":["companies","scoped_sessions","resource_revision","customer_auto_number","supplier_auto_number","company_profile_revision","company_users_read","dashboard_summary","order_drafts","order_draft_preview","draft_attachments"]+(["inventory_pilot"] if cfg.inventory_pilot else [])+(["internal_order_confirmation","confirmed_order_preview","confirmed_order_attachments"] if cfg.internal_order_pilot else [])+["order_line_kind"]+(["followup_drafts","followup_draft_preview","followup_draft_edit"] if cfg.followup_draft_pilot else [])+(["document_design_registry"] if cfg.document_design_pilot else []),"oidc_enabled":False,"public_internet":False,"private_tls_pilot":True}
+        response={"api_version":1,"auth_modes":["password"],"server_mode":"pilot",
+                "features":["companies","scoped_sessions","resource_revision","customer_auto_number","supplier_auto_number","company_profile_revision","company_users_read","payment_terms_revision","dashboard_summary","dashboard_recent","order_drafts","order_draft_preview","draft_attachments"]+(["inventory_pilot","inventory_journal","inventory_reports"] if cfg.inventory_pilot else [])+(["internal_order_confirmation","confirmed_order_preview","confirmed_order_attachments"] if cfg.internal_order_pilot else [])+["order_line_kind","administration"]+(["followup_drafts","followup_draft_preview","followup_draft_edit"] if cfg.followup_draft_pilot else [])+(["document_design_registry"] if cfg.document_design_pilot else [])+(["followup_issuance_preflight","followup_server_render"] if cfg.document_design_pilot and cfg.followup_draft_pilot else [])+(["followup_confirmation_archive","confirmation_archive_mail_draft","central_sender_accounts","central_smtp_probe"] if cfg.confirmation_archive_pilot else [])+(["confirmation_archive_mail_send"] if cfg.confirmation_mail_send_pilot else [])+(["central_mail_inbox"] if cfg.central_inbox_pilot else []),"oidc_enabled":False,"public_internet":False,"private_tls_pilot":True}
+
+        if cfg.central_inbox_seen_pilot:response["features"].append("central_mail_inbox_seen")
+        return response
 
     @app.get("/api/v1/companies", response_model=list[auth.MembershipView])
     def companies(request:Request,credentials=Depends(auth.bearer)):
@@ -116,6 +126,22 @@ def create_app(config=None):
     if cfg.document_design_pilot:
         from .document_designs import router as design_router
         app.include_router(design_router)
+    if cfg.document_design_pilot and cfg.followup_draft_pilot:
+        from .followup_preflight import router as preflight_router
+        app.include_router(preflight_router)
+    if cfg.confirmation_archive_pilot:
+        from .confirmation_archive_api import router as confirmation_archive_router
+        app.include_router(confirmation_archive_router)
+        from .confirmation_mail_drafts import router as confirmation_mail_router
+        app.include_router(confirmation_mail_router)
+        from .sender_accounts import router as sender_accounts_router
+        app.include_router(sender_accounts_router)
+    if cfg.confirmation_mail_send_pilot:
+        from .confirmation_mail_dispatch import router as dispatch_router
+        app.include_router(dispatch_router)
+    if cfg.central_inbox_pilot:
+        from .central_inbox import router as inbox_router
+        app.include_router(inbox_router)
     from .attachments import router as attachments_router
     app.include_router(attachments_router)
     if cfg.inventory_pilot:
@@ -123,8 +149,12 @@ def create_app(config=None):
         app.include_router(inventory_router)
     from .company_profiles import router as company_profiles_router
     app.include_router(company_profiles_router)
+    from .payment_terms import router as payment_terms_router
+    app.include_router(payment_terms_router)
     from .dashboard import router as dashboard_router
     app.include_router(dashboard_router)
+    from .administration import router as administration_router
+    app.include_router(administration_router)
     from .resources import router as resources_router
     app.include_router(resources_router)
     return app

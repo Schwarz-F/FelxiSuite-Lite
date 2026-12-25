@@ -1,9 +1,9 @@
 """Kompakter Login im Sortware-Stil mit Datenquellen-Auswahl."""
 import os
 import sys
-from datetime import date, datetime
+from datetime import date
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QSize, Qt, QTimer
 from PySide6.QtGui import (QColor, QIcon, QPainter, QPainterPath, QPen,
                            QPixmap)
 from PySide6.QtWidgets import (QInputDialog, QApplication, QDialog, QFrame, QHBoxLayout,
@@ -224,25 +224,6 @@ def set_health_status(label, error=None, *, pending=False):
     label.setText(message)
     label.setStyleSheet(f"QLabel {{color: {color};}}")
 
-class _HealthSignals(QObject):
-    done=Signal(object)
-
-class _HealthTask(QRunnable):
-    """Speicherfreier, anonymer GET /health + /capabilities für lokalen Login."""
-    def __init__(self,url):
-        super().__init__()
-        self.url=url;self.signals=_HealthSignals()
-
-    def run(self):
-        try:
-            from services.server_client import ServerClient
-            ServerClient(self.url).health()
-        except Exception as error:
-            self.signals.done.emit(error)
-        else:
-            self.signals.done.emit(None)
-
-
 class LoginDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -297,28 +278,9 @@ class LoginDialog(QDialog):
             lay.addWidget(notice)
             lay.addSpacing(8)
 
-        # Nur die gespeicherte Serveradresse prüfen; lokale Zugangsdaten
-        # und lokale Daten werden weder gelesen noch übertragen.
-        from core.startprofil import gespeicherter_server
-        self._server_url=gespeicherter_server()
-        self._health_task=None;self._last_health=None
-        self._health_timer=QTimer(self);self._health_timer.setInterval(15000)
-        self._health_timer.timeout.connect(self._server_check)
-        if self._server_url:
-            row=QHBoxLayout()
-            self.server_status=QLabel();self.server_status.setObjectName("fieldLabel")
-            self.server_status.setAccessibleName("Server-Erreichbarkeit")
-            self.server_status.setWordWrap(True);row.addWidget(self.server_status,1)
-            self.server_test=QPushButton("Prüfen");self.server_test.setObjectName("loginSecondary")
-            self.server_test.setAutoDefault(False);self.server_test.clicked.connect(self._server_check)
-            row.addWidget(self.server_test);lay.addLayout(row)
-            self.server_sync=QLabel("Lokaler Modus – keine Synchronisation")
-            self.server_sync.setObjectName("loginSubtitle");self.server_sync.setWordWrap(True)
-            lay.addWidget(self.server_sync)
-            self.server_last_check=QLabel("Letzte erfolgreiche Prüfung: noch nicht bestätigt")
-            self.server_last_check.setObjectName("loginSubtitle")
-            self.server_last_check.setWordWrap(True);lay.addWidget(self.server_last_check);lay.addSpacing(8)
-            set_health_status(self.server_status,pending=True)
+        # Dieser Dialog ist ausschließlich die lokale Anmeldung. Eine zuvor
+        # gespeicherte Serveradresse bleibt in der Datenquellenauswahl erhalten,
+        # löst aber hier weder Statusanzeigen noch Netzwerkzugriffe aus.
 
         # ---- Eingaben mit konsistenten, lesbaren Beschriftungen ----
         lbl_user = QLabel("Benutzername")
@@ -400,25 +362,11 @@ class LoginDialog(QDialog):
         self._caps_sync()
         # Inhalt bestimmt die Dialoghöhe. Die Ersteinrichtung erhält
         # automatisch Platz für den Sicherheitshinweis, ohne Leerraum im Alltag.
+        self.ensurePolished()
         outer.activate()
-        fit_to_screen(self, 480, self.sizeHint().height() + 8,
-                      min_w=400, min_h=360)
-
-    def _server_check(self):
-        if not self.isVisible() or not self._server_url or self._health_task is not None:return
-        set_health_status(self.server_status,pending=True)
-        self.server_test.setEnabled(False)
-        task=_HealthTask(self._server_url);self._health_task=task
-        task.signals.done.connect(self._server_check_done,Qt.QueuedConnection)
-        QThreadPool.globalInstance().start(task)
-
-    def _server_check_done(self,error):
-        self._health_task=None
-        set_health_status(self.server_status,error)
-        if error is None:self._last_health=datetime.now()
-        stamp=self._last_health.strftime("%H:%M:%S") if self._last_health else "noch nicht bestätigt"
-        self.server_last_check.setText(f"Letzte erfolgreiche Prüfung: {stamp}")
-        self.server_test.setEnabled(True)
+        # Word-wrapped first-run messages depend on the actual dialog width.
+        height = max(self.sizeHint().height(), outer.heightForWidth(480)) + 8
+        fit_to_screen(self, 480, height, min_w=400, min_h=360)
 
     def _datenquelle_oeffnen(self):
         from core.storage import data_dir
@@ -452,13 +400,6 @@ class LoginDialog(QDialog):
     def showEvent(self, ev):
         super().showEvent(ev)
         self._caps_sync()
-        if self._server_url:
-            self._health_timer.start()
-            self._server_check()
-
-    def hideEvent(self, ev):
-        self._health_timer.stop()
-        super().hideEvent(ev)
 
     def event(self, ev):
         # WindowActivate/WindowDeactivate: Tastaturzustand kann sich

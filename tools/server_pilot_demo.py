@@ -33,8 +33,19 @@ def demo_config(runtime=False):
     if design not in ("0","1"):raise RuntimeError("Demo-Vorlagenpilot muss 0 oder 1 sein.")
     if internal not in ("0","1") or followup not in ("0","1") or (followup=="1" and internal!="1"):
         raise RuntimeError("Demo-Folgebelegentwürfe erfordern den ausdrücklich aktivierten internen Auftragspilot.")
+    archive=os.environ.get("SORTWARE_ENABLE_CONFIRMATION_ARCHIVE_PILOT","0")
+    if archive not in ("0","1") or (archive=="1" and not (internal==followup==design=="1")):
+        raise RuntimeError("Demo-Bestätigungsarchiv erfordert Auftrag, Folgebelege und Design.")
+    send=os.environ.get("SORTWARE_ENABLE_CONFIRMATION_MAIL_SEND_PILOT","0")
+    if send not in ("0","1") or (send=="1" and archive!="1"):raise RuntimeError("Demo-Mailversand benötigt Archivpilot.")
+    inbox=os.environ.get("SORTWARE_ENABLE_CENTRAL_INBOX_PILOT","0")
+    if inbox not in ("0","1") or (inbox=="1" and archive!="1"):raise RuntimeError("Demo-Posteingang benötigt Archivpilot.")
+    seen=os.environ.get("SORTWARE_ENABLE_CENTRAL_INBOX_SEEN_PILOT","0")
+    if seen not in ("0","1") or (seen=="1" and inbox!="1"):raise RuntimeError("Demo-Lesestatus benötigt Posteingangspilot.")
+    # Demo deliberately ignores every operator provider secret and cannot
+    # actually contact any configured SMTP server.
     return Config(make_conninfo(dsn,hostaddr="127.0.0.1",options="-csearch_path="+SCHEMA),
-                  inventory_pilot=(flag=="1"),internal_order_pilot=(internal=="1"),followup_draft_pilot=(followup=="1"),document_design_pilot=(design=="1"))
+                  inventory_pilot=(flag=="1"),internal_order_pilot=(internal=="1"),followup_draft_pilot=(followup=="1"),document_design_pilot=(design=="1"),confirmation_archive_pilot=(archive=="1"),confirmation_mail_send_pilot=(send=="1"),central_inbox_pilot=(inbox=="1"),central_inbox_seen_pilot=(seen=="1"))
 
 def setup(cfg, access_file):
     import psycopg
@@ -45,8 +56,8 @@ def setup(cfg, access_file):
         Database(cfg).initialize()
         with Database(cfg).connection() as conn:
             names={r["username"] for r in conn.execute(
-                "SELECT username FROM server_users WHERE username IN ('pilot-admin','pilot-editor')")}
-            if names!={"pilot-admin","pilot-editor"}:
+                "SELECT username FROM server_users WHERE username IN ('pilot-admin','pilot-editor','admin')")}
+            if names not in ({"pilot-admin","pilot-editor"},{"admin","pilot-editor"}):
                 raise RuntimeError("Unvollständige Demo; keine automatische Neuerstellung.")
         return
     with psycopg.connect(cfg.dsn) as conn:

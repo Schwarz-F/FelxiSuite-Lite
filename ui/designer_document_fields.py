@@ -28,11 +28,11 @@ _CALC = {
     "mwst_zeilen":"Steueraufschlüsselung", "reise.gesamtpreis":"Reisegesamtpreis",
     "beleg.faellig":"Fälligkeit",
 }
-_COLUMNS={"name":0,"beschreibung":1,"menge":2,"preis":3,"mwst":4,"leistungsdatum":6}
+_COLUMNS={"name":0,"beschreibung":1,"menge":2,"preis":3,"mwst":4,"leistungsdatum":6,"rabatt":7}
 _POSITION_LABEL={"name":"Bezeichnung","beschreibung":"Beschreibung","menge":"Menge",
                  "preis":"Einzelpreis","mwst":"MwSt.","leistungsdatum":"Leistungsdatum",
                  "gesamt":"Positionssumme","nr":"Positionsnummer","pos":"Positionsnummer",
-                 "artikelnr":"Artikelnummer","einheit":"Einheit"}
+                 "artikelnr":"Artikelnummer","einheit":"Einheit","rabatt":"Positionsrabatt"}
 
 def _canonical(key):
     if key.startswith("empfaenger."):
@@ -94,8 +94,11 @@ def _position_source(editor,key,record):
         col=col[:-4]
     items=record.get("items") or []
     live=getattr(editor,"items",[])
-    if row >= len(items):
-        return None
+    from core.dokument_rabatt import rabattgruppen
+    hidden={i for rows in rabattgruppen(items).values() for i in rows}
+    visible=[i for i in range(len(items)) if i not in hidden]
+    if row >= len(visible):return None
+    row=visible[row]
     # Binding rows can include computed/filtered lines; edit a specific
     # row only if current draft and rendered row actually correspond.
     same=False
@@ -127,10 +130,11 @@ def _route(editor,key,ctx,record):
     source=_position_source(editor,canonical,record)
     if source:
         col,row,same,item=source
-        label=f"Position {row+1}: "+_POSITION_LABEL.get(col,col)
+        display_row=int(canonical.rsplit(":",1)[1])
+        label=f"Position {display_row+1}: "+_POSITION_LABEL.get(col,col)
         calc=col in ("gesamt","nr","pos")
         rows = ctx.get("word_rows") or []
-        displayed = rows[row].get("item."+col, value) if row<len(rows) else value
+        displayed = rows[display_row].get("item."+col, value) if display_row<len(rows) else value
         return {"key":key,"label":label,"value":str(item.get(col,displayed))[:350],
                 "section":"Positionen","editable":col in _COLUMNS,"type":"position",
                 "calculated":calc,"kind":"position","row":row,"column":_COLUMNS.get(col, 3 if col=="gesamt" else None),

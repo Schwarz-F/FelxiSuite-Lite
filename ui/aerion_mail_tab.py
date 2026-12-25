@@ -191,17 +191,21 @@ class MailStatus(QLabel):
     def setText(self, text):
         super().setText(text)
         if self.owner.isVisible():
-            bar=getattr(self.owner.app,"statusBar",lambda:None)()
-            if bar:bar.showMessage(str(text),10000)
+            central=getattr(self.owner.app,"status",None) if self.owner._source is not None else None
+            if central is not None:central.setText(str(text))
+            else:
+                bar=getattr(self.owner.app,"statusBar",lambda:None)()
+                if bar:bar.showMessage(str(text),10000)
         if hasattr(self.owner,"account_btn"):
             self.owner.account_btn.setToolTip("Konten, Ordner und Mailwege"+("\n"+str(text) if text else ""))
 
 
 class AerionMailTab(QWidget):
     """Ordner, Posteingang/Threads, Nachricht, Composer und Fachvorgänge."""
-    def __init__(self,owner,legacy):
+    def __init__(self,owner,legacy,data_source=None):
         super().__init__(owner)
         self.owner,self.app,self.legacy=owner,owner.app,legacy
+        self._source=data_source;self._server_detail=None
         self.ctx=None;self._generation=0;self._busy=False;self._busy_right=None
         self._actual_folder=None;self._actual_folder_title="Alle Posteingänge";self._category_items={}
         self._all_firms=False;self._entries={};self._customer_ref=None;self._record_ref=None;self._fach_nummer=''
@@ -209,14 +213,16 @@ class AerionMailTab(QWidget):
         self._loaded=False;self._composer=None
         self._ram_messages={};self._read_active=False;self._pending_read=None;self._read_serial=0
         self._list_serial=0;self._list_active=False;self._list_stop=threading.Event();self._seen_pending=set();self._seen_confirmed=set();self._seen_queue=deque();self._seen_active=False
-        self._prefetch_active=False
+        self._prefetch_active=False;self._folder_loading=set()
         self._stop=threading.Event();self._offline=False;self._pages={};self._search_key=None
         self._timer=QTimer(self);self._timer.timeout.connect(self._auto_refresh)
         self._background_busy=False;self._watermarks={};self._aux_dialog=None
         self._snippets={};self._counts={};self._newest_first=True;self._initial_split=True
         self._button_snapshot=None;self._row_index={};self._ribbon_config_signature=None
-        from settings import load_ui_state
-        self._full_ribbon=bool(load_ui_state().get('mail_full_ribbon',False))
+        if self._source is None:
+            from settings import load_ui_state
+            self._full_ribbon=bool(load_ui_state().get('mail_full_ribbon',False))
+        else:self._full_ribbon=True
         # Direkt unter das durchgehende Ribbon: kein dekorativer Sammelrahmen
         # und kein zusätzliches Padding um die drei Mail-Spalten.
         outer=QVBoxLayout(self);outer.setContentsMargins(0,0,0,0);outer.setSpacing(0)
@@ -248,7 +254,7 @@ class AerionMailTab(QWidget):
         self.ribbon_host=QStackedWidget(self);self.ribbon=CompactCommandRibbon(self.ribbon_host);self.full_ribbon=InlineFullRibbon(self.ribbon_host)
         self.ribbon_host.addWidget(self.ribbon);self.ribbon_host.addWidget(self.full_ribbon)
         bar=QHBoxLayout();bar.setContentsMargins(0,0,0,0);bar.setSpacing(3);bar.addWidget(self.ribbon_host,1)
-        self.ribbon_toggle=QPushButton("▾",self);self.ribbon_toggle.setObjectName("RibbonCollapse");self.ribbon_toggle.setFixedSize(26,26);self.ribbon_toggle.clicked.connect(self._toggle_ribbon);bar.addWidget(self.ribbon_toggle,0,Qt.AlignTop);outer.addLayout(bar);outer.addWidget(self.split,1)
+        self.ribbon_toggle=QPushButton(self);self.ribbon_toggle.setObjectName("RibbonCollapse");self.ribbon_toggle.setFixedSize(26,26);self.ribbon_toggle.clicked.connect(self._toggle_ribbon);bar.addWidget(self.ribbon_toggle,0,Qt.AlignTop);outer.addLayout(bar);outer.addWidget(self.split,1)
         self._ribbon_actions={
            "mail.neu":self._compose_new,"mail.aktualisieren":self._refresh_messages,
            "mail.antwort":lambda:self._reply(False),"mail.antwort_all":lambda:self._reply(True),
@@ -270,13 +276,24 @@ class AerionMailTab(QWidget):
            "mail.can_read":lambda:self._can("tab_kommunikation" if self._business() else "akt_mail_lesen") and bool(self._folder()),
            "mail.can_reply":lambda:self._can("akt_mail_senden") and self._message is not None and (not self._message.get("encrypted") or self._message.get("decrypted")),
            "mail.can_mutate":lambda:self._can("akt_mail_verwalten") and bool(self._selected_rows()) and not self._offline,
+           "mail.can_seen":lambda:self._can("akt_mail_verwalten") and bool(self._selected_rows()) and not self._offline,
            "mail.can_link":lambda:self._can_assign_record() and self._row() is not None,
            "mail.can_edit":lambda:self._can("akt_mail_senden") and self._message is not None and self._is_draft(),
         }
+        if self._source is not None:
+            # Same standard command set, but the read-only server pilot must
+            # not invoke a local implementation even on programmatic dispatch.
+            for k in self._ribbon_actions:
+                self._ribbon_actions[k]=lambda *a,**kw:False
+            self._ribbon_actions["mail.aktualisieren"]=self._refresh_messages
+            self._ribbon_actions["mail.can_read"]=lambda:self._source.active() and not self._list_active and not self._seen_active and not self.app._busy and bool(self._folder())
+            from ui.aerion_server_binding import can_mark, toggle_seen
+            self._ribbon_actions["mail.gelesen"]=lambda:toggle_seen(self)
+            self._ribbon_actions["mail.can_seen"]=lambda:can_mark(self,self._selected_rows())
         spec=[("Verfassen","plus","mail.neu","mail.can_new"),("Aktualisieren","refresh","mail.aktualisieren","mail.can_read"),
               ("Antworten","undo","mail.antwort","mail.can_reply"),("Allen antworten","mail","mail.antwort_all","mail.can_reply"),
               ("Weiterleiten","send","mail.weiterleiten","mail.can_reply"),("Entwurf bearbeiten","edit","mail.entwurf","mail.can_edit"),
-              ("Gelesen/Ungelesen","check","mail.gelesen","mail.can_mutate"),("Markieren","star","mail.markieren","mail.can_mutate"),
+              ("Gelesen/Ungelesen","check","mail.gelesen","mail.can_seen"),("Markieren","star","mail.markieren","mail.can_mutate"),
               ("Archiv","archive","mail.archiv","mail.can_mutate"),("Spam","archive","mail.spam","mail.can_mutate"),
               ("Verschieben","folder","mail.verschieben","mail.can_mutate"),("Papierkorb","trash","mail.papierkorb","mail.can_mutate"),
               ("Vorgang zuordnen","link","mail.zuordnen","mail.can_link"),
@@ -284,9 +301,10 @@ class AerionMailTab(QWidget):
         self._config={"Kommunikation: Mailclient":[{"label":l,"icon":i,"key":k,"enabled_key":e,"show_text":k in ("mail.neu","mail.aktualisieren")} for l,i,k,e in spec]}
         self.content_stack=QStackedWidget(right);rl.addWidget(self.content_stack,1)
         inner=QSplitter(Qt.Horizontal);inner.setHandleWidth(1);inner.setChildrenCollapsible(False);self.inner=inner;self.content_stack.addWidget(inner)
-        self.legacy.setParent(self);self.legacy.hide()
+        if self.legacy is not None:
+            self.legacy.setParent(self);self.legacy.hide()
+            self.legacy.kunden._native_search=self._open_customer_messages
         self.content_stack.setCurrentWidget(inner)
-        self.legacy.kunden._native_search=self._open_customer_messages
         listing=QFrame();listing.setObjectName("subSidebar");listing.setStyleSheet("QFrame#subSidebar { border: none; }");listing.setMinimumWidth(255);listing.setMaximumWidth(610)
         ml=QVBoxLayout(listing);ml.setContentsMargins(3,3,3,3);ml.setSpacing(3)
         head=QHBoxLayout();head.setSpacing(2)
@@ -301,8 +319,9 @@ class AerionMailTab(QWidget):
         self.search_panel=QWidget(listing);search=QHBoxLayout(self.search_panel);search.setContentsMargins(0,0,0,0);search.setSpacing(3)
         self.search=QLineEdit();self.search.setPlaceholderText("Nachrichten suchen");self.search.setProperty("glasSuchfeld",True)
         self.search.textEdited.connect(lambda _: setattr(self,"_fach_nummer",""))
-        self.search.returnPressed.connect(self._refresh_messages);search.addWidget(self.search,1)
-        search.addWidget(icon_button("search","Suchen",self,self._refresh_messages));ml.addWidget(self.search_panel);self.search_panel.hide()
+        search_action=self._server_search if self._source is not None else self._refresh_messages
+        self.search.returnPressed.connect(search_action);search.addWidget(self.search,1)
+        search.addWidget(icon_button("search","Suchen",self,search_action));ml.addWidget(self.search_panel);self.search_panel.hide()
         self.filter=QComboBox(self)
         for val,label in (("all","Alle"),("unread","Ungelesen"),("flagged","Markiert"),("attachment","Mit Anhang")):self.filter.addItem(label,val)
         self.filter.currentIndexChanged.connect(self._show_headers);self.filter.hide()
@@ -366,9 +385,13 @@ class AerionMailTab(QWidget):
         self._buttons()
 
     def _configure_ribbon(self):
-        from settings import load_settings
-        from ui.ribbon import load_ribbon_config
-        cfg=load_ribbon_config(load_settings(include_secrets=False))
+        from ui.ribbon import load_ribbon_config,_default_config
+        if self._source is not None:
+            prefs=getattr(self.app,"_ribbon_preferences",None)
+            cfg=prefs.config() if prefs is not None else _default_config()
+        else:
+            from settings import load_settings
+            cfg=load_ribbon_config(load_settings(include_secrets=False))
         config=cfg if "Kommunikation: Mailclient" in cfg else self._config
         signature=repr(config["Kommunikation: Mailclient"])
         with self._button_presentation():
@@ -403,8 +426,9 @@ class AerionMailTab(QWidget):
         self.ribbon.setVisible(not self._full_ribbon);self.full_ribbon.setVisible(self._full_ribbon)
         self.full_ribbon.set_presentation("klassisch")
         self.ribbon_host.setFixedHeight(self.full_ribbon.height() if self._full_ribbon else 36)
-        self.ribbon_toggle.show();self.ribbon_toggle.setText("▴" if self._full_ribbon else "▾")
-        self.ribbon_toggle.setToolTip("Zwischen vollem Menüband und Symbolleiste wechseln")
+        self.ribbon_toggle.show()
+        from ui.ribbon import update_ribbon_toggle_icon
+        update_ribbon_toggle_icon(self.ribbon_toggle, self._full_ribbon)
 
     def _toggle_ribbon(self,*_):
         shell=self._native_ribbon_shell()
@@ -412,8 +436,9 @@ class AerionMailTab(QWidget):
             shell.toggle_ribbon()
             return
         self._full_ribbon=not self._full_ribbon;self._apply_ribbon_mode();self._buttons()
-        from settings import load_ui_state,save_ui_state
-        state=load_ui_state();state["mail_full_ribbon"]=self._full_ribbon;save_ui_state(state)
+        if self._source is None:
+            from settings import load_ui_state,save_ui_state
+            state=load_ui_state();state["mail_full_ribbon"]=self._full_ribbon;save_ui_state(state)
 
     def showEvent(self,event):
         super().showEvent(event)
@@ -423,15 +448,25 @@ class AerionMailTab(QWidget):
         QTimer.singleShot(0,self,self._warm_start)
 
     def _warm_start(self):
-        if not self.ctx or self._loaded or self._list_active or self._busy:return
-        if not self._can("akt_mail_lesen") or not local.prefs(self.ctx)[0]:return
+        if self._source is not None:
+            if self.isVisible() and self._source.active() and not self._loaded and not self._list_active:
+                from ui.aerion_server_binding import load
+                load(self,False)
+            return
+        # The default aggregate is selected while the tree's signals are blocked.
+        # Opening the tab must start the first load explicitly, even without
+        # persistent copies. Hidden eager loading stays opt-in.
+        if not self.ctx or self._loaded or self._list_active or self._busy or not self._entries:return
+        if not self._can("akt_mail_lesen"):return
+        ref=self._folder() or {}
+        if not ref.get("all"):return # never replace an explicit folder, customer or record choice
+        if not self.isVisible() and not any(local.prefs(e.scope)[0] for e in self._entries.values()):return
         for ident,entry in self._entries.items():
             try:
                 mail.guard_company(self.app,entry.scope,"akt_mail_lesen")
                 fs=local.cached_folders(entry.scope,entry.real_id,expected_key=entry.account["key"])
                 if fs is not None:self._folders[ident]=fs
             except mail.MailError:pass
-        ref=self._folder()
         if self._folders:self._tree(ref)
         self._refresh_messages()
 
@@ -463,6 +498,8 @@ class AerionMailTab(QWidget):
         if hasattr(self,"messages"):
             for i in range(1,5):self.messages.setColumnHidden(i,True)
 
+    def _server_search(self,*_):self._show_headers(behalten=True)
+
     def _show_search(self):
         self.search_panel.show();self.search_btn.setChecked(True);self.search.setFocus()
 
@@ -470,9 +507,15 @@ class AerionMailTab(QWidget):
         if self.search_panel.isHidden():self._show_search()
         else:
             self.search_panel.hide();self.search_btn.setChecked(False);self._fach_nummer=""
-            if self.search.text():self.search.clear();self._refresh_messages()
+            if self.search.text():
+                self.search.clear()
+                if self._source is not None:self._server_search()
+                else:self._refresh_messages()
 
     def _filter_menu(self,*_):
+        if self._source is not None:
+            from ui.aerion_server_binding import filter_menu
+            return filter_menu(self)
         menu=QMenu(self)
         for i in range(self.filter.count()):
             a=menu.addAction(self.filter.itemText(i),lambda _=False,i=i:self.filter.setCurrentIndex(i));a.setCheckable(True);a.setChecked(i==self.filter.currentIndex())
@@ -506,6 +549,7 @@ class AerionMailTab(QWidget):
         return [e.display() for e in self._entries.values()]
 
     def _entry(self,ident):
+        if self._source is not None:return self._entries.get(ident) if self._source.active() else None
         if not ident:return None
         memo=self._button_snapshot
         if memo is not None and ident in memo["entries"]:return memo["entries"][ident]
@@ -532,18 +576,21 @@ class AerionMailTab(QWidget):
         self.all_firms_btn.style().unpolish(self.all_firms_btn);self.all_firms_btn.style().polish(self.all_firms_btn)
 
     def _can_switch_firms(self):
+        if self._source is not None:return False
         # Das Wechseln einer Ansicht darf einen veralteten lesenden Worker
         # abbrechen. Keine unbestätigten Schreib-/Kontooperationen abbrechen.
         return bool(self.ctx and (not self._busy or self._busy_right=="akt_mail_lesen")
                     and self._button_right("akt_mail_lesen") and self._button_scope()==self.ctx)
 
     def accounts_changed(self):
+        if self._source is not None:return
         if self.ctx is None or mail.scope(self.app)!=self.ctx:return
         # Ignore results from the previous account configuration.
         self._stop.set();self._stop=threading.Event();self._generation+=1;self._busy=False;self._busy_right=None;self._background_busy=False
         self._reset_loads()
         self._headers=[];self._folders={};self._pages={};self._counts={};self._snippets={};self._offline=False;self._loaded=False
         self._search_key=None;self._customer_ref=None;self._record_ref=None;self._fach_texte.clear();self.content_stack.setCurrentWidget(self.inner);self._rebuild_entries();self._tree();self._show_headers();self._set_busy(False)
+        QTimer.singleShot(0,self,self._warm_start)
 
     def _toggle_all_firms(self,pressed):
         if not self._can_switch_firms():
@@ -569,12 +616,14 @@ class AerionMailTab(QWidget):
         if self._button_snapshot is not None:
             yield
             return
-        with mail.presentation_settings():
+        from contextlib import nullcontext
+        with (nullcontext() if self._source is not None else mail.presentation_settings()):
             self._button_snapshot={"scope":None,"scope_checked":False,"rights":{},"entries":{}}
             try:yield
             finally:self._button_snapshot=None
 
     def _button_scope(self):
+        if self._source is not None:return self._source.bound.session if self._source.active() else None
         memo=self._button_snapshot
         if memo is None:return mail.scope(self.app)
         if not memo["scope_checked"]:
@@ -582,6 +631,7 @@ class AerionMailTab(QWidget):
         return memo["scope"]
 
     def _button_right(self,right):
+        if self._source is not None:return self._source.active() and right in ("akt_mail_lesen","tab_kommunikation")
         memo=self._button_snapshot
         if memo is None:return mail.darf(self.app,right)
         if right not in memo["rights"]:memo["rights"][right]=mail.darf(self.app,right)
@@ -624,6 +674,7 @@ class AerionMailTab(QWidget):
         ref=self._folder();e=self._entry(ref.get("account")) if ref and ref.get("account") else None;return e.display() if e else None
     def _type(self,row):
         if not row:return ""
+        if self._source is not None:return "sent" if row.get("_server_history") else "inbox"
         return next((f["type"] for f in self._folders.get(row["account"],[]) if f["name"]==row["folder"]),"inbox" if row["folder"].upper()=="INBOX" else "")
     def _is_draft(self):return self._type(self._row())=="drafts"
 
@@ -633,6 +684,11 @@ class AerionMailTab(QWidget):
                 if self._native_ribbon_shell() is not None or self._full_ribbon:self.full_ribbon.refresh()
                 else:self.ribbon.refresh()
             self.account_btn.setEnabled(self._can("akt_mail_konten") or self._can("akt_mail_lesen"));self.all_firms_btn.setEnabled(self._can_switch_firms())
+            if self._source is not None:
+                self.all_firms_btn.setToolTip("Im Servermodus nur das ausgewählte Unternehmen")
+                self.download.setEnabled(False);self.eml.setEnabled(False);self.formatted.setEnabled(False);self.more.hide();self.more.setEnabled(False)
+                self.link_open.setEnabled(self._server_detail is not None and self._source.active() and not self.app._busy)
+                return
             self.download.setEnabled(self._can("akt_mail_lesen") and self.attachments.currentRow()>=0 and self._message is not None)
             self.eml.setEnabled(self._can("akt_mail_lesen") and self._message is not None)
             self.more.setVisible(any(x[1] for x in self._pages.values()));self.more.setEnabled(self._can("akt_mail_lesen") and any(x[1] for x in self._pages.values()))
@@ -640,13 +696,16 @@ class AerionMailTab(QWidget):
     def _reset_loads(self):
         self._ram_messages.clear();self._read_active=False;self._pending_read=None;self._read_serial+=1
         self._list_serial+=1;self._list_active=False;self._list_stop.set();self._list_stop=threading.Event();self._seen_pending.clear();self._seen_confirmed.clear();self._seen_queue.clear();self._seen_active=False
-        self._prefetch_active=False
+        self._prefetch_active=False;self._folder_loading.clear()
 
     def _clear_preview(self):
-        self._message=None;self._reference=None
+        self._message=None;self._reference=None;self._server_detail=None
         self.subject.clear();self.details.clear();self.image_notice.hide();self.body.clear();self.attachments.clear();self.links.clear();self.link_open.hide();self.link_panel.hide();self.attachment_panel.hide();self.preview_stack.setCurrentIndex(0)
 
     def privacy_changed(self):
+        if self._source is not None:
+            from ui.aerion_server_binding import clear
+            return clear(self)
         self._stop.set();self._stop=threading.Event();self._timer.stop()
         self._reset_loads()
         if self._aux_dialog is not None and isValid(self._aux_dialog):self._aux_dialog.reject()
@@ -670,6 +729,11 @@ class AerionMailTab(QWidget):
         self._set_busy(False)
 
     def refresh(self):
+        if self._source is not None:
+            from ui.aerion_server_binding import load
+            self._configure_ribbon()
+            if self._source.active() and not self._list_active:load(self,False)
+            return
         s=mail.scope(self.app)
         if s!=self.ctx:
             self.privacy_changed();self.ctx=s;self._rebuild_entries();self._tree()
@@ -678,12 +742,15 @@ class AerionMailTab(QWidget):
             entries=company_view.build(self.app,s,self._all_firms)
             if entries!=self._entries:self.accounts_changed()
         self._configure_ribbon();self._buttons();self._set_interval()
-        if self.ctx and local.prefs(self.ctx)[0]:QTimer.singleShot(0,self,self._warm_start)
+        # A visible scope/account change gets the same startup treatment as
+        # showEvent. Repeated refreshes coalesce via the list-active/loaded guard.
+        if self.ctx:QTimer.singleShot(0,self,self._warm_start)
 
     def _business(self):
         return (self._folder() or {}).get("business")
 
     def _customer_address(self, kunde):
+        if self._source is not None:return False
         """Eindeutige Firmen-Kundenadresse, keine bloße Teilstringsuche."""
         from services.kundenpost import kundenliste
         from core import storage
@@ -695,6 +762,7 @@ class AerionMailTab(QWidget):
         return address if len(same)==1 and same[0].get("kundennr")==kunde.get("kundennr") else ""
 
     def _current_customer(self,ref):
+        if self._source is not None:return False
         from services.kundenpost import kundenliste
         from core import storage
         profil=self.legacy.profil
@@ -702,6 +770,7 @@ class AerionMailTab(QWidget):
         return next((k for k in kundenliste(profil,storage.load_kunden()) if str(k["kundennr"])==ref.get("customer")),None)
 
     def _open_customer_messages(self,kunde):
+        if self._source is not None:return False
         if not self._can("akt_mail_lesen") or not any(e.scope==self.ctx for e in self._entries.values()):return False
         address=self._customer_address(kunde)
         if not address:
@@ -728,6 +797,7 @@ class AerionMailTab(QWidget):
         return False
 
     def select_business(self,section):
+        if self._source is not None:return
         self.refresh()
         if self._can("tab_kommunikation"):
             self._select_ref({"business":"kunden"})
@@ -750,6 +820,7 @@ class AerionMailTab(QWidget):
         return True
 
     def reise_benachrichtigung_anzeigen(self,eintrag):
+        if self._source is not None:return False
         self.refresh()
         if not self._can("tab_kommunikation") or not self._can("akt_mail_lesen") or not self.ctx:return False
         ident=str(eintrag.get("fach_id") or eintrag.get("meldung_id") or
@@ -798,6 +869,7 @@ class AerionMailTab(QWidget):
         return False
 
     def reiseplanung_anzeigen(self,beleg):
+        if self._source is not None:return False
         from core.storage import load_profiles
         from core.firmen_snapshot import beleg_profilname,firmenprofil_index
         self.refresh()
@@ -816,6 +888,7 @@ class AerionMailTab(QWidget):
         self._show_headers()
 
     def _kunden_auswahl(self):
+        if self._source is not None:return False
         from services.kundenpost import kundenliste
         from core.storage import load_kunden
         self.legacy.refresh()
@@ -831,11 +904,13 @@ class AerionMailTab(QWidget):
             self._open_customer_messages(kunden[name])
 
     def _fach_suchdialog(self):
+        if self._source is not None:return False
         nummer,ok=QInputDialog.getText(self,"Reise-Rückmeldung suchen","Reiseplanungsnummer:")
         if ok and nummer.strip():
             self._fach_abrufen(nummer.strip())
 
     def _fach_abrufen(self, nummer=""):
+        if self._source is not None:return False
         if not self._can("tab_kommunikation") or not self.ctx:
             return
         nummer = nummer if isinstance(nummer,str) else ""
@@ -883,20 +958,22 @@ class AerionMailTab(QWidget):
         self._run(arbeiten,fertig,"Reise-Rückmeldungen werden abgerufen …",right="tab_kommunikation")
 
     def _set_interval(self):
+        if self._source is not None:return
         _,minutes=local.prefs(self.ctx)
         if minutes and self._can('akt_mail_lesen'):
             if self._timer.interval()!=minutes*60000 or not self._timer.isActive():self._timer.start(minutes*60000)
         elif not minutes:self._timer.stop()
 
     def _auto_refresh(self):
+        if self._source is not None:return
         if not self._can("akt_mail_lesen") or self._background_busy:return
-        s=self.ctx;stop=self._stop;generation=self._generation;ids=[a["id"] for a in mail.accounts(s)]
+        s=self.ctx;stop=self._stop;generation=self._generation;accounts=[(a["id"],a["key"]) for a in mail.accounts(s)]
         before=dict(self._watermarks);self._background_busy=True
         def work():
             result={};new=0
-            for aid in ids:
+            for aid,key in accounts:
                 if stop.is_set():break
-                try:data,offline=local.list_page(s,aid,"INBOX",call=mail.call)
+                try:data,offline=local.list_page(s,aid,"INBOX",call=mail.call,expected_key=key,active=lambda:not stop.is_set())
                 except mail.MailError:continue
                 if offline:continue
                 epoch=data["validity"];uid=max((r["uid"] for r in data["messages"]),default=0)
@@ -913,10 +990,11 @@ class AerionMailTab(QWidget):
                 self.status.setText(f"{new} neue Nachrichten · Aktualisieren")
                 bar=getattr(self.app,"statusBar",lambda:None)()
                 if bar:bar.showMessage(f"Kommunikation: {new} neue Nachrichten",12000)
-            if not self._all_firms and self.isVisible() and not self._busy and not self._business() and not (self._folder() or {}).get("customer") and not self.search.text().strip() and not self._row():self._refresh_messages()
+            if not self._all_firms and self.isVisible() and not self._busy and not self._list_active and not self._business() and not (self._folder() or {}).get("customer") and not self.search.text().strip() and not self._row():self._refresh_messages()
         run_job(self,work,finished)
 
     def vorgangspost_anzeigen(self,beleg):
+        if self._source is not None:return False
         from ui.modul_verbindungen import zugelassener_vorgang
         if not self._can("akt_mail_lesen") or not zugelassener_vorgang(self.app,beleg.get("id"),mail.beleg_firma(beleg)):
             return False
@@ -972,12 +1050,23 @@ class AerionMailTab(QWidget):
                     quick.setIcon(0,svg_icon(ICONS["mail"],identity_color(aid).name(),14));quick.setToolTip(0,a["address"]);allitem.addChild(quick)
                     if select==quick.data(0,ROLE):chosen=quick
                 if select=={"account":aid}:chosen=root
-            if mail.darf(self.app,"tab_kommunikation"):
+            if self._source is not None and self._source.bound:
+                if self._source.bound.history:
+                    history=QTreeWidgetItem(["Ausgang"]);href={"server_history":True};history.setData(0,ROLE,href)
+                    history.setIcon(0,svg_icon(ICONS["send"],ICON_AKZENT.get("send","#94a3b8"),16));self.folders.addTopLevelItem(history);history.setExpanded(True)
+                    if select==href or not self._source.bound.inbox:chosen=history
+                    from services.server_mail_workspace import STATES
+                    for status,label in STATES.items():
+                        node=QTreeWidgetItem([label]);ref={"server_history":True,"server_state":status};node.setData(0,ROLE,ref);history.addChild(node)
+                        if select==ref:chosen=node
+                if not self._source.bound.inbox:allitem.setDisabled(True)
+            if self._button_right("tab_kommunikation"):
                 ref={"business":"kunden"}
                 item=QTreeWidgetItem(["Kundenpost"]);item.setData(0,ROLE,ref)
                 item.setIcon(0,svg_icon(ICONS["user"],ICON_AKZENT.get("user","#6fbf92"),16))
                 self.folders.addTopLevelItem(item)
-                if select==ref:chosen=item
+                if self._source is not None:item.setDisabled(True);item.setToolTip(0,"Kundenpost im Serverpilot nicht freigegeben")
+                elif select==ref:chosen=item
                 if self._customer_ref:
                     customer=QTreeWidgetItem([self._customer_ref["name"]]);customer.setData(0,ROLE,self._customer_ref)
                     customer.setToolTip(0,self._customer_ref["address"]);item.addChild(customer);item.setExpanded(True)
@@ -987,7 +1076,7 @@ class AerionMailTab(QWidget):
                 item.setIcon(0,svg_icon(ICONS["file_text"],ICON_AKZENT.get("file_text","#94a3b8"),16))
                 self.folders.addTopLevelItem(item)
                 if select==self._record_ref:chosen=item
-            if mail.darf(self.app,"tab_kommunikation"):
+            if self._button_right("tab_kommunikation"):
                 parent=QTreeWidgetItem(["Kategorien"])
                 parent.setFlags(parent.flags() & ~Qt.ItemIsSelectable)
                 parent.setIcon(0,svg_icon(ICONS["filter"],ICON_AKZENT.get("filter","#94a3b8"),16))
@@ -996,10 +1085,12 @@ class AerionMailTab(QWidget):
                     val=self.kategorie.itemData(i)
                     item=QTreeWidgetItem([self.kategorie.itemText(i)])
                     item.setData(0,ROLE,{"category":val});parent.addChild(item);self._category_items[val]=item
+                    if self._source is not None and val not in ("all","sonstige"):item.setDisabled(True)
                 self._category_icons()
             self.folders.setCurrentItem(chosen)
             self._folder()
-            if not aa:self.status.setText("Noch kein Mailkonto für die Firma eingerichtet." if not self._all_firms else "Keine Mailkonten in den verfügbaren Firmen eingerichtet.")
+            if self._source is not None:pass
+            elif not aa:self.status.setText("Noch kein Mailkonto für die Firma eingerichtet." if not self._all_firms else "Keine Mailkonten in den verfügbaren Firmen eingerichtet.")
             elif not self._loaded:self.status.setText("Posteingang auswählen und aktualisieren.")
         self.folders.blockSignals(False);self._update_folder_badges();self._update_list_header();self._buttons()
 
@@ -1033,14 +1124,60 @@ class AerionMailTab(QWidget):
             else:self.kategorie.setCurrentIndex(index)
             self._category_icons();self._update_list_header()
             return
+        if self._source is not None:
+            from ui.aerion_server_binding import load
+            return load(self,False)
         self._fach_nummer="";self._list_serial+=1;self._list_active=False;self._list_stop.set()
         self._read_serial+=1;self._pending_read=None
-        ref=self._folder();self._headers=[];self._offline=False;self._pages={};self._show_headers();self._update_list_header()
+        previous=self._actual_folder or {};query=self.search.text().strip()
+        previous_key=self._search_key;headers=self._headers;pages=self._pages
+        ref=self._folder();self._headers=[];self._offline=False;self._pages={}
+        # The aggregate already contains the first inbox page of every account.
+        # Reuse the exact current-session rows when narrowing to one inbox,
+        # even if durable encrypted storage is disabled. Never mix searches,
+        # folders or a changed account identity; validate again in background.
+        if ref and ref.get("account") and (ref.get("folder") or "INBOX").upper()=="INBOX" and previous.get("all"):
+            target=(ref["account"],"INBOX")
+            if previous_key==(str(previous),query,False) and target in pages and self._entry(target[0]):
+                self._headers=[dict(r) for r in headers if (r["account"],r["folder"])==target]
+                self._pages={target:pages[target]};self._search_key=(str(ref),query,False);self._offline=True
+        self._show_headers();self._update_list_header()
         self.content_stack.setCurrentWidget(self.inner)
-        if ref and ref.get("account") and not ref.get("folder"):self._folder_refresh()
-        elif ref:self._refresh_messages()
+        if ref:
+            if self._offline:self.status.setText("Sitzungscache – synchronisiere im Hintergrund …")
+            self._refresh_messages()
+            if ref.get("account") and not ref.get("folder"):
+                self._discover_account_folders(ref["account"])
+
+    def _discover_account_folders(self,ident):
+        # Clicking an account is an inbox selection, not a blocking directory
+        # refresh followed by another click. Browse the list immediately while
+        # the optional folder tree is populated independently.
+        if ident in self._folder_loading or not self._can("akt_mail_lesen"):return
+        entry=self._entry(ident)
+        if not entry:return
+        try:mail.guard_company(self.app,entry.scope,"akt_mail_lesen")
+        except mail.MailError:return
+        stop=self._stop;generation=self._generation;ctx=self.ctx
+        self._folder_loading.add(ident)
+        def work():
+            return local.folders(entry.scope,entry.real_id,call=mail.call,
+                                 expected_key=entry.account["key"],active=lambda:not stop.is_set())
+        def finish(result,error):
+            if generation!=self._generation or mail.scope(self.app)!=ctx:return
+            self._folder_loading.discard(ident)
+            if error or self._entry(ident)!=entry:return
+            try:mail.guard_company(self.app,entry.scope,"akt_mail_lesen")
+            except mail.MailError:return
+            self._folders[ident]=result[0]
+            current=self._folder()
+            if current and (current.get("account")==ident or current.get("all") or current.get("firm_group")==entry.scope.firma):self._tree(current)
+        run_job(self,work,finish)
 
     def _folder_refresh(self,*_):
+        if self._source is not None:
+            from ui.aerion_server_binding import load
+            return load(self,False)
         if not self.ctx:return
         ref=self._folder() or {};entries=dict(self._entries)
         ids=[ref["account"]] if ref.get("account") else [i for i,e in entries.items() if not ref.get("firm_group") or e.scope.firma==ref["firm_group"]]
@@ -1054,10 +1191,15 @@ class AerionMailTab(QWidget):
             return data,errors
         def done(result):
             data,errors=result;self._folders.update(data);self._tree(ref);self.status.setText("Ordner aktualisiert."+ (f" {errors} Abruffehler." if errors else ""))
-            if ref.get("folder") or ref.get("all") or ref.get("firm_group"):self._refresh_messages()
+            if ref.get("folder") or ref.get("account") or ref.get("all") or ref.get("firm_group"):self._refresh_messages()
         self._run(work,done,"Ordner werden abgerufen …")
 
     def _refresh_messages(self,*_,more=False):
+        if self._source is not None:
+            # Search only the loaded central snapshot; the explicit ribbon/F5
+            # refresh is the only control that starts a provider-side IMAP read.
+            from ui.aerion_server_binding import load
+            return load(self,True)
         ref=self._folder()
         if not ref or not self.ctx:return
         if ref.get("business") and not self._can("tab_kommunikation"):return
@@ -1081,7 +1223,7 @@ class AerionMailTab(QWidget):
         prev=list(self._headers) if more else []
         pages=dict(self._pages) if more else {}
         accounts=[a for a in self._view_accounts() if a["firma"]==s.firma] if customer else self._view_accounts()
-        targets=[(a["id"],"INBOX") for a in accounts if not ref.get("firm_group") or a["firma"]==ref["firm_group"]] if ref.get("all") or ref.get("firm_group") or ref.get("business") else [(ref["account"],ref["folder"])] if ref.get("folder") else []
+        targets=[(a["id"],"INBOX") for a in accounts if not ref.get("firm_group") or a["firma"]==ref["firm_group"]] if ref.get("all") or ref.get("firm_group") or ref.get("business") else [(ref["account"],ref.get("folder") or "INBOX")] if ref.get("account") else []
         if not targets and not global_search:self._show_headers();return
         if not more and not global_search and not self._headers:
             warm=[];warm_pages={}
@@ -1094,9 +1236,14 @@ class AerionMailTab(QWidget):
                     warm.extend(dict(m,account=ident,folder=folder,validity=epoch,firma=e.scope.firma) for m in rows)
                     warm_pages[(ident,folder)]=(min((m["uid"] for m in rows),default=0),bool(rows and data.get("more",False)))
                 except (mail.MailError,KeyError,ValueError):continue
-            if warm:
+            if warm_pages:
                 self._headers=warm;self._pages=warm_pages;self._search_key=key
+                # Cached IDs are not authoritative until the server confirms
+                # the current epoch; mutating commands remain unavailable.
+                self._offline=True
                 self._show_headers();self.status.setText("Lokaler Cache – synchronisiere im Hintergrund …")
+        if not self._headers and not self._pages:
+            self.status.setText("Nachrichten werden im Hintergrund abgerufen …")
         self._list_serial+=1;list_serial=self._list_serial;generation=self._generation;self._list_active=True
         self._list_stop.set();self._list_stop=threading.Event();list_stop=self._list_stop
         confirmed_before=set(self._seen_confirmed)
@@ -1140,7 +1287,12 @@ class AerionMailTab(QWidget):
             return rows,errors,offline,pages,folders
         def done(result):
             rows,errors,offline,pages,folders=result
-            allowed={ident for ident,e in entries.items() if mail.scope_for_company(self.app,e.scope.firma)==e.scope}
+            allowed=set()
+            for ident,e in entries.items():
+                try:
+                    mail.guard_company(self.app,e.scope,"akt_mail_lesen")
+                    if self._entry(ident)==e:allowed.add(ident)
+                except mail.MailError:pass
             rows=[r for r in rows if r["account"] in allowed]
             pages={k:v for k,v in pages.items() if k[0] in allowed};folders={k:v for k,v in folders.items() if k in allowed}
             epochs={(m["account"],m["folder"]):m["validity"] for m in rows}
@@ -1306,6 +1458,7 @@ class AerionMailTab(QWidget):
 
     @staticmethod
     def _fach_kategorie(row):
+        if row.get("_server_history") or "_server_revision" in row:return "sonstige"
         if row.get("_fach"):
             return ("reise" if row["_fach"].get("beleg_id")
                     and row["_fach"].get("status") == "automatisch" else "klaerung")
@@ -1321,6 +1474,7 @@ class AerionMailTab(QWidget):
         return "Reise-Rückmeldung"
 
     def _fach_zeilen(self):
+        if self._source is not None:return list(self._headers) if self._source.active() else []
         try:
             rows=list(self._headers)
             ref=self._folder() or {}
@@ -1442,6 +1596,9 @@ class AerionMailTab(QWidget):
         items=[]
         for m in sorted(self._sichtbare_headers,key=lambda r:self._mail_timestamp(r.get("date","")),reverse=self._newest_first):
             art=self._fach_kategorie(m)
+            if self._source is not None:
+                query=self.search.text().strip().casefold()
+                if query and query not in " ".join(str(m.get(k,"")) for k in ("subject","from","to","_server_archive","_server_state")).casefold():continue
             if self._fach_nummer:
                 fach=(m.get("_fach") or {}).get("nummer")
                 if fach and fach.casefold()!=self._fach_nummer:continue
@@ -1460,6 +1617,7 @@ class AerionMailTab(QWidget):
             identity=(parsed[0][1] if parsed else short) or short
             initials="".join(word[0].upper() for word in short.split()[:2] if word) or "?"
             summary=self._snippets.get(self._row_key(m)) or (("Anhang · " if m.get("attach") else "")+names.get(m["account"],""))
+            if m.get("_server_history"):summary=m["_server_state"]+" · "+m["_server_archive"]
             if m.get("_flags_unknown"):summary=("Lesestatus im Mailordner · "+summary).rstrip(" ·")
             kategorie=self._fach_label(m)
             if kategorie:summary=kategorie+(" · "+summary if summary else "")
@@ -1506,6 +1664,7 @@ class AerionMailTab(QWidget):
         self.messages.blockSignals(False);self._fit_columns();self._update_list_header();self._buttons()
 
     def _linked_record_for_row(self,row):
+        if self._source is not None:return None,None
         if not row or not self.ctx:return None,None
         if row.get("_fach"):
             return (row["_fach"].get("beleg_id"),row.get("_fach_firma"))
@@ -1525,6 +1684,9 @@ class AerionMailTab(QWidget):
         return rec
 
     def _open_linked_record(self):
+        if self._source is not None:
+            from ui.aerion_server_binding import preview
+            return preview(self)
         from ui.modul_verbindungen import vorgang_oeffnen
         rid,firma=self._linked_record_for_row(self._row())
         if not rid:return
@@ -1532,6 +1694,9 @@ class AerionMailTab(QWidget):
             self.status.setText("Vorgang nicht sichtbar. Bitte Firma, Betriebsmodus und Berechtigungen prüfen.")
 
     def _selection(self,item,old):
+        if self._source is not None:
+            from ui.aerion_server_binding import select
+            return select(self)
         self._read_serial+=1;serial=self._read_serial;self._pending_read=None
         self._clear_preview();row=self._row()
         if not row or not self._can("akt_mail_lesen"):self._buttons();return
@@ -1673,6 +1838,9 @@ class AerionMailTab(QWidget):
         run_job(self,work,finish)
 
     def _mark_read(self,row):
+        if self._source is not None:
+            from ui.aerion_server_binding import mark_displayed
+            return mark_displayed(self,row)
         if not row or row.get("_fach_only") or (row.get("seen") and not row.get("_flags_unknown")) or not self.ctx:return
         if not self._can("akt_mail_lesen") or not self._can("akt_mail_verwalten"):return
         key=self._row_key(row)
@@ -1752,6 +1920,7 @@ class AerionMailTab(QWidget):
             QDesktopServices.openUrl(url)
 
     def _export_eml(self,*_):
+        if self._source is not None:return
         if not self._can("akt_mail_lesen") or self._message is None:return
         raw=self._message.get("raw")
         path,_=QFileDialog.getSaveFileName(self,"Nachricht exportieren","Nachricht.eml","E-Mail (*.eml)")
@@ -1760,6 +1929,7 @@ class AerionMailTab(QWidget):
             except (OSError,ValueError):self.status.setText("Export fehlgeschlagen.")
 
     def _download(self,*_):
+        if self._source is not None:return
         if not self._can("akt_mail_lesen") or self._message is None:return
         i=self.attachments.currentRow()
         if i<0:return
@@ -1786,6 +1956,13 @@ class AerionMailTab(QWidget):
         return rows
 
     def _message_menu(self,pos):
+        if self._source is not None:
+            if self._server_detail:
+                menu=QMenu(self);menu.addAction("Belegvorschau",self._open_linked_record);menu.exec(self.messages.viewport().mapToGlobal(pos))
+            elif self._row():
+                from ui.aerion_server_binding import can_mark,toggle_seen
+                menu=QMenu(self);action=menu.addAction("Gelesen/Ungelesen",lambda:toggle_seen(self));action.setEnabled(can_mark(self,self._selected_rows()));menu.exec(self.messages.viewport().mapToGlobal(pos))
+            return
         row=self._row()
         if not row:return
         menu=QMenu(self)
@@ -1851,6 +2028,11 @@ class AerionMailTab(QWidget):
         self._run(work,finished,label,"akt_mail_verwalten")
 
     def _flag(self,flag):
+        if self._source is not None:
+            if flag=="seen":
+                from ui.aerion_server_binding import toggle_seen
+                return toggle_seen(self)
+            return
         rows=self._selected_rows()
         if not rows:return
         if any(r.get("_flags_unknown") for r in rows):
@@ -1948,6 +2130,9 @@ class AerionMailTab(QWidget):
         if firma.detail_manager.separat():firma.detail_manager.oeffnen(force=True)
 
     def _accounts_menu(self,*_):
+        if self._source is not None:
+            from ui.aerion_server_binding import accounts_menu
+            return accounts_menu(self)
         menu=QMenu(self)
         settings=self._can("akt_mail_konten")
         menu.addAction("Mailkonten im Firmenprofil",self._open_firm_mail_panel).setEnabled(settings)
@@ -1963,6 +2148,7 @@ class AerionMailTab(QWidget):
         check=menu.addAction("Verbindung testen",self._test_account);check.setEnabled(bool(account) and settings)
         menu.addSeparator();menu.addAction("Mailversand / Outlook-Alternative",self._routing_dialog).setEnabled(settings)
         menu.addAction("Versandverlauf",self._journal_dialog)
+        menu.addAction("Reise-Vertragsannahmen",self._reise_vertraege).setEnabled(self._can("akt_mail_lesen") and self._can("akt_auftraege_workflow"))
         menu.addSeparator();menu.addAction("Offline und Abrufintervall",self._offline_dialog).setEnabled(settings)
         sync=menu.addAction("Offline-Kopien abrufen",self._sync_offline);sync.setEnabled(bool(account) and local.prefs(self._entry(account["id"]).scope)[0])
         menu.addAction("Lokale Mailkopien löschen",self._clear_cache)
@@ -1986,10 +2172,19 @@ class AerionMailTab(QWidget):
         buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);form.addRow(buttons)
         ctx=self.ctx
         if d.exec() and self.ctx==ctx and self._can("akt_mail_konten"):
-            try:local.configure(ctx,check.isChecked(),interval.currentData());self._set_interval();self.status.setText("Mail-Abruf eingestellt.")
+            try:
+                local.configure(ctx,check.isChecked(),interval.currentData())
+                self._set_interval();self.status.setText("Mail-Abruf eingestellt.")
+                # Explicit activation should populate the encrypted inbox cache
+                # now (including when the optional recurring interval is off),
+                # without changing the user’s current folder or company.
+                if check.isChecked() and not enabled:
+                    if (self._folder() or {}).get("all") and not self._all_firms:self._refresh_messages()
+                    else:self._auto_refresh()
             except mail.MailError as e:self.status.setText(str(e))
 
     def _sync_offline(self):
+        if self._source is not None:return False
         a=self._account();entry=self._entry(a["id"]) if a else None;stop=self._stop
         if not entry or not self._can("akt_mail_lesen"):return
         s=entry.scope
@@ -2036,6 +2231,7 @@ class AerionMailTab(QWidget):
         self._run(work,done,"DAV-Collection wird abgerufen …","akt_mail_konten")
 
     def _calendar_dialog(self):
+        if self._source is not None:return False
         if not self._can("akt_mail_lesen"):return
         from ui.aerion_dav_dialog import CalendarDialog
         try:
@@ -2097,6 +2293,15 @@ class AerionMailTab(QWidget):
         a=self._account();entry=self._entry(a["id"]) if a else None
         if entry:self._run(lambda:mail.call(entry.scope,entry.real_id,"test"),lambda _:self.status.setText("IMAP- und SMTP-Anmeldung erfolgreich."),"Verbindung wird geprüft …","akt_mail_konten")
 
+    def _reise_vertraege(self):
+        if not self._can("akt_mail_lesen") or not self._can("akt_auftraege_workflow"):return
+        from core.storage import load_profiles
+        profil=next((x for x in load_profiles() if x.get("profil_name")==self.ctx.firma),None)
+        if not profil:return
+        from ui.reisevertraege_dialog import ReisevertraegeDialog
+        dialog=ReisevertraegeDialog(profil,getattr(self.app,"session",None),self)
+        dialog.exec()
+
     def _routing_dialog(self):
         if not self._can("akt_mail_konten"):return
         s=self.ctx;d=QDialog(self);d.setWindowTitle("Mailversand und Outlook · "+self.ctx.firma)
@@ -2107,20 +2312,16 @@ class AerionMailTab(QWidget):
         for a in mail.accounts(s):acc.addItem(a["address"],a["id"])
         backend,ident=mail.preference(s);mode.setCurrentIndex(mode.findData(backend));acc.setCurrentIndex(max(0,acc.findData(ident)))
         layout.addRow("Beleg-E-Mail:",mode);layout.addRow("Aerion-Absender:",acc)
-        receive=QComboBox();receive.addItem("Bisheriges Fachpostfach (IMAP)",None)
+        receive=QComboBox();receive.addItem("Nicht eingerichtet",None)
         for a in mail.accounts(s):receive.addItem("Aerion · "+a["address"],a["id"])
         receive.setCurrentIndex(max(0,receive.findData(mail.receive_preference(s))))
-        receive.setToolTip("Für fachliche Rückmeldungen muss dieses Konto exakt dem bisher hinterlegten Firmenpostfach entsprechen.")
+        receive.setToolTip("Zentrales Aerion-Antwortkonto für Reisen. Keine zweite IMAP-Anmeldung.")
         layout.addRow("Fachpostfach-Empfang:",receive)
         buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);buttons.accepted.connect(d.accept);buttons.rejected.connect(d.reject);layout.addRow(buttons)
         if d.exec() and self._can("akt_mail_konten"):
             try:
-                if receive.currentData():
-                    from core.storage import load_profiles
-                    profil=next((x for x in load_profiles() if x.get("profil_name")==s.firma),None)
-                    mail._fachtransport_for(s,receive.currentData(),profil or {})
                 mail.set_preference(s,mode.currentData(),acc.currentData())
-                mail.set_receive_preference(s,receive.currentData())
+                mail.bind_receive_preference(self.app,s,receive.currentData())
                 self.status.setText("Versand- und Empfangsweg gespeichert.")
             except mail.MailError as e:self.status.setText(str(e))
 
@@ -2176,6 +2377,7 @@ class AerionMailTab(QWidget):
         else:self.compose()
 
     def _reply(self,all_recipients):
+        if self._source is not None:return
         m=self._message;row=self._row()
         if not m or not row or (m.get("encrypted") and not m.get("decrypted")):return
         entry=self._entry(row["account"]);a=entry.account if entry else None
@@ -2197,6 +2399,7 @@ class AerionMailTab(QWidget):
                      security_mode=security,security_lock=bool(security))
 
     def _forward(self):
+        if self._source is not None:return False
         m=self._message;row=self._row()
         if not m or not row or (m.get("encrypted") and not m.get("decrypted")):return
         att=[{"filename":f["name"],"content_type":f["content_type"],"content_base64":base64.b64encode(f["data"]).decode()} for f in m["attachments"]]
@@ -2209,10 +2412,12 @@ class AerionMailTab(QWidget):
         self.compose(row["account"],to=m["to"],cc=m["cc"],bcc=m.get("bcc",""),subject=m["subject"],body=m["body"],attachments=att,draft_mode=True)
 
     def _mail_can_attach(self):
+        if self._source is not None:return False
         from ui.mail_anhaenge import can_attach
         return can_attach(self)
 
     def _mail_als_anhang(self):
+        if self._source is not None:return False
         from ui.mail_anhaenge import attach_selected
         return attach_selected(self)
 
@@ -2279,6 +2484,7 @@ class AerionMailTab(QWidget):
         d.show();d.raise_();return True
 
     def _journal_dialog(self):
+        if self._source is not None:return False
         if not self._can("akt_mail_senden"):return
         d=QDialog(self);d.setWindowTitle("Mailversand-Verlauf")
         fit_to_screen(d,680,430,min_w=500,min_h=320)

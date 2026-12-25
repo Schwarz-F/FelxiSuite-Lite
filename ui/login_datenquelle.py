@@ -29,7 +29,7 @@ class LoginDatenquelleDialog(QDialog):
         self.modus = QComboBox()
         self.modus.addItem("Lokaler Datenordner (SQLite)", "lokal")
         self.modus.addItem("Serverbetrieb (Pilot)", "server")
-        self.modus.setToolTip("Separater Servermodus ohne lokale Datenbank.")
+        self.modus.setToolTip("Gemeinsame Serverdatenquelle ohne Zugriff auf lokale Daten.")
         layout.addWidget(self.modus)
 
         lbl = QLabel("Datenpfad")
@@ -89,7 +89,7 @@ class LoginDatenquelleDialog(QDialog):
         server=self.modus.currentData()=="server"
         for widget in self._lokale_anzeige:widget.setVisible(not server)
         for widget in (self.server_label,self.server,self.testen,self.server_status):widget.setVisible(server)
-        self.hinweis.setText("Der Server-Pilot nutzt ausschließlich die gemeinsame Serverdatenbank. Keine lokalen Dokumente oder Kasse." if server else "Beim Wechsel wird FelxiSuite mit dem ausgewählten Profil neu gestartet. Bestehende Daten werden weder verschoben noch kopiert.")
+        self.hinweis.setText("Die Anmeldung wechselt ohne Programmneustart zur Serverdatenquelle. Lokale Daten bleiben unverändert." if server else "Beim Wechsel wird FelxiSuite mit dem ausgewählten Profil neu gestartet. Bestehende Daten werden weder verschoben noch kopiert.")
         self.uebernehmen.setEnabled(not server or (self._getestet is not None and self._server_task is None))
 
     def _adresse_geaendert(self):

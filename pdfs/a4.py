@@ -184,7 +184,8 @@ def build_a4_pdf(path, doc_subtype, company, recipient, meta, items,
     # -------- Positionen
     data = [["Pos", "Artikel / Beschreibung", "Menge", "Einzelpreis",
              "MwSt", "Gesamt"]]
-    for idx, it in enumerate(items, start=1):
+    from core.dokument_rabatt import druckpositionen,belastung_text
+    for idx, it in enumerate(druckpositionen(items), start=1):
         desc = it["name"]
         if it.get("beschreibung"):
             desc += (f"<br/><font size={max(base - 1, 6):g} "
@@ -195,7 +196,7 @@ def build_a4_pdf(path, doc_subtype, company, recipient, meta, items,
                      "" if textzeile else f"{it['menge']:g}",
                      "" if textzeile else f"{it['preis']:.2f} EUR",
                      "" if textzeile else f"{it['mwst']:.0f}%",
-                     "" if textzeile else f"{it['menge'] * it['preis']:.2f} EUR"])
+                     "" if textzeile else belastung_text(it,f"{it['menge']*it['preis']:.2f} EUR")])
     # The platypus frame reserves 6 pt padding on each side, independently
     # of page margins. Fixed 170 mm tables exceeded the actual frame width
     # at the normal A4 20 mm margins and shifted on certain renderers.
@@ -376,12 +377,13 @@ def build_preview_text_a4(doc_subtype, company, recipient, meta, items,
     if DESIGN.get("kopf_text"):
         lines.extend(["", DESIGN["kopf_text"]])
     lines.append("-" * 40)
-    for idx, it in enumerate(items, start=1):
+    from core.dokument_rabatt import druckpositionen
+    for idx, it in enumerate(druckpositionen(items), start=1):
         lines.append(f"{idx}. {it['name']} ({it['mwst']:.0f}% MwSt)")
         if it.get("beschreibung"):
             lines.append(f"   {it['beschreibung']}")
         lines.append(f"   {it['menge']:g} x {it['preis']:.2f} EUR = "
-                     f"{it['menge'] * it['preis']:.2f} EUR")
+                     f"{it['gesamt'] if it.get('_rabatt_gebunden') else it['menge'] * it['preis']:.2f} EUR")
     lines.append("-" * 40)
     breakdown = compute_tax_breakdown(items)
     for b in breakdown:

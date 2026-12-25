@@ -1,9 +1,14 @@
 # Fiktiver lokaler Pilot, keine reale Datenmigration.
 param([ValidateSet('Start','Status','Stop')][string]$Action='Start', [switch]$EnableInventoryPilot,
-      [switch]$EnableInternalOrderPilot,[switch]$EnableFollowupDraftPilot,[switch]$EnableDocumentDesignPilot)
+      [switch]$EnableInternalOrderPilot,[switch]$EnableFollowupDraftPilot,[switch]$EnableDocumentDesignPilot,[switch]$EnableConfirmationArchivePilot,[switch]$EnableConfirmationMailSendPilot,[switch]$EnableCentralInboxPilot,[switch]$EnableCentralInboxSeenPilot)
 if ($EnableFollowupDraftPilot -and -not $EnableInternalOrderPilot) {
     throw 'Folgebelegentwürfe benötigen auch -EnableInternalOrderPilot.'
 }
+if ($EnableConfirmationArchivePilot -and -not ($EnableInternalOrderPilot -and $EnableFollowupDraftPilot -and $EnableDocumentDesignPilot)) {
+    throw 'Bestätigungsarchiv benötigt die drei vorgelagerten Pilotschalter.'
+}
+if (($EnableConfirmationMailSendPilot -or $EnableCentralInboxPilot) -and -not $EnableConfirmationArchivePilot) {throw 'Mailversandpilot benötigt Archivpilot.'}
+if ($EnableCentralInboxSeenPilot -and -not $EnableCentralInboxPilot){throw 'Lesestatuspilot benötigt -EnableCentralInboxPilot.'}
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $demo=Join-Path $env:LOCALAPPDATA 'FelxiSuite-DevTest'
@@ -44,6 +49,14 @@ $env:SORTWARE_ENABLE_INVENTORY_PILOT=if($EnableInventoryPilot){'1'}else{'0'}
 $env:SORTWARE_ENABLE_INTERNAL_ORDER_PILOT=if($EnableInternalOrderPilot){'1'}else{'0'}
 $env:SORTWARE_ENABLE_FOLLOWUP_DRAFT_PILOT=if($EnableFollowupDraftPilot){'1'}else{'0'}
 $env:SORTWARE_ENABLE_DOCUMENT_DESIGN_PILOT=if($EnableDocumentDesignPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CONFIRMATION_ARCHIVE_PILOT=if($EnableConfirmationArchivePilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CONFIRMATION_MAIL_SEND_PILOT=if($EnableConfirmationMailSendPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CENTRAL_INBOX_PILOT=if($EnableCentralInboxPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CENTRAL_INBOX_SEEN_PILOT=if($EnableCentralInboxSeenPilot){'1'}else{'0'}
+Remove-Item Env:SORTWARE_IMAP_PROVIDERS_JSON -ErrorAction SilentlyContinue
+Remove-Item Env:SORTWARE_IMAP_PROVIDERS_FILE -ErrorAction SilentlyContinue
+Remove-Item Env:SORTWARE_MAIL_PROVIDERS_JSON -ErrorAction SilentlyContinue
+Remove-Item Env:SORTWARE_MAIL_PROVIDERS_FILE -ErrorAction SilentlyContinue
 & $python -X utf8 -B $tool setup
 if ($LASTEXITCODE -ne 0) {throw 'Demo-Einrichtung fehlgeschlagen.'}
 $runtimeSecret=Join-Path $demo 'pilot-runtime.secret'

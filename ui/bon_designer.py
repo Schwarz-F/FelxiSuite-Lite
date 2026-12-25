@@ -217,7 +217,7 @@ def instruktionen_fuer_record(rec, company, design, bon_nr=None):
     from bon.layout import (zahlung_text_lines, kunde_lines, gruppe_lines,
                             splits_lines, kassen_zusatz_lines,
                             trinkgeld_lines, karten_block_lines, tse_lines,
-                            bewirtung_lines)
+                            bewirtung_lines, bon_positionen)
     from core.berechnung import compute_tax_breakdown
 
     def texts(zeilen, font=1):
@@ -357,7 +357,7 @@ def instruktionen_fuer_record(rec, company, design, bon_nr=None):
                 instr.append(("image", p, 0.6, True))
         elif t == "positionen":
             def _pos():
-                for it in items:
+                for it in bon_positionen(items):
                     name = it.get("name", "")
                     if str(it.get("text", "")) == "Freitext" or not name:
                         name = it.get("beschreibung", "")

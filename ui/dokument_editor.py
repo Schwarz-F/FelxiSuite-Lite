@@ -118,8 +118,7 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         flags = (Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMinMaxButtonsHint
                  if vertragsfenster else Qt.Dialog)
         # Native Verträge nutzen ab ihrem ersten show/exec denselben HWND
-        # ohne Owner. BrowserShell kann das Formular weiterhin temporär
-        # als Tab einbetten; erst der Wechsel in den Designer hängt es aus.
+        # ohne Owner; Wechsel in den Designer erhält das Fenster.
         super().__init__(None if vertragsfenster else parent, flags)
         if vertragsfenster:
             self.setWindowModality(Qt.ApplicationModal)
@@ -586,10 +585,6 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         # A local event loop preserves the existing synchronous caller result
         # but does not impose QDialog.exec's forced application modality.
         # The normal form starts modal; native Designer promotion releases it.
-        from ui.browser_shell import browser_exec
-        embedded = browser_exec(self)
-        if embedded is not None:
-            return embedded
         from PySide6.QtCore import QEventLoop
         loop = QEventLoop(self)
         result = [QDialog.Rejected]
@@ -1062,6 +1057,10 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         z = rec.get("zahlung") or {}
         for m, cb in self.method_checks.items():
             cb.setChecked(m in z.get("methoden", []))
+        if hasattr(self,"zahlungs_paypal_email"):
+            self.zahlungs_paypal_email.setText(z.get("paypal_email") or "")
+            self.zahlungs_paypal_link.setText(z.get("paypal_link") or "")
+            self.zahlungs_paypal_qr.setChecked(bool(z.get("paypal_qr_anzeigen")))
         if "girocode_anzeigen" in z:
             self.zahlungs_girocode.setChecked(bool(z["girocode_anzeigen"]))
         self._zahlungsdetails_konten_laden()

@@ -47,3 +47,39 @@ def normalize_details(kind, raw):
     if details.get("service_start") and details.get("service_end") and details["service_end"]<details["service_start"]:
         raise ValueError("Leistungsende liegt vor dem Leistungsbeginn.")
     return details
+
+
+# Technical preparation checks only. They are deliberately separate from draft
+# validation and do not establish legal sufficiency or authorize issuance.
+_PREPARATION_FIELDS = {
+    "Bestellbestätigung": ("document_date",),
+    "Lieferschein": ("document_date", "delivery_date"),
+    "Leistungsnachweis": ("document_date", "service_start", "service_end"),
+}
+_DELIVERY_ADDRESS_REQUIRED = ("delivery_name", "delivery_street", "delivery_postcode",
+                              "delivery_city", "delivery_country")
+_DELIVERY_ADDRESS_FIELDS = tuple(key for key in TYPED["Lieferschein"] if key != "delivery_date")
+
+
+def missing_draft_details(kind, raw):
+    """Fehlende technische Vorbereitungsdaten; der Entwurf bleibt speicherbar.
+
+    Eine abweichende Lieferadresse wird nur geprüft, wenn sie angegeben wurde.
+    Vertrags-, Firmen-, Vorlagen- und weitere Ausgaberegeln sind nicht enthalten.
+    """
+    details = normalize_details(kind, raw)
+    required = _PREPARATION_FIELDS[kind]
+    if kind == "Lieferschein" and any(key in details for key in _DELIVERY_ADDRESS_FIELDS):
+        required += _DELIVERY_ADDRESS_REQUIRED
+    return tuple(key for key in required if key not in details)
+
+
+PREFLIGHT_ISSUE_LABELS = {
+    "company_address": "Firmenanschrift fehlt im eingefrorenen Auftragsstand",
+    "recipient_address": "Empfängeranschrift unvollständig (Straße, PLZ, Ort)",
+    "design_binding": "Dokumentvorlage und Briefkopf noch nicht zentral zugeordnet",
+    "number_period_invalid": "Datumsperiode oder Nummernformat ungültig",
+    "number_format_conflict": "Nummernkreis kollidiert mit einem bestehenden Format",
+    "number_series_exhausted": "Nummernkreis ausgeschöpft",
+    "number_already_allocated": "Für diesen Entwurf existiert bereits eine Nummernzuweisung",
+}

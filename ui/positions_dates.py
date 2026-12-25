@@ -1,8 +1,8 @@
 """Shared period dates for compact and expanded document position tables."""
 from datetime import datetime
 from PySide6.QtCore import QDate, Qt, QSignalBlocker, QObject, QEvent, QTimer
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QDateEdit, QStyledItemDelegate, QTableWidgetItem, QHeaderView, QAbstractItemView
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QDateEdit, QStyledItemDelegate, QTableWidgetItem, QHeaderView, QAbstractItemView, QLineEdit
 from core.positionen_bearbeitung import ist_textposition
 from PySide6.QtCore import QSettings
 
@@ -61,6 +61,7 @@ class _ColumnFit(QObject):
         defaults = [155,110,55,85,65,90] if base == 6 else [155,105,110,55,85,65,90]
         self.weights = {i: int(self.prefs.value(f'fit/{base}/{i}', w)) for i,w in enumerate(defaults)}
         self.weights[base] = int(self.prefs.value(f'fit/{base}/{base}',100))
+        self.weights[base+1] = int(self.prefs.value(f'fit/{base}/{base+1}',104))
         table.viewport().installEventFilter(self)
         table.horizontalHeader().sectionResized.connect(self.changed)
         table.horizontalHeader().geometriesChanged.connect(self.schedule)
@@ -92,7 +93,9 @@ class _ColumnFit(QObject):
         for i in cols:
             label = table.horizontalHeaderItem(i)
             text = label.text() if label else ''
-            if i == self.base:
+            if i == self.base+1:
+                mins.append(fm.horizontalAdvance("10 % (4,40 EUR)")+12)
+            elif i == self.base:
                 mins.append(fm.horizontalAdvance('25.03.2027') + 32)
             else:
                 mins.append(max(32, fm.horizontalAdvance(text) + 12))
@@ -116,17 +119,53 @@ def configure_table(table, base):
     header.setMinimumSectionSize(1)
     table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     table._column_fit = _ColumnFit(table, base)
+    # Der Editor ist ein separates Kind-Widget ueber der Tabellenzelle.
+    # Unter Glas darf seine Flaeche nicht durchsichtig sein, sonst bleibt
+    # der Originalwert des Delegates unter dem Editiertext sichtbar.
+    table._positions_delegate = PositionDelegate(table)
+    table.setItemDelegate(table._positions_delegate)
     table.verticalHeader().setDefaultSectionSize(36)
     table.setStyleSheet(table.styleSheet() + ' QTableWidget QLineEdit, QTableWidget QDateEdit { margin:0; padding:0 3px; min-height:0; border-radius:4px; }')
 
 
-class DateDelegate(QStyledItemDelegate):
+def _opaque_editor(editor, option, selector):
+    """Theme-Farbton deckend zeichnen; der Tabellenhintergrund bleibt Glas."""
+    # Aus der aktuell vom Theme bereitgestellten Palette; RGB macht nur
+    # diesen temporären Editor deckend, auch bei einer Palette mit Alpha.
+    farbe = option.palette.color(QPalette.ColorRole.Base).name()
+    editor.setStyleSheet(
+        f"{selector} {{ background-color: {farbe}; margin:0; padding:0 3px;"
+        " min-height:0; border-radius:0; }")
+    editor.setAutoFillBackground(True)
+
+
+class PositionDelegate(QStyledItemDelegate):
+    def createEditor(self, parent, option, index):
+        # QExpandingLineEdit (Qt-Standardeditor fuer Strings) kann im
+        # Bearbeitungsmodus ueber die Spaltengrenze hinauswachsen.
+        # Die feste Zelle mit normalem, horizontal scrollendem Editor
+        # erhaelt Text/Nummern, Auswahl, Enter/Esc und Tab-Navigation.
+        if isinstance(index.data(Qt.EditRole), str):
+            editor = QLineEdit(parent)
+            alignment = index.data(Qt.TextAlignmentRole)
+            if alignment is not None:
+                editor.setAlignment(Qt.AlignmentFlag(alignment))
+            _opaque_editor(editor, option, "QLineEdit")
+            return editor
+        return super().createEditor(parent, option, index)
+
+    def updateEditorGeometry(self, editor, option, index):
+        editor.setGeometry(option.rect)
+
+
+class DateDelegate(PositionDelegate):
     def createEditor(self, parent, option, index):
         bounds = getattr(self.parent(), '_position_date_bounds', None)
         if not bounds or not all(bounds) or bounds[0] > bounds[1]: return None
         editor = QDateEdit(parent)
         editor.setCalendarPopup(True)
         editor.setDisplayFormat('dd.MM.yyyy')
+        _opaque_editor(editor, option, 'QDateEdit')
         if not getattr(self.parent(), "_allow_outside_period", False):
             editor.setDateRange(*[QDate(d.year,d.month,d.day) for d in bounds])
         return editor
@@ -147,7 +186,9 @@ def render_dates(host, base):
             if bounds is None: return
             table.setColumnCount(base+1)
             table.setHorizontalHeaderItem(base,QTableWidgetItem('Datum'))
-            table.setItemDelegateForColumn(base, DateDelegate(table))
+        if getattr(table,"_date_delegate",None) is None:
+            table._date_delegate=DateDelegate(table)
+            table.setItemDelegateForColumn(base,table._date_delegate)
 
         table.setColumnHidden(base, bounds is None)
         header = table.horizontalHeader()
@@ -161,6 +202,7 @@ def render_dates(host, base):
         table._position_date_bounds = bounds
         if bounds is None: return
         for row, item in enumerate(host.items):
+            if table.isRowHidden(row):continue
             if ist_textposition(item):
                 cell = QTableWidgetItem('')
                 cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)

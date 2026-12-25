@@ -101,6 +101,27 @@ def postfach_speichern(profil, adresse, host, port, benutzer, passwort, *, autom
         raise
 
 
+def aerion_postfach_binden(profil, konto):
+    """Nur Fachrouting-Metadaten übernehmen; Passwörter verbleiben in Aerion."""
+    if konto.get("imap_security") != "tls":
+        raise ValueError("Das Reise-Antwortkonto benötigt IMAP mit TLS.")
+    adresse=_adresse(konto.get("address"))
+    neu={"adresse":adresse,"host":konto["imap_host"],"port":int(konto["imap_port"]),
+         "benutzer":konto["username"],"automatisch":True,"aerion":True}
+    with storage.transaction():
+        daten=_postfach_daten(profil);alt=daten.get("imap") or {}
+        # Never strand outstanding offers by changing the reply mailbox.
+        vorher=tuple(alt.get(k) for k in ("adresse","host","port","benutzer"))
+        nachher=tuple(neu[k] for k in ("adresse","host","port","benutzer"))
+        if alt and vorher!=nachher:
+            if any(not v.get("annahme") and datetime.fromisoformat(v["endet_utc"])>datetime.now(timezone.utc) for v in angebote(profil)):
+                raise ValueError("Offene Reiseangebote verwenden das bisherige Antwortpostfach. Zuerst dieses Konto in Mailkonten einrichten und auswählen.")
+            daten.pop("imap_stand",None)
+        daten["imap"]=neu
+        storage.save_document(_pfad(profil,"-imap"),daten)
+    return neu
+
+
 def postfach_passwort(profil):
     return secrets_store.get_secret('reise_imap_' + _schluessel(profil))
 
@@ -190,7 +211,7 @@ def _angebotsdaten(record, profil, adresse):
     if profil is None:
         fehler.append('Der Reiseplanung ein gespeichertes Unternehmen zuordnen.')
     elif not adresse:
-        fehler.append('Im Firmenprofil das Postfach für Reiseverträge einrichten.')
+        fehler.append('Unter Firmenprofil > Mailkonten das Aerion-Antwortkonto für Reiseangebote auswählen.')
     kunde = record.get('empfaenger') or {}
     if not str(kunde.get('name') or '').strip():
         fehler.append('Den Namen des Empfängers eintragen.')

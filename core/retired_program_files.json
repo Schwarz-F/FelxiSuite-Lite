@@ -47,5 +47,16 @@
   ],
   "ui/anpassbarkeit_panel.py": [
     "4846b8c0a9943d8e6d7d040ba43aec1d33fc6abaeb2e853076f25b13876c93aa"
+  ],
+  "ui/browser_dialogs.py": [
+    "28c808b7dcab9da42a764c4dea93e8b7e85c436e51f766b50060d93fd62a1c61",
+    "39e4c94c3f9dd3aa6ba49f4e17fbea5e044373083024235ead07642772c04a9f"
+  ],
+  "ui/browser_ribbon.py": [
+    "54ca038278b228c1051d24b5dc4f5c7ecf60297a09dd62a1535fc8a0b8777549"
+  ],
+  "ui/browser_shell.py": [
+    "2ec75f6be1ca30e8ce30e1e20a8ab22cbcef84d451ab3ed893ef1f9e6be19b59",
+    "ca4e93c5b7b71fe655303c80719e991b6462e3b0b5d5c0f6abc94a612a0b4174"
   ]
 }

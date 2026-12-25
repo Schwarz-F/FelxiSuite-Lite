@@ -1,8 +1,9 @@
 """Prüft signierte Updates und installiert sie mit dem aktuellen Update-Worker.
 
 Für ältere Installationen ist dieses Werkzeug der Einstieg über eine getrennt
-bezogene, vertrauenswürdige Werkzeugkopie. Der öffentliche Prüfschlüssel wird
-außerhalb des Updates bereitgestellt.
+bezogene, vertrauenswürdige Werkzeugkopie. Der öffentliche Prüfschlüssel ist in einer vertrauenswürdigen Werkzeugkopie
+vorhanden; alternativ kann er getrennt bereitgestellt werden. Kein Schlüssel
+aus dem gerade zu prüfenden Update wird als Vertrauensanker akzeptiert.
 """
 
 import argparse

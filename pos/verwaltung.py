@@ -109,7 +109,15 @@ class AbschlussPanel(QWidget):
             knopf.setProperty("class", "secondary")
             knopf.clicked.connect(lambda _checked=False, fmt=formatname: self._export(fmt))
             row.addWidget(knopf)
-        self._band_eigene_elemente = (self.b_open, self.b_ein, self.b_aus, self.b_z, self.b_pdf, self.b_xls)
+        self.b_druck = QPushButton("Drucken")
+        self.b_bondruck = QPushButton("Bon drucken")
+        for knopf, als_bon in ((self.b_druck, False), (self.b_bondruck, True)):
+            knopf.setProperty("class", "secondary")
+            knopf.setEnabled(False)
+            knopf.clicked.connect(lambda _checked=False, bon=als_bon: self._bericht_drucken(bon=bon))
+            row.addWidget(knopf)
+        self._band_eigene_elemente = (self.b_open, self.b_ein, self.b_aus, self.b_z, self.b_pdf, self.b_xls,
+                                      self.b_druck, self.b_bondruck)
         v.addLayout(row)
         from pos.kassen_filter import KassenFilter
         self.filter = KassenFilter("Z-Berichte suchen …", self)
@@ -436,6 +444,13 @@ class AbschlussPanel(QWidget):
         bericht = item.data(0, Qt.UserRole) if item else None
         self._bericht_detail.setPlainText(self._bericht_text(bericht) if bericht else "")
         self._bericht_manager.set_detail_requested(bool(bericht))
+        erlaubt = self._bericht_druckbar() and _kv_darf(self.app, "akt_kv_export")
+        self.b_druck.setEnabled(erlaubt)
+        self.b_bondruck.setEnabled(erlaubt)
+        refresh = getattr(self.app, "_ribbon_buttons_aktualisieren", None)
+        if callable(refresh):
+            refresh()
+
 
     @staticmethod
     def _bericht_text(a):
@@ -469,6 +484,102 @@ class AbschlussPanel(QWidget):
         lines.append(f"Trinkgeld bar: {a.get('trinkgeld_bar', 0):.2f} EUR   "
                      f"Trinkgeld Karte: {a.get('trinkgeld_karte', 0):.2f} EUR")
         return "\n".join(lines)
+
+    def _bericht_druckbar(self):
+        gewaehlt = self.tree.selectedItems()
+        return len(gewaehlt) == 1 and isinstance(gewaehlt[0].data(0, Qt.UserRole), dict)
+
+    def _bericht_drucken(self, *, bon=False):
+        # Keine neue Abschlussbuchung/Bonnummer: nur das exakte Archivobjekt.
+        if not (_kv_darf(self.app, "akt_kv_export") and self._bericht_druckbar()):
+            return False
+        snapshot = self.tree.selectedItems()[0].data(0, Qt.UserRole)
+        try:
+            aktuelle = [a for a in load_abschluesse() if a.get("nr") == snapshot.get("nr")]
+            if len(aktuelle) != 1 or aktuelle[0] != snapshot:
+                raise ValueError("Der gewählte Z-Bericht ist nicht mehr unverändert verfügbar. Bitte aktualisieren.")
+            service = self.app.druck_service
+            if bon:
+                return service.print_archived_report_bon(self._bericht_text(snapshot))
+            from tempfile import TemporaryDirectory
+            from pathlib import Path
+            with TemporaryDirectory(prefix="felxi-z-bericht-") as temp:
+                pfad = str(Path(temp) / "z-bericht.pdf")
+                self._bericht_pdf(pfad, [snapshot])
+                return service.print_archived_report_pdf(pfad)
+        except Exception as exc:
+            QMessageBox.warning(self, "Druckfehler", str(exc))
+            return False
+
+    @staticmethod
+    def _bericht_pdf(path, daten):
+        """Derselbe gespeicherte Z-Bericht für Export und A4-Nachdruck."""
+        from xml.sax.saxutils import escape
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm
+        from reportlab.lib import colors
+        from reportlab.lib.styles import (getSampleStyleSheet,
+                                          ParagraphStyle)
+        from reportlab.platypus import (SimpleDocTemplate, Table,
+                                        TableStyle, Paragraph,
+                                        Spacer, PageBreak)
+        styles = getSampleStyleSheet()
+        mono = ParagraphStyle("M", parent=styles["Normal"],
+                              fontName="Courier", fontSize=7.5,
+                              leading=9)
+        doc = SimpleDocTemplate(path, pagesize=A4,
+                                leftMargin=15 * mm,
+                                rightMargin=15 * mm,
+                                topMargin=15 * mm,
+                                bottomMargin=15 * mm)
+        el = []
+        for a in daten:
+            el.append(Paragraph(
+                f"Z-Bericht Nr. {a.get('nr')} – {a.get('zeit')}",
+                styles["Heading1"]))
+            kopf = [["Geöffnet", a.get("geoeffnet_am") or ""],
+                    ["Soll / Ist / Differenz",
+                     f"{a.get('soll', 0):.2f} / {a.get('ist', 0):.2f} "
+                     f"/ {a.get('differenz', 0):+.2f} EUR"],
+                    ["Differenz-Erläuterung",
+                     a.get("differenz_grund", "") or "-"],
+                    ["Barumsatz / Kartenumsatz",
+                     f"{a.get('bar_umsatz', 0):.2f} / "
+                     f"{a.get('karten_umsatz', 0):.2f} EUR"],
+                    ["Trinkgeld (bar / Karte)",              # NEU
+                     f"{a.get('trinkgeld_bar', 0):.2f} / "
+                     f"{a.get('trinkgeld_karte', 0):.2f} EUR"],
+                    ["Anzahl Bons", str(a.get("anzahl_bons", 0))],
+                    ["TSE", f"{a.get('tse_seriennummer', '')} "
+                            "(SIMULIERT)"],
+                    ["Anfangsbestand",
+                     ", ".join(f"{n}x {l}" for l, n in
+                               a.get("oeffnung_zaehlung", {}).items())
+                     or "-"],
+                    ["Endbestand",
+                     ", ".join(f"{n}x {l}" for l, n in
+                               a.get("abschluss_zaehlung", {}).items())
+                     or "-"]]
+            t = Table(kopf, colWidths=[55 * mm, 120 * mm])
+            t.setStyle(TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+                ("FONTSIZE", (0, 0), (-1, -1), 8)]))
+            el.append(t)
+            el.append(Spacer(1, 4 * mm))
+            el.append(Paragraph("Bewegungen:", styles["Heading3"]))
+            for e in a.get("bewegungen", []):
+                stk = ", ".join(f"{n}x {l}" for l, n in
+                                e.get("stueckelung", {}).items())
+                el.append(Paragraph(
+                    escape(f"{e['zeit']}  {e['typ']}  "
+                    f"{e['betrag']:+.2f} EUR  Saldo {e['saldo']:.2f}"
+                    + (f"  Bon {e['bon_nr']}" if e.get("bon_nr")
+                       else "")
+                    + (f"  [{stk}]" if stk else "")
+                    + (f"  {e.get('info', '')}" if e.get("info")
+                       else "")), mono))
+            el.append(PageBreak())
+        doc.build(el[:-1] if el else el)
 
     def _export(self, fmt):
         if not _kv_darf(self.app, "akt_kv_export"):
@@ -522,71 +633,7 @@ class AbschlussPanel(QWidget):
                                     e.get("info", "")])
                 wb.save(path)
             else:
-                from reportlab.lib.pagesizes import A4
-                from reportlab.lib.units import mm
-                from reportlab.lib import colors
-                from reportlab.lib.styles import (getSampleStyleSheet,
-                                                  ParagraphStyle)
-                from reportlab.platypus import (SimpleDocTemplate, Table,
-                                                TableStyle, Paragraph,
-                                                Spacer, PageBreak)
-                styles = getSampleStyleSheet()
-                mono = ParagraphStyle("M", parent=styles["Normal"],
-                                      fontName="Courier", fontSize=7.5,
-                                      leading=9)
-                doc = SimpleDocTemplate(path, pagesize=A4,
-                                        leftMargin=15 * mm,
-                                        rightMargin=15 * mm,
-                                        topMargin=15 * mm,
-                                        bottomMargin=15 * mm)
-                el = []
-                for a in daten:
-                    el.append(Paragraph(
-                        f"Z-Bericht Nr. {a.get('nr')} – {a.get('zeit')}",
-                        styles["Heading1"]))
-                    kopf = [["Geöffnet", a.get("geoeffnet_am") or ""],
-                            ["Soll / Ist / Differenz",
-                             f"{a.get('soll', 0):.2f} / {a.get('ist', 0):.2f} "
-                             f"/ {a.get('differenz', 0):+.2f} EUR"],
-                            ["Differenz-Erläuterung",
-                             a.get("differenz_grund", "") or "-"],
-                            ["Barumsatz / Kartenumsatz",
-                             f"{a.get('bar_umsatz', 0):.2f} / "
-                             f"{a.get('karten_umsatz', 0):.2f} EUR"],
-                            ["Trinkgeld (bar / Karte)",              # NEU
-                             f"{a.get('trinkgeld_bar', 0):.2f} / "
-                             f"{a.get('trinkgeld_karte', 0):.2f} EUR"],
-                            ["Anzahl Bons", str(a.get("anzahl_bons", 0))],
-                            ["TSE", f"{a.get('tse_seriennummer', '')} "
-                                    "(SIMULIERT)"],
-                            ["Anfangsbestand",
-                             ", ".join(f"{n}x {l}" for l, n in
-                                       a.get("oeffnung_zaehlung", {}).items())
-                             or "-"],
-                            ["Endbestand",
-                             ", ".join(f"{n}x {l}" for l, n in
-                                       a.get("abschluss_zaehlung", {}).items())
-                             or "-"]]
-                    t = Table(kopf, colWidths=[55 * mm, 120 * mm])
-                    t.setStyle(TableStyle([
-                        ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
-                        ("FONTSIZE", (0, 0), (-1, -1), 8)]))
-                    el.append(t)
-                    el.append(Spacer(1, 4 * mm))
-                    el.append(Paragraph("Bewegungen:", styles["Heading3"]))
-                    for e in a.get("bewegungen", []):
-                        stk = ", ".join(f"{n}x {l}" for l, n in
-                                        e.get("stueckelung", {}).items())
-                        el.append(Paragraph(
-                            f"{e['zeit']}  {e['typ']}  "
-                            f"{e['betrag']:+.2f} EUR  Saldo {e['saldo']:.2f}"
-                            + (f"  Bon {e['bon_nr']}" if e.get("bon_nr")
-                               else "")
-                            + (f"  [{stk}]" if stk else "")
-                            + (f"  {e.get('info', '')}" if e.get("info")
-                               else ""), mono))
-                    el.append(PageBreak())
-                doc.build(el[:-1] if el else el)
+                self._bericht_pdf(path, daten)
             QMessageBox.information(self, "Export", f"Exportiert nach:\n{path}")
             self.app._open_file(path)
         except Exception as exc:

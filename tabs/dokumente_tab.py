@@ -37,18 +37,47 @@ from core.doktypen import (load_doktypen, save_doktypen, doktyp, _voll,
                            default_folgetypen, engine_fuer_layout)
 from ui.literal_tabs import LiteralTabWidget as QTabWidget
 from core.storage import peek_naechste_nummer, set_fortlaufend
-from documents.layouts import (KNOWN_VORLAGEN, load_overrides, save_overrides,
-                           design_fuer, reset_vorlage, neue_vorlage,
-                           word_template_path, registrierte_vorlagen, word_vorlage_importieren,
-                           bearbeitbare_word_vorlage,
-                           eigene_vorlage_entfernen,
-                           system_vorlage_zuruecksetzen)
-from documents.settings import DEFAULT_DESIGN, FONT_MAP, save_design
-from settings import load_settings, save_settings
+# Local registry modules resolve profile paths when imported. Keep their
+# dependencies lazy so importing the shared widgets is safe in server mode.
+from importlib import import_module
+
+def _local_function(module, name):
+    def call(*args, **kwargs):
+        return getattr(import_module(module), name)(*args, **kwargs)
+    return call
+
+for _name in ('load_overrides', 'save_overrides', 'design_fuer', 'reset_vorlage',
+              'neue_vorlage', 'word_template_path', 'registrierte_vorlagen',
+              'word_vorlage_importieren', 'bearbeitbare_word_vorlage',
+              'eigene_vorlage_entfernen', 'system_vorlage_zuruecksetzen'):
+    globals()[_name] = _local_function('documents.layouts', _name)
+
+def __getattr__(name):
+    if name == 'KNOWN_VORLAGEN':
+        return import_module('documents.layouts').KNOWN_VORLAGEN
+    if name in ('DEFAULT_DESIGN', 'FONT_MAP'):
+        return getattr(import_module('documents.settings'), name)
+    raise AttributeError(name)
+
+def load_settings(*args, **kwargs):
+    from settings import load_settings as fn
+    return fn(*args, **kwargs)
+
+
+def save_settings(*args, **kwargs):
+    from settings import save_settings as fn
+    return fn(*args, **kwargs)
+
+
+def save_design(*args, **kwargs):
+    from documents.settings import save_design as fn
+    return fn(*args, **kwargs)
 from ui.sizing import wrap_in_scroll
 from ui.action_overflow import ActionOverflow
 from ui.adaptive_master_detail import splitter_ausrichtung_anpassen
-from ui.vorlagen_selector import VorlagenSelector
+def VorlagenSelector(*args, **kwargs):
+    from ui.vorlagen_selector import VorlagenSelector as widget
+    return widget(*args, **kwargs)
 from ui.vorlagen_sync import formular_vorlage_synchronisieren
 from ui.kit import SEGMENTED_QSS
 from ui.typ_editor_common import markierten_typ_loeschen, bon_design_sicher_entfernen
@@ -92,6 +121,7 @@ PV_META = {"standard": ("Rechnungs-Nr.", "R-000042"),
 def alle_vorlagen_namen():
     """Alle Word-Layoutn: bekannte System-Vorlagen + eigene Kopien
     (gemeinsame Quelle für Dokumenttypen- UND Auftragstypen-Panel)."""
+    KNOWN_VORLAGEN = __getattr__('KNOWN_VORLAGEN')
     try:
         extra = [n for n in sorted(load_overrides())
                  if n not in KNOWN_VORLAGEN]
@@ -1925,9 +1955,10 @@ class DesignVorlagenPanel(QWidget):
     """Untertab 'Design & Vorlagen' – Vorlagen-Auswahl + Design-Formular
     + grafisches Live-Preview."""
 
-    def __init__(self, app):
+    def __init__(self, app, *, data_source=None):
         super().__init__()
         self.app = app
+        self._source = data_source
         self._loading = True
         self._system_bearbeitung = False
 
@@ -1991,8 +2022,11 @@ class DesignVorlagenPanel(QWidget):
         self.b_word_rep.setProperty("class", "secondary")
         self.b_word_rep.clicked.connect(self._word_reparieren)
         try:
-            from services.docx2pdf import word_com_kaputt
-            self.b_word_rep.setVisible(word_com_kaputt())
+            if self._source is None:
+                from services.docx2pdf import word_com_kaputt
+                self.b_word_rep.setVisible(word_com_kaputt())
+            else:
+                self.b_word_rep.setVisible(False)
         except Exception:
             self.b_word_rep.setVisible(False)
         row.addStretch(1)
@@ -2005,6 +2039,8 @@ class DesignVorlagenPanel(QWidget):
             "Zeigt den bedingten TSE-Block an, ohne eine TSE-Signatur auszulösen.")
         self.tse_vorschau.toggled.connect(self._vorschau_anstossen)
         outer.addWidget(self.tse_vorschau)
+        if self._source is not None:
+            self.tse_vorschau.setEnabled(False)
         # Reine DOCX-Aktionen. In der ReportLab-Ansicht hat die dort
         # eingebettete Bibliothek ihre eigene, vollständige Werkzeugleiste.
         self.word_actions_host = QWidget(self)
@@ -2020,7 +2056,16 @@ class DesignVorlagenPanel(QWidget):
             grenze=1180, behalten=2, immer_kompakt=True)
         actions.addStretch(1)
         outer.addWidget(self.word_actions_host)
-        self._init_layout(outer)
+        if self._source is None:
+            self._init_layout(outer)
+        else:
+            # The hidden legacy form is local-only; the visible layout is
+            # built by the exact same method for either data provider.
+            split = QSplitter(Qt.Horizontal, self)
+            split.setChildrenCollapsible(False)
+            split.setHandleWidth(7)
+            self._init_visible_layout(outer, split, QWidget(), QWidget())
+            self._source.changed.connect(self._vorlagen_liste_aktualisieren)
         self._loading = False
         self._vorlagen_liste_aktualisieren()
         self._aktionen_nach_engine()
@@ -2029,6 +2074,9 @@ class DesignVorlagenPanel(QWidget):
         """Vereinheitlichte Bibliothek wie Dokumente/Vorlagen, ohne Duplikate."""
         if not hasattr(self, "vorlagen_tabelle") or getattr(self, "_liste_fuellt", False):
             return
+        if self._source is not None:
+            from ui.server_design_binding import list_templates
+            return list_templates(self)
         self._liste_fuellt = True
         try:
             from documents.layouts import registrierte_vorlagen
@@ -2100,6 +2148,8 @@ class DesignVorlagenPanel(QWidget):
         self._vorlagen_liste_gewaehlt()
 
     def _vorlage_kategorie_anlegen(self):
+        if self._source is not None:
+            return
         from core.beleg_kategorien import anlegen
         name, ok = QInputDialog.getText(self, "Kategorie anlegen", "Kategoriename:")
         if ok:
@@ -2110,6 +2160,8 @@ class DesignVorlagenPanel(QWidget):
             self._vorlagen_liste_aktualisieren()
 
     def _vorlage_kategorie_zuordnen(self):
+        if self._source is not None:
+            return
         from core.beleg_kategorien import konfiguration, zuordnen
         selection = getattr(self, "_vorlagen_auswahl", None)
         if not selection:
@@ -2123,6 +2175,9 @@ class DesignVorlagenPanel(QWidget):
     def _vorlagen_liste_gewaehlt(self):
         if getattr(self, "_liste_fuellt", False):
             return
+        if self._source is not None:
+            from ui.server_design_binding import select_template
+            return select_template(self)
         row = self.vorlagen_tabelle.currentRow()
         item = self.vorlagen_tabelle.item(row, 0) if row >= 0 else None
         if item is None:
@@ -2148,6 +2203,10 @@ class DesignVorlagenPanel(QWidget):
             self._vorschau_anstossen()
 
     def _ausgewaehlte_vorlage_bearbeiten(self):
+        if self._source is not None:
+            if getattr(self, '_vorlagen_auswahl', None):
+                self._source.open_selected(self._vorlagen_auswahl[1])
+            return
         auswahl = getattr(self, "_vorlagen_auswahl", None)
         if not auswahl:
             return
@@ -2161,6 +2220,8 @@ class DesignVorlagenPanel(QWidget):
                 "Bibliothek auswählen oder eine neue Vorlage erstellen.")
 
     def _einheitlich_neu(self):
+        if self._source is not None:
+            return self._source.new('template')
         if self.engine_combo.currentData() == 'word':
             self._neu()
         else:
@@ -2168,6 +2229,10 @@ class DesignVorlagenPanel(QWidget):
             self._vorlagen_liste_aktualisieren()
 
     def _einheitlich_aktivieren(self):
+        if self._source is not None:
+            if getattr(self, '_vorlagen_auswahl', None):
+                self._source.activate(self._vorlagen_auswahl[1])
+            return
         if self.engine_combo.currentData() == 'word':
             self._word_vorlage_oeffnen()
         else:
@@ -2175,6 +2240,9 @@ class DesignVorlagenPanel(QWidget):
             self._vorlagen_liste_aktualisieren()
 
     def _einheitlich_mehr(self):
+        if self._source is not None:
+            from ui.server_design_binding import template_menu
+            return template_menu(self)
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
         if self.engine_combo.currentData() == 'word':
@@ -2214,6 +2282,19 @@ class DesignVorlagenPanel(QWidget):
         ActionOverflow kann sonst beim Resizing unsichtbare Word-Buttons
         erneut im Menü sichtbar machen.
         """
+        if self._source is not None:
+            self._word_vorlage_label.hide()
+            self.vorlage_combo.hide()
+            self.b_import.hide()
+            self.word_actions_host.hide()
+            self._actions_overflow.more.hide()
+            chosen = getattr(self, '_vorlagen_auswahl', None)
+            write = self._source.can_write()
+            self._vorlage_neu.setEnabled(write)
+            self._vorlage_bearbeiten.setEnabled(bool(chosen and write))
+            self._vorlage_aktivieren.setEnabled(bool(chosen and write))
+            self._ausgabetypen_bearbeiten.setEnabled(self._source._active())
+            return
         word = self.engine_combo.currentData() == "word"
         self._word_vorlage_label.hide()
         self.vorlage_combo.hide()  # keine zweite Auswahl neben der Tabelle
@@ -2243,6 +2324,8 @@ class DesignVorlagenPanel(QWidget):
         self._system_edit_status()
 
     def _system_edit_status(self):
+        if getattr(self, '_source', None) is not None:
+            return
         # "In Word öffnen" verändert NIE die mitgelieferte Systemdatei:
         # bearbeitbare_word_vorlage() legt zuvor eine Kopie im aktiven
         # Datenprofil an. Daher ist dafür keine System-Edit-Berechtigung
@@ -2350,7 +2433,7 @@ class DesignVorlagenPanel(QWidget):
         gb_typo = QGroupBox("Typografie")
         ft = QFormLayout(gb_typo)
         self.schrift = QComboBox()
-        for fname in FONT_MAP:
+        for fname in __getattr__('FONT_MAP'):
             label = {"Helvetica": "Sans (modern)",
                      "Times": "Serif (klassisch)",
                      "Courier": "Mono (technisch)"}.get(fname, fname)
@@ -2536,6 +2619,9 @@ class DesignVorlagenPanel(QWidget):
         # erscheinen nicht nochmals im neuen Designer-Arbeitsbereich.
         rl_col.addWidget(scroll)
 
+        self._init_visible_layout(outer, split, rl_host, word_host)
+
+    def _init_visible_layout(self, outer, split, rl_host, word_host):
         # Wie die Typenverwaltung: oben ein gemeinsamer Filter und eine
         # Tabelle für Word + ReportLab, darunter die Werkzeuge zur Auswahl.
         links = QWidget(self)
@@ -2563,6 +2649,12 @@ class DesignVorlagenPanel(QWidget):
         b_vor_kat_neu = registry_symbolknopf(
             links, "plus", "Neue Vorlagenkategorie anlegen", self._vorlage_kategorie_anlegen)
         filter_bar.addWidget(b_vor_kat_neu)
+        if self._source is not None:
+            self.vorlagen_kategorie_filter.addItem('Alle Kategorien', '')
+            self.vorlagen_kategorie_filter.setEnabled(False)
+            b_vor_kat.setEnabled(False)
+            b_vor_kat_neu.setEnabled(False)
+            self.vorlagen_filter.model().item(1).setEnabled(False)
         self.vorlagen_suche = QLineEdit()
         self.vorlagen_suche.setProperty("glasSuchfeld", True)
         self.vorlagen_suche.setPlaceholderText("Vorlagen durchsuchen …")
@@ -2644,7 +2736,10 @@ class DesignVorlagenPanel(QWidget):
                                    raster_vorschau_bevorzugt)
         self._pdf_raster = False
         self.pdf_view = None
-        if kann_rendern() and raster_vorschau_bevorzugt():
+        # Central previews are received as bytes, not a local PDF file.
+        # Reuse the native raster widget (the stock macOS/fallback viewer)
+        # to avoid asynchronous QPdfDocument/QBuffer lifetime races.
+        if kann_rendern() and (self._source is not None or raster_vorschau_bevorzugt()):
             self._pdf_raster = True
             self._pdf_doc = PdfPreviewWidget(self)
             self.pdf_view = self._pdf_doc
@@ -2675,33 +2770,33 @@ class DesignVorlagenPanel(QWidget):
                     self.preview.setFont(QFont("Consolas", 9))
                     pv.addWidget(self.preview, 1)
 
-        from services.vorschau_planung import (einzel_vorschau_timer,
-            vorlagen_intervall_ms)
-        self._prev_timer = einzel_vorschau_timer(
-            self, self._render_pdf_preview, vorlagen_intervall_ms())
-        self._reportlab_bibliothek.vorlage_gewaehlt.connect(
-            lambda _ident: self._vorschau_anstossen() if not getattr(self, "_loading", False) else None)
-        self._reportlab_bibliothek.liste_aktualisiert.connect(
-            self._vorlagen_liste_aktualisieren)
-        self._tmp_preview_pdf = None
+        if self._source is None:
+            from services.vorschau_planung import (einzel_vorschau_timer,
+                vorlagen_intervall_ms)
+            self._prev_timer = einzel_vorschau_timer(
+                self, self._render_pdf_preview, vorlagen_intervall_ms())
+            self._reportlab_bibliothek.vorlage_gewaehlt.connect(
+                lambda _ident: self._vorschau_anstossen() if not getattr(self, "_loading", False) else None)
+            self._reportlab_bibliothek.liste_aktualisiert.connect(
+                self._vorlagen_liste_aktualisieren)
+            self._tmp_preview_pdf = None
 
-        # ---- Vorlagen-Datei-Watcher: Änderungen an der DOCX (direkt in
-        # Word gespeichert) rendern die Vorschau sofort neu ----
-        self._vorlage_watcher = QFileSystemWatcher(self)
-        self._vorlage_watcher.directoryChanged.connect(
-            self._vorlage_datei_geaendert)
-        self._vorlage_watcher.fileChanged.connect(
-            self._vorlage_datei_geaendert)
-        self._watch_pfad = None
-        self._watch_timer = einzel_vorschau_timer(
-            self, self._render_pdf_preview,
-            vorlagen_intervall_ms(dateiaenderung=True))
-        self._render_laeuft = False
-        self._render_wiederholen = False
-        self._render_key_aktiv = None
-        self._render_key_anzeige = None
-        self._render_thread = None
-        self._vorlage_watcher_erneuern()
+            # Local DOCX watchers are never started for central templates.
+            self._vorlage_watcher = QFileSystemWatcher(self)
+            self._vorlage_watcher.directoryChanged.connect(self._vorlage_datei_geaendert)
+            self._vorlage_watcher.fileChanged.connect(self._vorlage_datei_geaendert)
+            self._watch_pfad = None
+            self._watch_timer = einzel_vorschau_timer(
+                self, self._render_pdf_preview,
+                vorlagen_intervall_ms(dateiaenderung=True))
+            self._render_laeuft = False
+            self._render_wiederholen = False
+            self._render_key_aktiv = None
+            self._render_key_anzeige = None
+            self._render_thread = None
+            self._vorlage_watcher_erneuern()
+        else:
+            self._central_preview_serial = 0
 
         self._word_preview_host = preview_host
         split.addWidget(preview_host)
@@ -2710,14 +2805,17 @@ class DesignVorlagenPanel(QWidget):
         split.setSizes([790, 580])
         outer.addWidget(split, 1)
 
-        self._fill_vorlagen()
-        self._loading = False
-        self._reiter_aus_engine()
-        self._aktionen_nach_engine()
-        self._design_to_form(design_fuer(None))
+        if self._source is None:
+            self._fill_vorlagen()
+            self._loading = False
+            self._reiter_aus_engine()
+            self._aktionen_nach_engine()
+            self._design_to_form(design_fuer(None))
 
     # ------------------------------------------------------------- Helpers
     def _ausgabetypen_verwalten(self):
+        if self._source is not None:
+            return self._source.parent._ausgabetypen_oeffnen()
         """Same format manager as the ribbon, accessible from the templates tab."""
         allowed = getattr(self.app, "_aktion_erlaubt", None)
         if callable(allowed) and not allowed("dokumente.ausgabetypen"):
@@ -2772,6 +2870,8 @@ class DesignVorlagenPanel(QWidget):
         self._aktionen_nach_engine()
 
     def _engine_gewechselt(self, _idx):
+        if self._source is not None:
+            return
         self._fill_vorlagen()
         self._aktionen_nach_engine()
         if not self._loading and self.engine_combo.currentData() == 'word':
@@ -2804,7 +2904,7 @@ class DesignVorlagenPanel(QWidget):
         return self.vorlage_combo.currentData()
 
     def _is_system(self):
-        return self._name() in KNOWN_VORLAGEN
+        return self._name() in __getattr__('KNOWN_VORLAGEN')
 
     def _design_to_form(self, d):
         self._loading = True
@@ -2966,6 +3066,8 @@ class DesignVorlagenPanel(QWidget):
         self._vorschau_anstossen()
 
     def _vorschau_anstossen(self, _=None):
+        if self._source is not None:
+            return
         """Live-Vorschau debounced neu rendern (Formular, Vorlagenwechsel
         oder geänderte Vorlagen-DOCX)."""
         if self._loading:
@@ -2977,6 +3079,8 @@ class DesignVorlagenPanel(QWidget):
             self._update_text_preview()
 
     def _dirty(self, *_):
+        if self._source is not None:
+            return
         """Formular geändert -> Live-Vorschau (debounced) anstoßen."""
         self._vorschau_anstossen()
 
@@ -3379,7 +3483,7 @@ class DesignVorlagenPanel(QWidget):
                 self, "Design",
                 "Das GLOBALE Design auf Standard zurücksetzen? "
                 "(Vorlagen-Overrides bleiben erhalten)") == QMessageBox.Yes:
-            d = dict(DEFAULT_DESIGN)
+            d = dict(__getattr__('DEFAULT_DESIGN'))
             save_design(d)
             self._design_to_form(d)
 
@@ -3398,7 +3502,7 @@ class DesignVorlagenPanel(QWidget):
         if name == "standard":
             from documents.settings import DESIGN as GLOBALES_DESIGN
             GLOBALES_DESIGN.clear()
-            GLOBALES_DESIGN.update({**dict(DEFAULT_DESIGN), **ov})
+            GLOBALES_DESIGN.update({**dict(__getattr__('DEFAULT_DESIGN')), **ov})
             save_design(GLOBALES_DESIGN)
         self._pending_farben = {}
         QMessageBox.information(self, "Vorlage",
@@ -3411,6 +3515,9 @@ class DesignVorlagenPanel(QWidget):
 
     def refresh_forms(self):
         """Extern aufrufbar (Import/Export)."""
+        if self._source is not None:
+            self._source.refresh()
+            return
         self._design_to_form(design_fuer(self._name()))
         bd = getattr(self, "bon_designer", None)
         if bd is not None:
@@ -3453,6 +3560,8 @@ class DesignVorlagenPanel(QWidget):
             tabs.blockSignals(False)
 
     def _design_reiter_geaendert(self, _idx):
+        if self._source is not None:
+            return
         if not self._loading:
             self._vorschau_anstossen()
 
@@ -3798,9 +3907,13 @@ class DokumenteTab(QWidget):
     gelesen werden. Die umfangreichen Typeneditoren entstehen erst auf
     Anforderung; das reduziert zusätzlich die Startzeit.
     """
-    def __init__(self, app):
+    def __init__(self, app, *, data_source=None):
         super().__init__()
         self.app = app
+        self._source = data_source
+        if data_source is not None:
+            data_source.parent = self
+            data_source.changed.connect(self._display_central)
         self.doktypen = None
         self.auftragstypen = None
         self.design = None
@@ -3856,9 +3969,45 @@ class DokumenteTab(QWidget):
         self.table.cellDoubleClicked.connect(lambda row, _col: self._oeffnen_zeile(row))
         self.table.itemSelectionChanged.connect(self._auswahl_aktualisieren)
         v.addWidget(self.table, 1)
+        if self._source is not None:
+            self.kat_filter.addItem('Alle Kategorien', '')
+            self.kat_filter.setEnabled(False)
         self.refresh()
 
+    @property
+    def editor(self):
+        return self._source.editor if self._source is not None else None
+
+    @property
+    def items(self):
+        return self._source.items if self._source is not None else []
+
+    def _active(self):
+        return bool(self._source and self._source._active())
+
+    def can_edit(self):
+        return bool(self._source and self._source.can_write() and self._aktuell)
+
+    def bind(self, client, session):
+        if self._source is not None:
+            self._source.bind(client, session)
+
+    def clear_scope(self):
+        if self._source is not None:
+            self._source.clear_scope()
+            for dialog in (self._design_dialog, getattr(self, '_ausgabetypen_dialog', None)):
+                if dialog is not None:
+                    dialog.close()
+            self._aktuell = None
+            self._display_central()
+
+    def _display_central(self):
+        from ui.server_design_binding import list_types
+        list_types(self)
+
     def _panel(self, art):
+        if self._source is not None:
+            raise RuntimeError('Lokaler Typeneditor im Serverbetrieb nicht verfügbar.')
         if art == "dokument":
             if self.doktypen is None:
                 self.doktypen = DokumenttypenPanel(self.app)
@@ -3872,6 +4021,9 @@ class DokumenteTab(QWidget):
         return self.auftragstypen
 
     def _suche_geaendert(self, *_):
+        if self._source is not None:
+            self._display_central()
+            return
         # Bei dynamisch angelegten hunderten Dokument-/Auftragstypen
         # sollen nicht pro Tastendruck alle Konfigurationen und Qt-Zeilen
         # neu aufgebaut werden. Kleine Listen bleiben sofort interaktiv.
@@ -3882,6 +4034,11 @@ class DokumenteTab(QWidget):
 
     def refresh(self, *_):
         self._suche_timer.stop()
+        if self._source is not None:
+            self._display_central()
+            if not _ or isinstance(_[0], bool):
+                self._source.refresh()
+            return
         from core.typen_uebersicht import typenzeilen
         from core.beleg_kategorien import konfiguration, kategorie
         vorher = self._aktuell
@@ -3964,6 +4121,11 @@ class DokumenteTab(QWidget):
             self.refresh()
 
     def _editor_oeffnen(self, art, name):
+        if self._source is not None:
+            selected = next((e for e in self._zeilen if e['name'] == name and e['art'] == art), None)
+            if selected and self._source.can_write():
+                self._source.assign(selected['central_code'])
+            return
         if art == "vertrag":
             from ui.vertragstyp_dialog import VertragstypDialog
             VertragstypDialog(self.app, name, self).exec()
@@ -3971,6 +4133,8 @@ class DokumenteTab(QWidget):
             self._panel(art)._editor_oeffnen(name)
 
     def _duplizieren_aktuell(self):
+        if self._source is not None:
+            return
         if not self._aktuell or self._aktuell[0] == "vertrag":
             return
         import copy
@@ -4014,6 +4178,8 @@ class DokumenteTab(QWidget):
         self.refresh()
 
     def _loeschen_aktuell(self):
+        if self._source is not None:
+            return
         if not self._aktuell or self._aktuell[0] == "vertrag":
             return
         art, name = self._aktuell
@@ -4026,10 +4192,14 @@ class DokumenteTab(QWidget):
         self.refresh()
 
     def _neu(self, art):
+        if self._source is not None:
+            return
         self._panel(art)._neu()
         self.refresh()
 
     def _systemvorlagen_umschalten(self):
+        if self._source is not None:
+            return
         if not self.app._aktion_erlaubt("dokumente.systembearbeitung"):
             return QMessageBox.warning(self, "Berechtigung fehlt",
                 "Für das Bearbeiten von Systemvorlagen ist das Recht "
@@ -4047,18 +4217,23 @@ class DokumenteTab(QWidget):
         from ui.ausgabetypen_dialog import AusgabetypenDialog
         dialog=getattr(self,'_ausgabetypen_dialog',None)
         if dialog is None:
-            dialog=self._ausgabetypen_dialog=AusgabetypenDialog(self.app,parent=self)
+            dialog=self._ausgabetypen_dialog=AusgabetypenDialog(self.app,parent=self,data_source=self._source)
         dialog.refresh()
-        dialog.exec()
+        if self._source is not None:
+            self._source.refresh()
+            dialog.show()
+            dialog.raise_()
+        else:
+            dialog.exec()
 
     def _design_oeffnen(self, engine=None):
         if self._design_dialog is None:
             from ui.sizing import fit_to_screen
             self._design_dialog = QDialog(self)
             self._design_dialog.setWindowTitle("Designvorlagen bearbeiten")
-            self._design_dialog.setModal(True)
+            self._design_dialog.setModal(self._source is None)
             lay = QVBoxLayout(self._design_dialog)
-            self.design = DesignVorlagenPanel(self.app)
+            self.design = DesignVorlagenPanel(self.app, data_source=self._source)
             self.design.set_system_bearbeitung(self._systemvorlagen_bearbeiten)
             lay.addWidget(self.design)
             fit_to_screen(self._design_dialog, 1480, 830, min_w=1150, min_h=620)
@@ -4067,7 +4242,12 @@ class DokumenteTab(QWidget):
             if ix >= 0:
                 self.design.vorlagen_filter.setCurrentIndex(ix)
         self.design._vorlagen_liste_aktualisieren()
-        self._design_dialog.exec()
+        if self._source is not None:
+            self._source.refresh()
+            self._design_dialog.show()
+            self._design_dialog.raise_()
+        else:
+            self._design_dialog.exec()
 
     def open_section(self, titel):
         """Kompatibilität: Navigation von alten Shortcuts/Links."""

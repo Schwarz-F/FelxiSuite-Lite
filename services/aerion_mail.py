@@ -295,10 +295,27 @@ def mailbox_identity(a):
     return tuple(a.get(k) for k in ("address","username","imap_host","imap_port","imap_security","auth","oauth_provider","oauth_client_id"))
 
 
+def protect_fachkonto(s, old, new=None):
+    """Keep the reply identity of open travel offers available, before touching secrets."""
+    if not old or Path(storage.data_dir()).resolve()!=Path(s.data_dir):return
+    from core import reisevertrag
+    from datetime import datetime,timezone
+    profil=next((x for x in storage.load_profiles() if x.get("profil_name")==s.firma),None)
+    if not profil:return
+    cfg=reisevertrag.postfach(profil)
+    if not cfg:return
+    def identity(a):return tuple(str(a.get(k,"")).casefold() for k in ("address","imap_host","imap_port","username","imap_security"))
+    bound=(str(cfg.get("adresse","")).casefold(),str(cfg.get("host","")).casefold(),str(cfg.get("port",993)),str(cfg.get("benutzer","")).casefold(),"tls")
+    if identity(old)!=bound or (new is not None and identity(new)==bound):return
+    if any(not v.get("annahme") and datetime.fromisoformat(v["endet_utc"])>datetime.now(timezone.utc) for v in reisevertrag.angebote(profil)):
+        raise MailError("mailbox_mismatch","Dieses Antwortkonto wird für offene Reiseangebote benötigt und kann noch nicht entfernt oder geändert werden.")
+
+
 def save_account(s, values, password, ident=None, *, transport=rpc):
     prev=get_account(s,ident) if ident else None
     if ident and prev is None:raise MailError("scope")
     a=normalized_account(s,values,ident)
+    protect_fachkonto(s,prev,a)
     if a.get("oauth_provider"):raise MailError("oauth_reauth","Browser-Anmeldung erforderlich.")
     if not password and (prev is None or a["key"]!=prev["key"]):
         raise MailError("credential_missing","Bei neuen Zugangsdaten oder Serveränderungen das Passwort/Token erneut eingeben.")
@@ -327,6 +344,7 @@ def save_account(s, values, password, ident=None, *, transport=rpc):
 def remove_account(s,ident, *, transport=rpc):
     a=get_account(s,ident)
     if a is None:raise MailError("scope")
+    protect_fachkonto(s,a)
     if a.get("oauth_provider"):
         from services import aerion_local as local
         local.delete(s,"oauth",a["key"])
@@ -728,11 +746,44 @@ def set_receive_preference(s,account_id=None):
         else:c.execute("DELETE FROM receive_preferences WHERE scope=?",(s.key,))
 
 
+def bind_receive_preference(app,s,ident=None):
+    """Authorised company routing selection, no legacy credential migration."""
+    guard_company(app,s,"akt_mail_konten")
+    if ident:
+        from core import reisevertrag
+        account=get_account(s,ident)
+        profile=next((x for x in storage.load_profiles() if x.get("profil_name")==s.firma),None)
+        if not profile or not account:raise MailError("invalid_account")
+        try:reisevertrag.aerion_postfach_binden(profile,account)
+        except (ValueError,TypeError,KeyError) as exc:raise MailError("mailbox_mismatch",str(exc)) from exc
+    if not ident:
+        old=get_account(s,receive_preference(s))
+        protect_fachkonto(s,old)
+    set_receive_preference(s,ident)
+
+
+def require_reiseantwortkonto(app,record):
+    """Vor einer neuen verbindlichen Ausgabe die konfigurierte Empfangsidentität prüfen.
+
+    Prüft ausschließlich lokal gespeicherte Metadaten; kein Mailabruf/Versand.
+    """
+    from core import reisevertrag
+    firma=beleg_firma(record)
+    s=_scope_identity(app,firma)
+    profil=next((x for x in storage.load_profiles() if x.get("profil_name")==firma),None)
+    if not s or not profil or not reisevertrag.postfach(profil).get("aerion"):
+        raise MailError("invalid_account","Bitte zuerst in Firmenprofil > Mailkonten ein Aerion-Reise-Antwortkonto einrichten.")
+    ident=receive_preference(s)
+    if not ident:
+        raise MailError("invalid_account","Bitte zuerst in Firmenprofil > Mailkonten ein Aerion-Reise-Antwortkonto einrichten.")
+    _fachtransport_for(s,ident,profil)
+
+
 def fachtransport(app,profil):
-    """Erlaubter Aerion-Abruf nur für exakt dasselbe fachlich konfigurierte Postfach."""
+    """Erlaubter Aerion-Abruf nur für das zentral zugeordnete Antwortkonto."""
     s=scope(app) if app else None
     ident=receive_preference(s)
-    if not ident:return None
+    if not ident:raise MailError("invalid_account","Bitte in Firmenprofil > Mailkonten ein Aerion-Antwortkonto auswählen.")
     guard(app,s,"akt_mail_lesen")
     generation=getattr(app,"_mail_scope_generation",0)
     return _fachtransport_for(s,ident,profil,active=lambda: not getattr(app,"_gesperrt",False) and not getattr(app,"_logged_out",False) and generation==getattr(app,"_mail_scope_generation",0))
@@ -757,7 +808,7 @@ def _fachtransport_for(s,ident,profil,active=lambda:True):
         result=call(s,ident,"list",folder="INBOX",query=suche.strip('"'),search_field=suchfeld,limit=100)
         validity=result["validity"]; rows=[]
         for m in result["messages"]:
-            if not active() or Path(storage.data_dir()).resolve()!=Path(s.data_dir) or not get_account(s,ident):raise MailError("scope")
+            if not active() or Path(storage.data_dir()).resolve()!=Path(s.data_dir) or get_account(s,ident)!=a:raise MailError("scope")
             if m["size"]>reisevertrag.MAX_MAIL_BYTES:continue
             raw=base64.b64decode(call(s,ident,"read",folder="INBOX",uid=m["uid"],validity=validity)["raw"])
             match=klassifizieren(raw)
@@ -773,7 +824,7 @@ def _fachtransport_for(s,ident,profil,active=lambda:True):
 def fachvertragsabruf(app,profil):
     s=scope(app) if app else None
     ident=receive_preference(s)
-    if not ident:return None
+    if not ident:raise MailError("invalid_account","Bitte in Firmenprofil > Mailkonten ein Aerion-Antwortkonto auswählen.")
     guard(app,s,"akt_mail_lesen")
     generation=getattr(app,"_mail_scope_generation",0)
     return _fachvertragsabruf_for(s,ident,profil,active=lambda:not getattr(app,"_gesperrt",False) and not getattr(app,"_logged_out",False) and generation==getattr(app,"_mail_scope_generation",0))
@@ -785,15 +836,16 @@ def _fachvertragsabruf_for(s,ident,profil,active=lambda:True):
     from core import reisevertrag
     from datetime import datetime
     config=reisevertrag.postfach(profil)
+    a=get_account(s,ident)
     def fetch(stand):
-        if not active() or Path(storage.data_dir()).resolve()!=Path(s.data_dir) or not get_account(s,ident):
+        if not active() or Path(storage.data_dir()).resolve()!=Path(s.data_dir) or get_account(s,ident)!=a:
             raise MailError("scope")
         result=call(s,ident,"list",folder="INBOX",query=reisevertrag.BETREFF,
                     search_field="SUBJECT",after=int(stand.get("uid",0)),
                     validity=int(stand.get("uidvalidity",0) or 0),oldest=True,limit=40)
         validity=result["validity"]; rows=[]
         for m in result["messages"]:
-            if not active() or Path(storage.data_dir()).resolve()!=Path(s.data_dir) or not get_account(s,ident):
+            if not active() or Path(storage.data_dir()).resolve()!=Path(s.data_dir) or get_account(s,ident)!=a:
                 raise MailError("scope")
             try:arrival=datetime.fromisoformat(m["internal_date"])
             except (ValueError,TypeError,KeyError):arrival=None

@@ -84,6 +84,7 @@ def save(s,values,ident,state):
     validate(a)
     old=mail.get_account(s,ident) if ident else None
     if ident and old is None:raise mail.MailError("scope")
+    mail.protect_fachkonto(s,old,a)
     local.put(s,"oauth",a["key"],state,a["key"])
     try:
         with mail.db(s,write=True) as c:

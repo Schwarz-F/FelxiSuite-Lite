@@ -42,9 +42,10 @@ class ReportLabBibliothekDialog(QDialog):
     vorlage_gewaehlt = Signal(str)
     liste_aktualisiert = Signal()
 
-    def __init__(self, app=None, parent=None, *, eingebettet=False):
+    def __init__(self, app=None, parent=None, *, eingebettet=False, data_source=None):
         super().__init__(parent)
         self.app = app
+        self._source = data_source
         self._eingebettet = bool(eingebettet)
         if eingebettet:
             # Der Bibliotheks-Controller ist nur noch ein Widget innerhalb von
@@ -57,7 +58,7 @@ class ReportLabBibliothekDialog(QDialog):
             self.resize(1020, 650)
         self._tasks = []
         self._beobachtete_bibliotheken = set()
-        self._bibliothek = Bibliothek(library_dir())
+        self._bibliothek = Bibliothek(library_dir()) if data_source is None else None
 
         root = QVBoxLayout(self)
         from ui.bedienhinweise import als_kurzinfo
@@ -141,6 +142,8 @@ class ReportLabBibliothekDialog(QDialog):
         self._watch = QTimer(self)
         self._watch.setInterval(1100)
         self._watch.timeout.connect(self._check_processes)
+        if self._source is not None:
+            self._source.changed.connect(self.refresh)
         self.refresh()
 
     def _darf_vertragsvorlagen(self):
@@ -211,6 +214,8 @@ class ReportLabBibliothekDialog(QDialog):
         return self._bibliothek
 
     def vorlage_aktivierbar(self, ident):
+        if self._source is not None:
+            return bool(self._source.can_write() and self._source.selected(ident))
         from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
         if not ident:
             return False
@@ -261,6 +266,16 @@ class ReportLabBibliothekDialog(QDialog):
             QMessageBox.warning(self, "Vorlagenbibliothek", str(exc))
 
     def _auswahl_aktualisieren(self):
+        if self._source is not None:
+            writable = self._source.can_write()
+            self.btn_new.setEnabled(writable)
+            self.btn_open.setEnabled(bool(writable and self.auswahl()))
+            for btn in (self.btn_copy, self.btn_restore, self.btn_archive,
+                        self.btn_activate, self.btn_default, self.btn_import, self.btn_system):
+                btn.setEnabled(False)
+            for button, action in self._menu_actions:
+                action.setEnabled(button.isEnabled())
+            return
         selected = bool(self.auswahl()) and self.vorlage_bearbeitbar(self.auswahl())
         for name in ("btn_open", "btn_copy", "btn_restore", "btn_archive",
                      "btn_activate", "btn_default"):
@@ -293,6 +308,8 @@ class ReportLabBibliothekDialog(QDialog):
         return item.data(Qt.UserRole) if item else None
 
     def _starten(self, ident):
+        if self._source is not None:
+            return self._source.open_selected(ident)
         try:
             from integrations.reportlab_designer.field_catalog import exportieren
             if not self.vorlage_bearbeitbar(ident):
@@ -339,6 +356,8 @@ class ReportLabBibliothekDialog(QDialog):
         self._starten(meta["id"])
 
     def systemformular_uebernehmen(self):
+        if self._source is not None:
+            return
         """Editierbaren Layout-Nachbau anlegen, ohne den aktiven PDF-Builder zu ändern."""
         from integrations.reportlab_designer.system_templates import (
             VORLAGEN, vorlage_in_bibliothek_uebernehmen)
@@ -361,6 +380,8 @@ class ReportLabBibliothekDialog(QDialog):
         self._starten(meta["id"])
 
     def importieren(self):
+        if self._source is not None:
+            return
         """Vorhandene Standalone-Designer-JSONs sicher übernehmen."""
         file_path, _ = QFileDialog.getOpenFileName(
             self, "Designer-Vorlage importieren", "", "ReportLab Designer JSON (*.json)")
@@ -386,6 +407,8 @@ class ReportLabBibliothekDialog(QDialog):
         self._starten(ident)
 
     def duplizieren(self):
+        if self._source is not None:
+            return
         ident = self.auswahl()
         if not ident:
             return
@@ -406,6 +429,8 @@ class ReportLabBibliothekDialog(QDialog):
         self._starten(meta["id"])
 
     def wiederherstellen(self):
+        if self._source is not None:
+            return
         ident = self.auswahl()
         if not ident:
             return
@@ -454,6 +479,8 @@ class ReportLabBibliothekDialog(QDialog):
         return ident, chosen, ""
 
     def aktivieren(self):
+        if self._source is not None:
+            return
         try:
             ident, typ, firma = self._zuordnungs_parameter()
             from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
@@ -473,6 +500,8 @@ class ReportLabBibliothekDialog(QDialog):
             QMessageBox.warning(self, "ReportLab", str(exc))
 
     def standard_wiederherstellen(self):
+        if self._source is not None:
+            return
         try:
             ident, typ, firma = self._zuordnungs_parameter()
             self.bibliothek_fuer(ident).zuordnen(None, typ)
@@ -484,6 +513,8 @@ class ReportLabBibliothekDialog(QDialog):
             QMessageBox.warning(self, "ReportLab", str(exc))
 
     def archivieren(self):
+        if self._source is not None:
+            return
         ident = self.auswahl()
         if not ident or not self.vorlage_bearbeitbar(ident):
             return

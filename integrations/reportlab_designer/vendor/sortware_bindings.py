@@ -39,7 +39,7 @@ FIELD_GROUPS = [
         ("menge", "Menge"), ("einheit", "Einheit"), ("preis", "Einzelpreis"),
         ("mwst", "MwSt. %"), ("gesamt", "Positionssumme"),
         ("preis_fmt", "Einzelpreis formatiert"),
-        ("gesamt_fmt", "Positionssumme formatiert") ]},
+        ("gesamt_fmt", "Positionssumme formatiert"), ("rabatt_fmt", "Positionsrabatt"), ("belastung_fmt", "Originalbelastung und Rabattabzug") ]},
 ]
 
 
@@ -221,7 +221,14 @@ def sortware_context(firma, kunde, beleg, positionen):
     # Personen-/Kundendaten. Originalschlüssel können Punkte enthalten.
     result = {"firma": f, "kunde": k, "beleg": b,
               "custom": custom, "formular": custom, "positionen": []}
-    for ix, item in enumerate((positionen or [])[:_MAX_ROWS], 1):
+    positions=positionen or []
+    # The server-only renderer passes frozen rows without local rebate links.
+    # Local native document presentation uses the shared projection; no local
+    # storage import or lookup is needed on the server.
+    if any(item.get("doc_rabatt_ziel") or item.get("pos_rabatt_ziel") for item in positions if isinstance(item,dict)):
+        from core.dokument_rabatt import druckpositionen
+        positions=druckpositionen(positions)
+    for ix, item in enumerate(positions[:_MAX_ROWS], 1):
         row = _obj(item)
         if not row:
             continue
@@ -231,6 +238,9 @@ def sortware_context(firma, kunde, beleg, positionen):
         for key in ("preis", "gesamt"):
             val = _decimal(row.get(key))
             row.setdefault(key + "_fmt", f"{val:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " EUR")
+        if row.get("_rabatt_gebunden"):
+            row["belastung_fmt"]=f"{row['belastung_brutto']:.2f} EUR\n-{row['rabatt_abzug']:.2f} EUR"
+        else:row.setdefault("belastung_fmt",row["gesamt_fmt"])
         # Der ReportLab-Designer erhält dieselben leeren Spalten wie
         # Word, Qt-Tabelle und A4-Builder. Rechenwerte im Record bleiben
         # numerisch und werden nicht verändert.
@@ -317,7 +327,7 @@ def bild_quelle(ident, context):
                 import base64
                 mime = "image/jpeg" if Path(path).suffix.lower() in (".jpg", ".jpeg") else "image/png"
                 return "data:" + mime + ";base64," + base64.b64encode(Path(path).read_bytes()).decode("ascii")
-    if ident in ("zahlung.qr", "gutschein.barcode"):
+    if ident in ("zahlung.qr", "zahlung.paypal_qr", "gutschein.barcode"):
         return (context.get("images") or {}).get(ident, "")
     if (ident.startswith("bild.") and len(ident) <= 120 and _CUSTOM_FIELD_KEY.fullmatch(ident[5:])) or re.fullmatch(r"hotel[1-9][0-9]*\.foto",ident):
         src = (context.get("custom") or {}).get(ident)

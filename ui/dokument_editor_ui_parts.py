@@ -238,13 +238,19 @@ class DokumentEditorUiMixin:
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         layout.addWidget(self.table,1);outer.addWidget(self.gb_p,1)
         self.total=QLabel();layout.addWidget(self.total)
-        self.error=QLabel("Nur unverbindlicher Entwurf. Keine Ausstellung, Bestandsbuchung oder Zahlung.")
-        if context.unknown:self.error.setText(self.error.text()+" Für Lieferschein/Leistungsnachweis fehlt die Positionsart bei "+str(context.unknown)+" Position(en).")
+        self._followup_default_status="Nur unverbindlicher Entwurf. Keine Ausstellung, Bestandsbuchung oder Zahlung."
+        if context.unknown:self._followup_default_status+=" Für Lieferschein/Leistungsnachweis fehlt die Positionsart bei "+str(context.unknown)+" Position(en)."
+        self.error=QLabel(self._followup_default_status)
         self.error.setWordWrap(True);outer.addWidget(self.error)
+        def reset_check(*_):
+            if self._server_draft_context is not None and self.error.text()!=self._followup_default_status:
+                self.error.setText(self._followup_default_status)
+        for field in self._followup_fields.values():field.textChanged.connect(reset_check)
         def render():
             if self._server_draft_context is None:return
             kind=self.typ_combo.currentData()
             if context.allow_details:
+                reset_check()
                 if self._followup_tabs.count()>1:self._followup_tabs.removeTab(1)
                 page=self._followup_pages.get(kind)
                 if page is not None:self._followup_tabs.addTab(page,{"Bestellbestätigung":"Termin","Lieferschein":"Lieferdaten","Leistungsnachweis":"Leistungsdaten"}[kind])
@@ -256,12 +262,38 @@ class DokumentEditorUiMixin:
                     self.table.setItem(i,col,QTableWidgetItem(value))
             self.total.setText(fmt_eur(data["totals"]["gross"])+" brutto" if kind=="Bestellbestätigung" else "")
         self.typ_combo.currentIndexChanged.connect(render);render()
-        footer=QHBoxLayout();footer.addStretch()
+        footer=QHBoxLayout()
+        if context.allow_details:
+            self._followup_check_button=QPushButton("Daten prüfen")
+            self._followup_check_button.setProperty("class","secondary")
+            self._followup_check_button.setToolTip("Fehlende Datums- und Lieferadressangaben prüfen")
+            self._followup_check_button.clicked.connect(self._server_followup_check)
+            footer.addWidget(self._followup_check_button)
+        footer.addStretch()
         close=QPushButton("Abbrechen" if context.editable else "Schließen");close.setProperty("class","secondary");close.clicked.connect(self.reject);footer.addWidget(close)
         if context.editable:
             self.btn_ok=QPushButton("Entwurf speichern");self.btn_ok.clicked.connect(self.accept);footer.addWidget(self.btn_ok)
         outer.addLayout(footer)
         fit_to_screen(self,900,740,min_w=500,min_h=450)
+
+    def _server_followup_check(self):
+        from server.followup_details import LABELS, missing_draft_details
+        context=self._server_draft_context
+        if context is None or not context.valid_host(self.app):return
+        kind=self.typ_combo.currentData()
+        if kind not in context.options or not context.allow_details:return
+        try:
+            missing=missing_draft_details(kind,self._server_followup_values(kind))
+        except ValueError as exc:
+            self.error.setText(str(exc));return
+        if missing:
+            self.error.setText("Fehlende Angaben für die Vorbereitung: "+", ".join(LABELS[key] for key in missing)+". Der Entwurf bleibt speicherbar.")
+            first=missing[0]
+            page_index=0 if first=="document_date" else 1
+            if self._followup_tabs.count()>page_index:self._followup_tabs.setCurrentIndex(page_index)
+            self._followup_fields[first].setFocus()
+        else:
+            self.error.setText("Datums- und Lieferadressprüfung abgeschlossen. Keine Freigabe zur verbindlichen Ausgabe.")
 
     def _server_followup_values(self,kind):
         from server.followup_details import COMMON,TYPED,normalize_details
@@ -715,7 +747,7 @@ class DokumentEditorUiMixin:
         # der große Positions-Editor öffnet sich nur noch über ⛶.
         # Freitext und Leerzeilen gehören als editierbare Positionen
         # in diese Tabelle; es gibt kein zusätzliches Textfeld.
-        self._pos_setup_table(mit_freitext=True)
+        self._pos_setup_table(mit_freitext=True,rabattspalte=True)
         vp.addWidget(self.table, 1)
 
         prow = QHBoxLayout()
@@ -823,6 +855,22 @@ class DokumentEditorUiMixin:
         self.zahlungs_girocode.toggled.connect(self._update_preview)
         details_form.addRow("Konto:", self.zahlungs_konto)
         details_form.addRow("", self.zahlungs_girocode)
+        self.zahlungs_paypal_email = QLineEdit()
+        self.zahlungs_paypal_link = QLineEdit()
+        self.zahlungs_paypal_link.setPlaceholderText("https://paypal.me/Name")
+        self.zahlungs_paypal_qr = QCheckBox("PayPal-QR auf dem Beleg ausgeben")
+        default = (self.rec or {}).get("zahlung") or {}
+        if self.rec is None:
+            try:default=self.app.get_company_data() or {}
+            except Exception:default={}
+        self.zahlungs_paypal_email.setText(default.get("paypal_email") or "")
+        self.zahlungs_paypal_link.setText(default.get("paypal_link") or "")
+        self.zahlungs_paypal_qr.setChecked(bool(default.get("paypal_qr_anzeigen")))
+        for field in (self.zahlungs_paypal_email,self.zahlungs_paypal_link):field.textChanged.connect(self._update_preview)
+        self.zahlungs_paypal_qr.toggled.connect(self._update_preview)
+        details_form.addRow("PayPal-E-Mail:",self.zahlungs_paypal_email)
+        details_form.addRow("PayPal.Me-Link:",self.zahlungs_paypal_link)
+        details_form.addRow("",self.zahlungs_paypal_qr)
         zahlung_spalte.addWidget(self.zahlungs_details)
         self._zahlungsdetails_konten_laden()
         self._zahlungsdetails_aktualisieren()

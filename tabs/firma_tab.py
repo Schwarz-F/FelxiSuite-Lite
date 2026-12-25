@@ -9,7 +9,19 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QAbstractItemView,
     QSplitter, QTreeWidget, QTreeWidgetItem, QTabWidget, QComboBox, QToolButton)
 
-from core.storage import load_profiles, load_last_profile_name, save_last_profile_name
+def load_profiles(*args, **kwargs):
+    from core import storage
+    return storage.load_profiles(*args, **kwargs)
+
+
+def load_last_profile_name(*args, **kwargs):
+    from core import storage
+    return storage.load_last_profile_name(*args, **kwargs)
+
+
+def save_last_profile_name(*args, **kwargs):
+    from core import storage
+    return storage.save_last_profile_name(*args, **kwargs)
 from core.firmen_snapshot import company_data_to_storage, storage_to_company_data
 from core.record_operations import DatensatzKonflikt
 from application.firmen_service import FirmenService
@@ -117,6 +129,10 @@ class FirmaTab(QWidget):
         app.e_ustid = QLineEdit("USt-IdNr. DE123456789")
         self.e_steuernummer = QLineEdit()
         self.e_steuernummer.setObjectName("firmaSteuernummer")
+        self.e_paypal_email = QLineEdit()
+        self.e_paypal_email.setPlaceholderText("zahlung@unternehmen.de")
+        self.e_paypal_link = QLineEdit()
+        self.e_paypal_link.setPlaceholderText("https://paypal.me/Name")
         app.t_footer = QPlainTextEdit("Danke für Ihren Einkauf!")
         app.t_footer.setFixedHeight(50)
         self.cb_lieferant = QCheckBox('Kann auch als Lieferant ausgewählt werden')
@@ -126,14 +142,11 @@ class FirmaTab(QWidget):
         form.addRow("Adresse:", app.t_adresse)
         form.addRow("Kontakt:", app.e_kontakt)
         form.addRow("E-Mail:", app.e_email_firma)
-        self.b_reisevertraege = _formularaktion(
-            "Postfach und Reiseverträge öffnen",
-            '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
-            "#6fbf92", self._reisevertraege)
-        form.addRow('Reiseverträge:', self.b_reisevertraege)
         form.addRow("Telefon:", app.e_telefon_firma)
         form.addRow("USt-IdNr.:", app.e_ustid)
         form.addRow("Steuernummer:", self.e_steuernummer)
+        form.addRow("PayPal-E-Mail:",self.e_paypal_email)
+        form.addRow("PayPal.Me-Link:",self.e_paypal_link)
         self.e_profil = QLineEdit()
         form.insertRow(0, "Profilname:", self.e_profil)
         self.lbl_logo = QLabel("Kein Logo")
@@ -147,7 +160,7 @@ class FirmaTab(QWidget):
         form.addRow("Fußzeile:", app.t_footer)
         self.e_name = app.e_firma
         if self._server_source:
-            for field in (self.cb_lieferant, self.b_reisevertraege, self.logo_aktionen):
+            for field in (self.cb_lieferant, self.logo_aktionen, self.e_paypal_email, self.e_paypal_link):
                 form.setRowVisible(field, False)
                 field.setEnabled(False)
         self.detail_tabs.addTab(form_scroll(gb2, rahmen=False, detail=True), "Stammdaten")
@@ -395,17 +408,18 @@ class FirmaTab(QWidget):
             self.b_save.setEnabled(writable)
             self.b_save.setVisible(writable)
             self.b_delete.hide()
-            self.b_reisevertraege.setEnabled(False)
             self.logo_aktionen.setEnabled(False)
             self.konten_table.setEditTriggers(QTableWidget.NoEditTriggers)
             return
+        self.e_paypal_email.setReadOnly(not editing)
+        self.e_paypal_link.setReadOnly(not editing)
         self.e_profil.setReadOnly(not editing or bool(self._geladenes_profil))
         self.konten_table.setEditTriggers(
             QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed if editing
             else QTableWidget.NoEditTriggers)
         self.b_save.setEnabled(editing)
-        self.b_delete.setEnabled(bool(self._geladenes_profil))
-        self.b_reisevertraege.setEnabled(bool(self._geladenes_profil))
+        session=getattr(self.app,"session",None)
+        self.b_delete.setEnabled(bool(self._geladenes_profil) and (session is None or (session.darf("tab_einstellungen") and session.darf("akt_loeschen"))))
         self.mail_panel._buttons()
         self.logo_aktionen.setEnabled(editing)
         self.logo_aktionen.stift.setEnabled(editing)
@@ -414,29 +428,6 @@ class FirmaTab(QWidget):
         if callable(aktualisieren):
             aktualisieren()
 
-    def _reisevertraege(self):
-        if self._server_source:return False
-        if not self._geladenes_profil:
-            return
-        session = getattr(self.app, 'session', None)
-        if session is not None and not session.darf('akt_auftraege_workflow'):
-            QMessageBox.information(self, 'Reiseverträge', 'Für Reiseverträge ist das Auftragsworkflow-Recht erforderlich.')
-            return
-        profil, version = self.repo.hole(self._geladenes_profil)
-        if profil:
-            if not any(profil.get(key) for key in ('id', 'uuid', 'uid')):
-                try:
-                    profil = FirmenService(self.repo).speichern(
-                        profil, original_name=self._geladenes_profil, erwartet=version)
-                    self._profil_fingerprint = self.repo.hole(self._geladenes_profil)[1]
-                except (DatensatzKonflikt, ValueError, RuntimeError, OSError) as exc:
-                    QMessageBox.warning(self, 'Reiseverträge', str(exc))
-                    return
-            from ui.reisevertraege_dialog import ReisevertraegeDialog
-            dialog = ReisevertraegeDialog(profil, session, self)
-            dialog.setAttribute(Qt.WA_DeleteOnClose)
-            dialog.exec()
-
     def _form_daten(self):
         app = self.app
         return {"name": app.e_firma.text().strip(),
@@ -444,6 +435,7 @@ class FirmaTab(QWidget):
                 "kontakt": app.e_kontakt.text().strip(), "email": app.e_email_firma.text().strip(),
                 "telefon": app.e_telefon_firma.text().strip(), "ustid": app.e_ustid.text().strip(),
                 "steuernummer": self.e_steuernummer.text().strip(),
+                "paypal_email":self.e_paypal_email.text().strip(), "paypal_link":self.e_paypal_link.text().strip(),
                 "konten": self._collect_konten(), "logo_path": self._logo_pfad,
                 "footer": app.t_footer.toPlainText().strip()}
 
@@ -467,6 +459,11 @@ class FirmaTab(QWidget):
                 values={k:v for k,v in values.items() if self._server_baseline.get(k)!=v}
                 if not values:return False
             return self.app._save_shared_company(values,self._profil_fingerprint)
+        from core.paypal_zahlung import validierungsfehler
+        fehler=validierungsfehler({"methoden":["PayPal"],"paypal_email":self.e_paypal_email.text().strip(),"paypal_link":self.e_paypal_link.text().strip()})
+        if fehler:
+            QMessageBox.warning(self,"PayPal",fehler)
+            return False
         name = self._geladenes_profil or self.e_profil.text().strip()
         if not name or not self.app.e_firma.text().strip():
             QMessageBox.warning(self, "Firmenprofil", "Bitte Profilname und Unternehmen eingeben.")
@@ -495,6 +492,10 @@ class FirmaTab(QWidget):
 
     def delete_selected_profile(self):
         if self._server_source:return False
+        session=getattr(self.app,"session",None)
+        if session is not None and not (session.darf("tab_einstellungen") and session.darf("akt_loeschen")):
+            QMessageBox.information(self,"Firmenprofil löschen","Für das Löschen von Firmenprofilen ist das Löschrecht erforderlich.")
+            return False
         name = self._geladenes_profil
         if not name or QMessageBox.question(
                 self, "Firmenprofil löschen", f"Profil „{name}“ löschen?") != QMessageBox.Yes:
@@ -524,6 +525,8 @@ class FirmaTab(QWidget):
             feld.setText(company.get(key) or "")
         custom = company.get("formular_werte") or {}
         self.e_steuernummer.setText(company.get("steuernummer") or custom.get("steuernummer") or "")
+        self.e_paypal_email.setText(company.get("paypal_email") or "")
+        self.e_paypal_link.setText(company.get("paypal_link") or "")
         footer = company.get("footer")
         if not isinstance(footer, str) and self._server_source:
             footer = ""

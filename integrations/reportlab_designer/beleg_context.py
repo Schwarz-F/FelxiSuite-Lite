@@ -141,6 +141,11 @@ def _belegbilder(rec, company):
                     os.unlink(path)
                 except FileNotFoundError:
                     pass
+    from core.paypal_zahlung import qr_png_data
+    try:
+        paypal_qr = qr_png_data(rec)
+        if paypal_qr:images["zahlung.paypal_qr"]=paypal_qr
+    except (ImportError,ValueError,OSError):pass
     return images
 
 

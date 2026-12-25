@@ -253,7 +253,7 @@ QMenu#ribbonSubMenu::item:selected {{ background: rgba(33,115,70,.35); }}
 QPushButton#FileTab {{ background: {EXCEL_GREEN}; border: none;
     color: white; border-radius: 4px; font-weight: 600; }}
 QPushButton#FileTab:hover {{ background: {EXCEL_GREEN_HOVER}; }}
-QPushButton#RibbonCollapse {{ background: transparent; color: #8a8a8a;
+QPushButton#RibbonCollapse {{ background: transparent; color: {TEXT};
     border: none; border-radius: 4px; padding: 0; }}
 QPushButton#RibbonCollapse:hover {{ background: #2d2d2e; color: {TEXT}; }}
 /* Pfeile sind reine Navigationselemente, keine grünen Aktionsbuttons. */
@@ -265,7 +265,7 @@ QPushButton#ribbonTabArrow:disabled {{ background: transparent; color: #555555; 
 /* ---------- Bandkörper ---------- */
 QFrame#ribbonBody {{ border: none; background: {BG_PANEL};
     border-radius: 0; }}
-QFrame#compactCommandRibbon, QFrame#browserCommandRibbon {{
+QFrame#compactCommandRibbon {{
     background: {BG_PANEL}; border: 0; border-bottom: 1px solid {BORDER}; }}
 QFrame#compactCommandRibbon QToolButton {{ background: transparent; border: 0;
     padding: 2px 5px; border-radius: 4px; }}
@@ -370,9 +370,5 @@ def build_app_qss(modern_tabellen=True):
 
 
 def build_server_qss():
-    """Gemeinsame Sortware-Ribbon-/Tabellenoptik ohne lokale Theme-/Datenquelle.
-
-    Der Serverpilot lädt bewusst keine lokalen Profil-/Theme-Einstellungen;
-    die im Pilot sichtbaren Bedienelemente verwenden dieselben Standardregeln.
-    """
-    return "\n".join((APP_QSS, TABELLEN_QSS_MODERN, RIBBON_QSS, POS_KATEGORIEN_QSS))
+    """Exact common default styling, without access to local profiles."""
+    return build_app_qss()

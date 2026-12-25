@@ -40,6 +40,8 @@ def zahlung_text_lines(zahlung):
             lines.append(f"  IBAN: {prim['iban']}")
             if prim.get("bic"):
                 lines.append(f"  BIC:  {prim['bic']}")
+    from core.paypal_zahlung import paypal_zeilen
+    lines.extend(paypal_zeilen(zahlung))
     return lines
 
 def doc_meta_lines(doc_meta):
@@ -151,6 +153,27 @@ def bewirtung_lines(kasse_info, w=None):
 # ---------------------------------------------------------------------------
 # Zentrale Instruktionsliste (EPL + ZPL rendern identisch)
 # ---------------------------------------------------------------------------
+def bon_positionen(items):
+    """Bon-only projection: concise labels, linked deductions under their article.
+
+    Never mutate the accounting rows; each original amount and tax rate remains
+    exactly once in the output, including separate document-wide deductions.
+    """
+    from core.dokument_rabatt import rabattgruppen, ist_positionsrabatt, ist_belegrabatt
+    rows = list(items)
+    groups = rabattgruppen(rows)
+    linked = {j for indices in groups.values() for j in indices}
+    order = [j for i in range(len(rows)) if i not in linked
+             for j in (i, *groups.get(i, []))]
+    for i in order:
+        row = rows[i]
+        if (ist_positionsrabatt(row) or row.get("pos_rabatt_id")
+                or ist_belegrabatt(row)):
+            yield dict(row, name="Rabatt", beschreibung="")
+        else:
+            yield row
+
+
 def build_bon_instructions(header_lines, items, footer_lines, zahlung=None,
                            qr_path=None, kasse_info=None, logo_path=None,
                            doc_typ=None, doc_meta=None):
@@ -237,7 +260,7 @@ def build_bon_instructions(header_lines, items, footer_lines, zahlung=None,
     def r_items():
         line()
         ohne_preise = doc_typ == "Lieferschein"          # NEU
-        for it in items:
+        for it in bon_positionen(items):
             texts([it["name"]])
             if it.get("beschreibung"):
                 texts([f"  {it['beschreibung']}"])

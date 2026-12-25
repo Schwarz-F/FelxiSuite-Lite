@@ -21,6 +21,9 @@ class MailService:
             return self._mahnentwurf(rec, mahn_stufe, attachment, ausloeser)
         if reisevertrag.aktiv(rec):
             try:
+                if app is not None:
+                    from services.aerion_mail import require_reiseantwortkonto
+                    require_reiseantwortkonto(app,rec)
                 angebot = reisevertrag.bereitstellen(rec)
                 from services.tmp_datei import beleg_temp_datei
                 pdf = beleg_temp_datei('Reiseangebot', f"{angebot['nummer']}_{angebot['code'][:8]}", '.pdf')

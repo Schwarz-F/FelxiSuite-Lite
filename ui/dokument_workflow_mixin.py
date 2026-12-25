@@ -108,6 +108,9 @@ class DokumentWorkflowMixin:
                     "Text (Bemerkung/Freitext) eingeben – sonst ist das "
                     "Dokument leer.")
         zahlung = self._zahlung()
+        from core.paypal_zahlung import validierungsfehler
+        paypal_fehler=validierungsfehler(zahlung)
+        if paypal_fehler:return QMessageBox.warning(self,"PayPal",paypal_fehler)
         ist_kreditor = (self.typ == "Rechnung" and
                         ((getattr(self, "_import_modus", False) and
                           self.import_richtung.currentData() == "eingang") or
@@ -136,7 +139,8 @@ class DokumentWorkflowMixin:
                     self, "Rabatt", "Der Rabattbetrag muss > 0 sein.")
             from core.berechnung import nachlass_betrag, brutto_summe
             try:
-                nachlass_betrag(brutto_summe([it for it in self.items if not str(it.get("name", "")).startswith("Rabatt")]),
+                from core.dokument_rabatt import belegrabatt_basis
+                nachlass_betrag(brutto_summe(belegrabatt_basis(self.items)),
                                 wert,self.rabatt_einheit.currentText())
             except ValueError as exc:
                 return QMessageBox.information(self,"Rabatt",str(exc))
@@ -351,6 +355,9 @@ class DokumentWorkflowMixin:
         Rechnung wird im Workflow auf Lieferschein/Leistungsnachweis
         ausgestellt). Versanddialog dynamisch je erzeugtem Dokument."""
         zahlung = self._zahlung()
+        from core.paypal_zahlung import validierungsfehler
+        paypal_fehler=validierungsfehler(zahlung)
+        if paypal_fehler:return QMessageBox.warning(self,"PayPal",paypal_fehler)
         if self._aktive_formular_cfg().get("zahlung", "pflicht") == "pflicht" \
                 and (not zahlung or not zahlung["methoden"]):
             return QMessageBox.information(

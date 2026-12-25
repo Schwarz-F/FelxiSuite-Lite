@@ -342,21 +342,19 @@ class MacFensterGlas(QObject):
         if self.aktiv:
             qss = self._basis_qss + _glas_qss(palette, self.stufe, nativ=True,
                                                dialog_root=isinstance(w, QDialog))
-            # Sidebar-/Browser-Varianten bleiben auf macOS anwählbar.
+            # Sidebar bleibt auch auf macOS anwählbar.
             # Die konkreten Objektrollen ergänzen den gemeinsamen Ribbon-Stil.
             gruppe, karte = _DECKKRAFT[self.stufe][1:]
             panel = palette.color(QPalette.ToolTipBase)
             base = palette.color(QPalette.Window)
             qss += f"""
-#fensterglasShell QFrame#sidebar, #fensterglasShell QFrame#browserCommandRibbon {{
+#fensterglasShell QFrame#sidebar {{
     background-color: {_rgba(panel, gruppe)}; }}
 #fensterglasShell QFrame#topbar {{
     background-color: {_rgba(base, gruppe)}; }}
-#fensterglasShell QWidget#mainCol, #fensterglasShell QWidget#browserWorkspace,
+#fensterglasShell QWidget#mainCol,
 #fensterglasShell QWidget#navHost, #fensterglasShell QWidget#subNavHost {{
     background-color: transparent; }}
-#fensterglasShell QPushButton#moduleLauncherCard {{
-    background-color: {_rgba(panel, karte)}; }}
 """
         else:
             qss = _root_style(w, self._basis_qss, palette.color(QPalette.Window))

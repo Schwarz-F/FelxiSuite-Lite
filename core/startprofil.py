@@ -96,6 +96,17 @@ def _start(source, *, settings=None, popen=None):
         raise
 
 
+def waehle_betriebsart(mode, url=None, *, settings=None):
+    """Only persist an explicitly chosen mode. No subprocess or local DB access."""
+    if mode=="server":
+        from services.server_client import server_url
+        url=server_url(url)
+    elif mode!="lokal" or url is not None:
+        raise ValueError("Ungültige Betriebsart.")
+    _speichere_betriebsart(mode,url,settings=settings)
+    return mode,url
+
+
 def starte_mit_server(url, *, settings=None, popen=None):
     from services.server_client import server_url
     url=server_url(url)

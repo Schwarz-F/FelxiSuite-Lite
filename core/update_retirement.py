@@ -16,6 +16,8 @@ EXECUTABLES = frozenset({
     "tools/start_macos.command",
     "integrations/aerion_engine/sortware-mail-darwin-arm64",
     "integrations/aerion_engine/sortware-mail-darwin-amd64",
+    "integrations/aerion_engine/sortware-server-mail-linux-amd64",
+    "integrations/aerion_engine/sortware-server-mail-linux-arm64",
 })
 PROGRAM_ROOTS = frozenset({
     "application", "assets", "bon", "compatibility", "core", "documents",

@@ -45,7 +45,12 @@ def overview(request:Request,cursor:UUID|None=Query(None),limit:int=Query(100,ge
              """
         args=(*scope,*scope)
         if request.app.state.db.config.followup_draft_pilot:
-            sql+=" UNION ALL SELECT f.id,COALESCE(d.revision,1),f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date'),NULL::text,NULL::timestamptz FROM followup_drafts f LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id) WHERE f.tenant_id=%s AND f.company_id=%s"
+            archive_join=""
+            archive_data=""
+            if request.app.state.db.config.confirmation_archive_pilot:
+                archive_join=" LEFT JOIN confirmation_archive ca USING(tenant_id,company_id,id)"
+                archive_data=" || jsonb_build_object('archive_number',ca.number,'archive_revision',ca.draft_revision)"
+            sql+=" UNION ALL SELECT f.id,COALESCE(d.revision,1),f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date')"+archive_data+",NULL::text,NULL::timestamptz FROM followup_drafts f LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id)"+archive_join+" WHERE f.tenant_id=%s AND f.company_id=%s"
             args+=scope
         sql+=") AS combined"
         if cursor is not None:sql+=" WHERE id>%s";args+=(cursor,)
@@ -67,6 +72,11 @@ def overview(request:Request,cursor:UUID|None=Query(None),limit:int=Query(100,ge
             elif data.get("status")=="followup_draft":
                 data={k:data[k] for k in ("status","kind","parent_id","parent_revision","parent_number","company_profile_revision","external_issuance","stock_effect","totals","document_date")}
                 data["customer_snapshot"]={k:row["data"]["customer_snapshot"][k] for k in ("name","kundennr")}
+                archive_no=row["data"].get("archive_number")
+                if archive_no is not None:
+                    if data["kind"]!="Bestellbestätigung" or row["data"].get("archive_revision")!=row["revision"]:
+                        raise HTTPException(409,"Invalid archived follow-up overview")
+                    data["archive_number"]=archive_no
                 if data["totals"] is not None:data["totals"]={k:data["totals"][k] for k in ("gross","currency")}
             items.append({"id":str(row["id"]),"revision":row["revision"],"data":data})
         return {"items":items,"next_cursor":items[-1]["id"] if len(rows)>limit else None}

@@ -36,7 +36,8 @@ from pos.dialoge import (BarzahlungDialog, TrinkgeldDialog, SplitZahlungDialog,
                          ABRECHNUNGS_OPTIONEN)
 from pos.shortcuts import ShortcutManager
 from pos.steuer_modus import steuerfelder, modus_anwenden, artikelpreis, variabel
-from pos.rabatt_verteilung import neu_verteilen as _rabatte_verteilen
+from pos.rabatt_verteilung import (neu_verteilen as _rabatte_verteilen, rabattfaehig,
+                                     positionsnachlaesse, positionsrabatt_setzen)
 from application.lagerbewegung_service import LagerbewegungService
 from application.gutschein_service import GutscheinService
 from application.kassenbuch_service import KassenBuchungsService
@@ -412,16 +413,18 @@ class KasseTab(QWidget):
         # Abfrage kommt beim Klick auf RECHNUNG (KundenTouchDialog).
         self._kunde_name = ""
 
-        self.cart_table = QTableWidget(0, 4)
+        self.cart_table = QTableWidget(0, 5)
         self.cart_table.setHorizontalHeaderLabels(
-            ["Artikel", "Menge", "Einzel", "Summe"])
+            ["Artikel", "Menge", "Einzel", "Rabatt", "Summe"])
         header = self.cart_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c, width in ((1, 74), (2, 96), (3, 118)):
+        for c, width in ((1, 74), (2, 96), (3, 108), (4, 118)):
             header.setSectionResizeMode(c, QHeaderView.Fixed)
             self.cart_table.setColumnWidth(c, width)
         self.cart_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.cart_table.cellDoubleClicked.connect(self._rabattzelle_oeffnen)
         self.cart_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.cart_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.cart_table.setAlternatingRowColors(True)
         # Warenkorbpositionen werden direkt per Zeilenklick ausgewählt;
         # der native Nummernrand war dafür nicht nötig.
@@ -454,7 +457,7 @@ class KasseTab(QWidget):
             b = QPushButton(text)
             if text == "%":
                 self.b_rabatt = b
-                b.setToolTip("Rabatt auf den gesamten Warenkorb")
+                b.setToolTip("Rabatt auf die ausgewählte Position oder den gesamten Beleg")
                 b.setAccessibleName("Rabatt")
             b.setProperty("class", rolle)
             b.setFixedHeight(52)
@@ -1370,14 +1373,35 @@ class KasseTab(QWidget):
             self._render()
 
     def _sel_row(self):
-        rows = {i.row() for i in self.cart_table.selectedIndexes()}
+        rows = {i.row() for i in self.cart_table.selectedIndexes()
+                if not self.cart_table.isRowHidden(i.row())}
         return min(rows) if rows else None
+
+    def _auswahl_aktuell(self, items, gruppe):
+        return (getattr(self, "_rabatt_anzeigestand", None) == items
+                and getattr(self, "_rabatt_anzeigegruppe", None) == (gruppe or {}).get("id"))
+
+    def _auswahl_veraltet(self):
+        self._render()
+        return QMessageBox.warning(self, "Beleg", "Der Beleg wurde geändert. Bitte die Position erneut auswählen.")
+
+    def _rabattzelle_oeffnen(self, row, column):
+        if column != 3 or self.cart_table.isRowHidden(row):
+            return
+        items, gruppe = self._items_view()
+        if not self._auswahl_aktuell(items, gruppe):
+            return self._auswahl_veraltet()
+        if 0 <= row < len(items) and rabattfaehig(items[row]):
+            self.cart_table.selectRow(row)
+            self._rabatt()
 
     def _change_qty(self, delta):
         r = self._sel_row()
         items, g = self._items_view()
         if r is None or r >= len(items):
             return
+        if not self._auswahl_aktuell(items, g):
+            return self._auswahl_veraltet()
         it = items[r]
         if it.get("gutschein_neu") or it.get("gutschein_einloesung"):
             if delta < 0:self._remove()
@@ -1423,6 +1447,8 @@ class KasseTab(QWidget):
         items, g = self._items_view()
         if r is None or r >= len(items):
             return
+        if not self._auswahl_aktuell(items, g):
+            return self._auswahl_veraltet()
         it=items[r];ort=self._aktueller_verkaufsort() or 'hl'
         if g and it['preis']>=0 and not it.get("gutschein_neu"):
             try:ort=self._gruppen_reservierungsort(it)
@@ -1457,24 +1483,46 @@ class KasseTab(QWidget):
             return
         from pos.rabatt_dialog import RabattDialog, rabatt_betrag
 
-        dialog = RabattDialog(brutto_summe(items), self)
+        snapshot = deepcopy(items)
+        r = self._sel_row()
+        position = None
+        positionswert = None
+        if r is not None and r < len(items):
+            if not self._auswahl_aktuell(snapshot, g):
+                return self._auswahl_veraltet()
+            if rabattfaehig(items[r]):
+                position = (items[r]["name"], brutto_summe([items[r]]))
+                positionswert = -brutto_summe(positionsnachlaesse(items, items[r]))
+        dialog = RabattDialog(brutto_summe(items), self, position=position,
+                              positionswert=positionswert)
         ergebnis = dialog.rabatt if dialog.exec() == QDialog.DialogCode.Accepted else None
+        positionsrabatt = dialog.positionsrabatt
         dialog.deleteLater()
         if ergebnis is None:
             return
         wert, einheit = ergebnis
         items, aktuelle_gruppe = self._items_view()
-        if not items or aktuelle_gruppe != g:
-            return
-        gesamt = brutto_summe(items)
+        if items != snapshot or aktuelle_gruppe != g:
+            self._render()
+            return QMessageBox.warning(self, "Rabatt", "Der Beleg wurde geändert. Bitte den Rabatt erneut eingeben.")
+        neu = deepcopy(items)
         try:
-            betrag = rabatt_betrag(gesamt, wert, einheit)
+            if positionsrabatt:
+                positionsrabatt_setzen(neu, r, wert, einheit)
+            else:
+                betrag = rabatt_betrag(brutto_summe(neu), wert, einheit)
+                name = f"Rabatt ({wert:g}%)" if einheit == "%" else "Rabatt"
+                neu.extend(nachlass_positionen(neu, betrag, name,
+                    pos_rabatt_id=uuid.uuid4().hex, pos_rabatt_betrag=betrag))
+            _rabatte_verteilen(neu)
         except ValueError as exc:
             return QMessageBox.warning(self, "Rabatt", str(exc))
-        name = f"Rabatt ({wert:g}%)" if einheit == "%" else "Rabatt"
-        items.extend(nachlass_positionen(items,betrag,name,pos_rabatt_id=uuid.uuid4().hex,
-                                          pos_rabatt_betrag=betrag))
-        if g and not self._gruppen_aenderung(g,items):return
+        if g:
+            if not self._gruppen_aenderung(g, neu):
+                return
+        else:
+            self.cart[:] = neu
+        self._keep_row_next = r
         self._render()
 
     def _total(self):
@@ -1489,22 +1537,38 @@ class KasseTab(QWidget):
         self._keep_row_next = None
         items, gruppe = self._items_view()
         if not gruppe:_rabatte_verteilen(items)
+        self._rabatt_anzeigestand = deepcopy(items)
+        self._rabatt_anzeigegruppe = (gruppe or {}).get("id")
         self.cart_table.setRowCount(0)
+        # Interne Positionsnachlaesse bleiben Teil der Buchungsdaten und
+        # werden nur in der UI mit ihrer eindeutig verknuepften Ware vereint.
+        verknuepfungen = {i: positionsnachlaesse(items, c) for i, c in enumerate(items)
+                          if rabattfaehig(c) and c.get("pos_position_id")}
+        verborgen = {id(e) for nachlaesse in verknuepfungen.values() for e in nachlaesse}
+        sichtbar = []
         for c in items:
             r = self.cart_table.rowCount()
             self.cart_table.insertRow(r)
+            if id(c) in verborgen:
+                self.cart_table.setRowHidden(r, True)
+                continue
+            sichtbar.append(r)
+            nachlaesse = verknuepfungen.get(r, [])
+            wert = -brutto_summe(nachlaesse)
             vals = [c["name"], f"{c['menge']:g}", f"{c['preis']:.2f}",
-                    f"{c['menge'] * c['preis']:.2f} EUR"]
+                    f"{wert:.2f} EUR" if wert > 0 else "",
+                    f"{brutto_summe([c] + nachlaesse):.2f} EUR"]
             for col, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 if col:
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if col == 3 and rabattfaehig(c):
+                    it.setToolTip("Doppelklick: Positionsrabatt ändern oder mit 0 entfernen")
                 if c["preis"] < 0:
                     it.setForeground(QColor("#d9a441"))
                 self.cart_table.setItem(r, col, it)
-        if keep is not None and self.cart_table.rowCount():
-            self.cart_table.selectRow(
-                min(max(keep, 0), self.cart_table.rowCount() - 1))
+        if keep is not None and sichtbar:
+            self.cart_table.selectRow(min(sichtbar, key=lambda row: (abs(row - keep), row)))
         netto = sum(zeile["netto"] for zeile in compute_tax_breakdown(items))
         self.lbl_netto.setText("Netto gesamt: " + self._summe_anzeigen(netto))
         self.lbl_total.setText("Brutto gesamt: " + self._summe_anzeigen(brutto_summe(items)))

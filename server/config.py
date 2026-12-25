@@ -14,6 +14,12 @@ class Config:
     internal_order_pilot: bool = False
     followup_draft_pilot: bool = False
     document_design_pilot: bool = False
+    confirmation_archive_pilot: bool = False
+    mail_providers_json: str = field(default="",repr=False)
+    confirmation_mail_send_pilot: bool = False
+    central_inbox_pilot: bool = False
+    central_inbox_seen_pilot: bool = False
+    imap_providers_json: str = field(default="",repr=False)
 
     def __post_init__(self):
         if type(self.inventory_pilot) is not bool:
@@ -23,6 +29,14 @@ class Config:
         if type(self.followup_draft_pilot) is not bool or (self.followup_draft_pilot and not self.internal_order_pilot):
             raise ValueError("Folgebelegentwürfe erfordern den internen Auftragspilot.")
         if type(self.document_design_pilot) is not bool:raise ValueError("Ungültige Dokumentdesign-Freigabe.")
+        if type(self.confirmation_archive_pilot) is not bool or (self.confirmation_archive_pilot and not (self.internal_order_pilot and self.followup_draft_pilot and self.document_design_pilot)):
+            raise ValueError("Bestätigungsarchiv erfordert Auftrags-, Folgebeleg- und Designpilot.")
+        if type(self.confirmation_mail_send_pilot) is not bool or (self.confirmation_mail_send_pilot and not self.confirmation_archive_pilot):raise ValueError("Mailversand erfordert ausdrücklichen Archivpilot.")
+        if type(self.mail_providers_json) is not str or (self.mail_providers_json and not self.confirmation_archive_pilot):
+            raise ValueError("Mailprovider erfordern ausdrückliche Archivpilot-Freigabe.")
+        if type(self.central_inbox_pilot) is not bool or (self.central_inbox_pilot and not self.confirmation_archive_pilot):raise ValueError("Posteingang erfordert ausdrücklichen Archivpilot.")
+        if type(self.central_inbox_seen_pilot) is not bool or (self.central_inbox_seen_pilot and not self.central_inbox_pilot):raise ValueError("Lesestatus erfordert ausdrücklichen Posteingangspilot.")
+        if type(self.imap_providers_json) is not str or (self.imap_providers_json and not self.central_inbox_pilot):raise ValueError("IMAP-Konfiguration erfordert ausdrücklichen Posteingangspilot.")
         if not self.dsn.strip():
             raise ValueError("SORTWARE_SERVER_DSN fehlt.")
         if not (30 <= self.access_seconds <= 900 and self.access_seconds < self.refresh_seconds <= self.session_seconds <= 2592000):
@@ -42,5 +56,16 @@ class Config:
         if followup not in ("0","1"):raise ValueError("Ungültige Folgebelegentwurf-Freigabe.")
         design=os.environ.get("SORTWARE_ENABLE_DOCUMENT_DESIGN_PILOT","0")
         if design not in ("0","1"):raise ValueError("Ungültige Dokumentdesign-Freigabe.")
-        return cls(os.environ.get("SORTWARE_SERVER_DSN", ""), inventory_pilot=(flag=="1"),internal_order_pilot=(orders=="1"),followup_draft_pilot=(followup=="1"),document_design_pilot=(design=="1"))
+        archive=os.environ.get("SORTWARE_ENABLE_CONFIRMATION_ARCHIVE_PILOT","0")
+        if archive not in ("0","1"):raise ValueError("Ungültige Archivpilot-Freigabe.")
+        if archive!="1" and (os.environ.get("SORTWARE_MAIL_PROVIDERS_JSON") or os.environ.get("SORTWARE_MAIL_PROVIDERS_FILE")):raise ValueError("Mailprovider erfordern ausdrückliche Archivpilot-Freigabe.")
+        send_mail=os.environ.get("SORTWARE_ENABLE_CONFIRMATION_MAIL_SEND_PILOT","0")
+        if send_mail not in ("0","1"):raise ValueError("Ungültige Versandpilot-Freigabe.")
+        inbox=os.environ.get("SORTWARE_ENABLE_CENTRAL_INBOX_PILOT","0")
+        if inbox not in ("0","1") or (inbox!="1" and (os.environ.get("SORTWARE_IMAP_PROVIDERS_JSON") or os.environ.get("SORTWARE_IMAP_PROVIDERS_FILE"))):
+            raise ValueError("Ungültige Posteingangspilot-Freigabe.")
+        seen=os.environ.get("SORTWARE_ENABLE_CENTRAL_INBOX_SEEN_PILOT","0")
+        if seen not in ("0","1"):raise ValueError("Ungültige Lesestatuspilot-Freigabe.")
+        from .mail_providers import operator_configuration
+        return cls(os.environ.get("SORTWARE_SERVER_DSN", ""), inventory_pilot=(flag=="1"),internal_order_pilot=(orders=="1"),followup_draft_pilot=(followup=="1"),document_design_pilot=(design=="1"),confirmation_archive_pilot=(archive=="1"),mail_providers_json=operator_configuration(),confirmation_mail_send_pilot=(send_mail=="1"),central_inbox_pilot=(inbox=="1"),central_inbox_seen_pilot=(seen=="1"),imap_providers_json=operator_configuration("SORTWARE_IMAP_PROVIDERS"))
 

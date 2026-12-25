@@ -330,7 +330,77 @@ class DruckService:
         return self._print_pdf_native(pdf_path, etikett=bool(druckername),
                                       etikett_drucker=druckername)
 
-    def _print_pdf_native(self, pdf_path, *, etikett=False, etikett_drucker=''):
+    def print_archived_report_pdf(self, pdf_path):
+        """A4-Nachdruck mit Druckerauswahl; temporäres PDF bleibt bis zum Spoolen verfügbar."""
+        return self._print_pdf_native(pdf_path, force_dialog=True)
+
+    def print_verified_archive_pdf(self, content, *, guard):
+        """Print already verified archive bytes in memory, without local profile.
+
+        Only an explicit native printer selection can submit the job. Recheck
+        the caller's active session/selection after the modal dialogue. There is
+        no silent OS fallback or temporary business PDF on disk.
+        """
+        if not HAS_PRINTSUPPORT or not HAS_QTPDF:
+            raise AusgabeNichtAusgefuehrt("Nativer Druckdialog nicht verfügbar")
+        if type(content) is not bytes or not 10<=len(content)<=4*1024*1024 or not content.startswith(b"%PDF-"):
+            raise AusgabeNichtAusgefuehrt("Ungültige Archiv-PDF")
+        if not guard():return False
+        from PySide6.QtCore import QBuffer,QByteArray,QIODevice
+        buffer=QBuffer(self.app);buffer.setData(QByteArray(content))
+        doc=QPdfDocument(self.app)
+        painter=None
+        try:
+            if not buffer.open(QIODevice.ReadOnly):raise AusgabeNichtAusgefuehrt("Archiv-PDF konnte nicht geöffnet werden")
+            doc.load(buffer)
+            if doc.pageCount()<=0:raise AusgabeNichtAusgefuehrt("Archiv-PDF enthält keine druckbaren Seiten")
+            printer=QPrinter(QPrinter.HighResolution)
+            _konfiguriere_direktdruck(printer,doc.pagePointSize(0))
+            dlg=QPrintDialog(printer,self.app)
+            if dlg.exec()!=QDialog.Accepted or not guard():return False
+            painter=QPainter(printer)
+            if not painter.isActive():raise AusgabeNichtAusgefuehrt("Druckauftrag konnte nicht gestartet werden")
+            dpi=printer.resolution()
+            for i in range(doc.pageCount()):
+                size=doc.pagePointSize(i);scale=max(2.0,min(8.0,dpi/72.0))
+                w,h=max(1,round(size.width())),max(1,round(size.height()))
+                img=doc.render(i,QSize(max(1,int(size.width()*scale)),max(1,int(size.height()*scale))))
+                if img.isNull():raise AusgabeNichtAusgefuehrt("Archivseite konnte nicht gedruckt werden; Druckauftrag prüfen")
+                if i and not printer.newPage():raise AusgabeNichtAusgefuehrt("Drucker konnte keine weitere Seite beginnen")
+                ziel=_bedruckbarer_bereich(printer,painter,dpi)
+                faktor=min(ziel.width()/w,ziel.height()/h)
+                breite,hoehe=max(1,round(w*faktor)),max(1,round(h*faktor))
+                painter.setViewport(QRect((ziel.width()-breite)//2,(ziel.height()-hoehe)//2,breite,hoehe))
+                painter.setWindow(0,0,w,h)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(QRect(0,0,w,h),img)
+            if not painter.end():raise AusgabeNichtAusgefuehrt("Druckauftrag konnte nicht abgeschlossen werden")
+            return True
+        finally:
+            if painter is not None and painter.isActive():painter.end()
+            doc.close();buffer.close();buffer.setData(QByteArray());doc.deleteLater();buffer.deleteLater()
+
+    def print_archived_report_bon(self, bericht):
+        """Reinen Archivtext in der konfigurierten Bon-Druckersprache senden."""
+        drucker = self._drucker()
+        if not drucker:
+            raise AusgabeNichtAusgefuehrt("Kein Bondrucker konfiguriert")
+        from bon.builder import build_custom_bon_bytes
+        import unicodedata
+        lines = ["".join(c if not unicodedata.category(c).startswith("C") else " " for c in line)
+                 for line in str(bericht).splitlines()]
+        if not lines:
+            raise AusgabeNichtAusgefuehrt("Z-Bericht enthält keine druckbaren Daten")
+        instructions = [("text", lines[0], 2, "mitte"), ("line",)]
+        instructions.extend(("text", line, 1) if line else ("spacer", 8) for line in lines[1:])
+        data = build_custom_bon_bytes(instructions)
+        if IS_WINDOWS:
+            send_raw_windows(drucker, data)
+        else:
+            send_raw_cups(drucker, data)
+        return True
+
+    def _print_pdf_native(self, pdf_path, *, etikett=False, etikett_drucker='', force_dialog=False):
         app = self.app
         if HAS_PRINTSUPPORT and HAS_QTPDF:
             doc = QPdfDocument(app)
@@ -352,7 +422,7 @@ class DruckService:
                 printer.setPageSize(QPageSize(QSizeF(70, 35), QPageSize.Millimeter))
                 printer.setPrinterName(etikett_drucker)
                 dlg_anzeigen = False
-            if dlg_anzeigen:
+            if dlg_anzeigen or force_dialog:
                 dlg = QPrintDialog(printer, app)
                 if dlg.exec() != QDialog.Accepted:
                     return False
@@ -418,6 +488,8 @@ class DruckService:
             finally:
                 painter.end()
             return True
+        if force_dialog:
+            raise AusgabeNichtAusgefuehrt("Nativer Druckdialog nicht verfügbar")
         if IS_WINDOWS:
             os.startfile(pdf_path, "print")
         elif IS_MAC:

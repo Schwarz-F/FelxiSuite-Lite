@@ -122,6 +122,8 @@ def zahlungs_zeilen(rec, cfg, vorlage):
                 z.append(f"IBAN: {k['iban']}")
             if k.get("bic"):
                 z.append(f"BIC: {k['bic']}")
+    from core.paypal_zahlung import paypal_zeilen
+    z.extend(paypal_zeilen(zahl))
     if zahl.get("andere_text") and not methoden:
         z.append(zahl["andere_text"])
     return z

@@ -53,11 +53,6 @@ class ErstellAktionDialog(QDialog):
 class ExterneRechnungDialog(QDialog):
     """Erfassung einer extern erstellten Rechnung."""
 
-    def exec(self):
-        from ui.browser_shell import browser_exec
-        embedded = browser_exec(self)
-        return super().exec() if embedded is None else embedded
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Externe Rechnung erfassen")

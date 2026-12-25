@@ -2,6 +2,7 @@
 from PySide6.QtCore import QBuffer,QByteArray,QIODevice
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QHBoxLayout,QLabel,QPushButton
 from services.server_client import DraftPreview,ConfirmedOrderPreview,FollowupDraftPreview
+from services.server_confirmation_archive import ArchivedConfirmationPreview
 from ui.sizing import fit_to_screen
 from ui.native_pdf_view import native_pdf_view
 
@@ -12,12 +13,13 @@ class ServerDraftPreviewDialog(QDialog):
         super().__init__(parent)
         confirmed=isinstance(preview,ConfirmedOrderPreview)
         followup=isinstance(preview,FollowupDraftPreview)
-        self.setWindowTitle(preview.kind+" - Entwurfsvorschau" if followup else "Interner Auftragsstand - Lesevorschau" if confirmed else "Auftragsentwurf - unverbindliche Vorschau")
+        archived=isinstance(preview,ArchivedConfirmationPreview)
+        self.setWindowTitle("Archivierte Bestellbestätigung - "+preview.number if archived else preview.kind+" - Entwurfsvorschau" if followup else "Interner Auftragsstand - Lesevorschau" if confirmed else "Auftragsentwurf - unverbindliche Vorschau")
         self.setModal(True)
         self._cleared=False
         layout=QVBoxLayout(self);layout.setContentsMargins(8,8,8,8)
         self.summary=QLabel(
-            f"{preview.kind} · Entwurf · Bezugsauftrag {preview.parent_number}" if followup
+            f"{preview.number} · Intern archiviert · Bezugsauftrag {preview.parent_number}" if archived else f"{preview.kind} · Entwurf · Bezugsauftrag {preview.parent_number}" if followup
             else f"{preview.number} · intern bestätigt · Firmenprofilrevision {preview.company_revision}" if confirmed
             else f"Gespeicherte Entwurfsrevision {preview.draft_revision} · Firmenprofilrevision {preview.company_revision}")
         self.summary.setWordWrap(True);layout.addWidget(self.summary)

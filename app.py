@@ -48,8 +48,6 @@ from core.storage import (IS_WINDOWS, IS_MAC, load_belege, save_belege,
                           ensure_kundennrn,
                           ensure_artikelnrn, load_profiles,
                           load_last_profile_name, save_last_profile_name)
-from ui.browser_dialogs import install_browser_dialogs
-from ui.browser_shell import BrowserShell
 from ui.shell import SidebarShell
 from ui.ribbon import (RibbonShell, load_ribbon_config, load_ribbon_tabs,
                         load_ribbon_baender, load_ribbon_reihenfolge,
@@ -270,14 +268,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         # setCentralWidget-/setWindowFlags-Rundreisen beim vollen
         # Widget-Baum kosteten dabei ~4,5 s. Die Ziel-Shell wird jetzt
         # direkt gebaut; der Live-Wechsel (_switch_shell) bleibt unverändert.
-        _modus = _anzeige.get("ansicht_modus")
-        _modus = _modus if _modus in ("ribbon", "frameless", "browser") else "sidebar"
-        if self.fensterglas and not IS_MAC:
-            # DWM integriert die nativen Schaltflächen ins Ribbon. Die
-            # eigentliche Navigationspräferenz bleibt unverändert gespeichert.
-            _modus = "ribbon"
+        from ui.workspace_shell import create_workspace_shell, normalize_workspace_mode
+        _modus = normalize_workspace_mode(_anzeige.get("ansicht_modus"))
         self._ansicht_modus = _modus
-        from ui.workspace_shell import create_workspace_shell
         self.tabs = create_workspace_shell(_modus)
         self.setCentralWidget(self.tabs)
         # Fenster-Flags/Frameless JETZT - der Widget-Baum ist noch leer.
@@ -501,8 +494,6 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         attach_window_context_menu(self, self)
         from ui.context_menu import install_missing_context_menus
         install_missing_context_menus(self)
-        from ui.browser_dialogs import install_browser_dialogs
-        install_browser_dialogs(self)
 
         # Ansichtsmodus: Die passende Shell wurde direkt zu Beginn von
         # __init__ gebaut - hier KEIN _switch_shell() mehr (das hätte
@@ -941,22 +932,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         explizit _no_outer_scroll markieren (verzögerter Dateneditor),
         bleiben unverändert, um doppelte Scrollleisten zu vermeiden.
         """
-        if tabwidget is None:
-            return []
-        from PySide6.QtWidgets import QScrollArea
-        # Erst alle Seiten einsammeln: wrap_in_scroll reparentet jedes Widget
-        # aus dem QTabWidget heraus, wodurch count() WAEHREND der Iteration
-        # schrumpfen wuerde und Seiten verloren gehen wuerden.
-        snap = [(tabwidget.widget(i), tabwidget.tabText(i))
-                for i in range(tabwidget.count()) if tabwidget.widget(i)]
-        out = []
-        for w, titel in snap:
-            if (getattr(w, "_no_outer_scroll", False)
-                    or isinstance(w, QScrollArea) or w.findChild(QScrollArea)):
-                out.append((w, titel))
-            else:
-                out.append((wrap_in_scroll(w), titel))
-        return out
+        from ui.workspace_subpages import collect_subpages
+        return collect_subpages(tabwidget)
 
     def _firmenprofile_aktualisieren(self, profiles=None, *, aktivieren=False):
         if profiles is None:
@@ -1389,15 +1366,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                         and self.session is session
                         and generation==getattr(self,"_mail_scope_generation",0))
         if not accounts:
-            last=getattr(self,"_reisehinweise_legacy_zuletzt",None)
-            now=time.monotonic()
-            if last and last[0]==s and now-last[1]<120:
-                self._reisehinweise_aktualisieren();return
-            self._reisehinweise_legacy_zuletzt=(s,now)
-            # Kein unerwarteter Legacy-Abruf, wenn ein natives Konto vorhanden ist.
-            work=lambda:hinweise.scan_legacy(s,active)
-        else:
-            work=lambda:hinweise.scan_native(s,accounts,shared,active)
+            self._reisehinweise_aktualisieren();return
+        work=lambda:hinweise.scan_native(s,accounts,shared,active)
         self._reisehinweise_job=True
         def fertig(result,error):
             self._reisehinweise_job=False
@@ -1425,7 +1395,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             return
         from core.storage import data_dir
         from services.reisevertrag_postfach import automatische_antworten_abrufen
-        quellen = {}
+        quellen = {p.get("profil_name"):False for p in load_profiles()}
         from services import aerion_mail
         s = aerion_mail.scope(self)
         ident = aerion_mail.receive_preference(s)
@@ -1461,9 +1431,6 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         from ui.designer_host_security import close_designers
         if not close_designers(self, locked_discard=bool(getattr(self, "_gesperrt", False)
                                                         and getattr(self, "_logged_out", False))):
-            event.ignore()
-            return
-        if getattr(self.tabs, "is_browser", False) and not self.tabs.close_documents():
             event.ignore()
             return
         firma = getattr(getattr(self, "settings_tab", None), "firma", None)
@@ -1613,42 +1580,16 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         alter_helper = getattr(self, "_frameless_helper", None)
         if alter_helper is not None:
             alter_helper.set_enabled(False)
+        # Nur die native Titelleiste bleibt unterstützt. DWM integriert
+        # diese bei aktivem Glas selbst; keine zweite Rahmenlos-Variante.
+        self._frameless_helper = None
         if isinstance(neuer, RibbonShell):
-            # Neuen Hebel an das aktuelle Hauptfenster binden; erst den
-            # Original-Stil sichern, DANN den Rahmen entfernen.
-            helper = FramelessHelper(self)
-            helper.caption_probe = self._ist_topbar_drag_flaeche
-            self._frameless_helper = helper
-            if modus == "frameless":
-                helper.capture_style()
-                if IS_MAC:
-                    # macOS: nativer Rahmenlos-Pfad (Ampel-Buttons,
-                    # natives Resize + Snap) statt Qt-Flag + Fallbacks
-                    neuer.set_frameless(True, native_mac=True)
-                    helper.set_enabled(True)
-                    neuer.set_mac_traffic_lights(helper.mac_native)
-                else:
-                    neuer.set_frameless(True)
-                    helper.set_enabled(True)
-            else:
-                neuer.set_frameless(False)
-        else:
-            # Sicherheitsnetz: Bei der Sidebar muss der
-            # FramelessWindowHint garantiert weg (war das Fenster schon
-            # mal rahmenlos, setzt setWindowFlags-Wege ihn sonst nicht
-            # zurück -> Sidebar ohne native Titelleiste/Close-Button).
-            f = self.windowFlags()
-            if f & Qt.FramelessWindowHint:
-                self.setWindowFlags(f & ~Qt.FramelessWindowHint)
-        # Nach JEDEM Flag-Wechsel (Rahmenlos <-> Rahmen): Close-Hint
-        # sicherstellen + SC_CLOSE freigeben - der vom System gezeichnete
-        # Schließen-Block reagiert sonst nicht mehr (genau das Bild im
-        # Ribbon-Modus mit Rahmen).
-        if modus != "frameless":
-            f = self.windowFlags()
-            if not (f & Qt.WindowCloseButtonHint):
-                self.setWindowFlags(f | Qt.WindowCloseButtonHint)
-            FramelessHelper.close_button_freigeben(self)
+            neuer.set_frameless(False)
+        f = self.windowFlags()
+        ziel = (f & ~Qt.FramelessWindowHint) | Qt.WindowCloseButtonHint
+        if f != ziel:
+            self.setWindowFlags(ziel)
+        FramelessHelper.close_button_freigeben(self)
         if war_sichtbar:
             self.show()
 
@@ -1659,12 +1600,11 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         und Benutzer und springt zum zuletzt aktiven Modul. Die alte
         Shell wird verworfen; die Seiten-Widgets wandern um.
         """
-        modus = modus if modus in ("ribbon", "frameless", "browser") else "sidebar"
+        from ui.workspace_shell import create_workspace_shell, normalize_workspace_mode
+        modus = normalize_workspace_mode(modus)
         if modus == self._ansicht_modus:
             return
         alt = self.tabs
-        if getattr(alt, "is_browser", False) and not alt.close_documents():
-            return
         glas = getattr(self, "fensterglas", None)
         if glas is not None:
             glas.rahmen_stoppen()
@@ -1672,8 +1612,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         record_action("Oberflächenmodus gewechselt")
         aktiv_widget = alt.currentWidget()
         alt.currentChanged.disconnect(self._on_tab_changed)
-        neuer = (RibbonShell() if modus in ("ribbon", "frameless")
-                 else BrowserShell() if modus == "browser" else SidebarShell())
+        neuer = create_workspace_shell(modus)
 
         # ---- Seiten umhängen (Reihenfolge wie beim ersten Aufbau) ----
         for i in range(alt.count()):
@@ -1718,7 +1657,6 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             self._ribbon_shell_vorbereiten(neuer)
 
         self.tabs = neuer
-        install_browser_dialogs(self)
         self.setCentralWidget(neuer)
         # Auswahl-/Status-Signale an den entprellten Ribbon-Refresh
         # koppeln (jetzt klappt window(); finalize lief vor dem
@@ -1827,7 +1765,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         art = getattr(self, "artikelverwaltung_tab", None)
         if art:
             # 'Artikel anlegen …' liegt als 'Neu / Leeren' im Artikel-Band
-            _set([art.b_neu, art.b_save, art.b_del])
+            art.set_native_create_visible(not hidden)
+            _set([art.b_save, art.b_del])
             # Bild-Pflege liegt im Band (Gruppe 'Bild')
             _set([getattr(art, "b_foto", None),
                   getattr(art, "b_foto_weg", None)])

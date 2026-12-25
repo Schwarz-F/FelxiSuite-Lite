@@ -15,8 +15,6 @@ import json
 import os
 import re
 
-from core.storage import data_dir
-from core import database as _db
 
 FORMAT_VERSION = 1
 
@@ -253,6 +251,7 @@ def css_zu_qss_verlauf(css: str) -> str:
 
 # ----------------------------------------------------------- Ablage/Pfade
 def themes_verzeichnis() -> str:
+    from core.storage import data_dir
     p = os.path.join(data_dir(), "themes")
     os.makedirs(p, exist_ok=True)
     return p
@@ -266,6 +265,7 @@ def theme_pfad(name: str) -> str:
 
 def liste_themes() -> list:
     """Alle gespeicherten Themes als (name, dict), sortiert."""
+    from core import database as _db
     out = []
     dateien = _db.list_json(themes_verzeichnis())
     for d in sorted(dateien):
@@ -279,6 +279,7 @@ def liste_themes() -> list:
 
 def theme_speichern(theme: dict) -> str:
     """Theme als <name>.json schreiben, liefert den Namen."""
+    from core import database as _db
     t = normalisiere(theme)
     pfad = theme_pfad(t["name"])
     _db.write_json(pfad, t)
@@ -295,6 +296,7 @@ def theme_laden(name: str):
 
 
 def theme_loeschen(name: str) -> bool:
+    from core import database as _db
     pfad = theme_pfad(name)
     return _db.delete_json(pfad)
 
@@ -315,6 +317,7 @@ def theme_exportieren(theme: dict, ziel_pfad: str) -> str:
 def theme_importieren(quelle_pfad: str, *, ueberschreiben=True):
     """JSON-Datei einlesen, validieren und als Theme speichern.
     Liefert (name, theme) oder wirft ValueError bei ungültigem Format."""
+    from core import database as _db
     with open(quelle_pfad, encoding="utf-8") as f:
         daten = json.load(f)
     if not isinstance(daten, dict) or "name" not in daten:

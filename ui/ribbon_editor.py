@@ -26,7 +26,16 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QTreeWidget, QTreeWidgetItem,
                                QAbstractItemView, QGridLayout)
 
-from settings import load_settings, save_settings
+# Importing settings eagerly resolves the local business data directory.
+# Only the local editor may do that; server UI uses its injected provider.
+def load_settings(*args, **kwargs):
+    from settings import load_settings as fn
+    return fn(*args, **kwargs)
+
+
+def save_settings(*args, **kwargs):
+    from settings import save_settings as fn
+    return fn(*args, **kwargs)
 from ui.shell import svg_icon
 from ui.ribbon import (ICONS, SEP_KEY, ist_sep, _default_config,
                         load_ribbon_config, load_ribbon_reihenfolge,
@@ -300,8 +309,9 @@ class _TabBaum(QTreeWidget):
 class RibbonEditorPanel(QWidget):
     """Untertab 'Ribbon': Band-Inhalte, Icons, Größe und Redundanz."""
 
-    def __init__(self, app, owner):
+    def __init__(self, app, owner, *, preference_provider=None):
         super().__init__()
+        self.preference_provider = preference_provider
         self.app = app
         self._listen_tab = None
         self.owner = owner          # SettingsTab (hält self.settings)
@@ -375,6 +385,7 @@ class RibbonEditorPanel(QWidget):
         b_add = QPushButton("Hinzufügen …")
         b_add.setProperty("class", "secondary")
         b_add.clicked.connect(self._hinzufuegen)
+        self.b_add = b_add
         b_edit = QPushButton("Bearbeiten …")
         b_edit.setProperty("class", "secondary")
         b_edit.clicked.connect(self._bearbeiten)
@@ -391,6 +402,7 @@ class RibbonEditorPanel(QWidget):
             "neben dem Standard-Trennstrich). Per Drag & Drop "
             "verschiebbar.")
         b_sep.clicked.connect(self._trennstrich_hinzufuegen)
+        self.b_sep = b_sep
         rh.addWidget(b_sep)
         rh.addWidget(b_edit)
         rh.addWidget(b_del)
@@ -417,12 +429,12 @@ class RibbonEditorPanel(QWidget):
         row.addStretch()
         outer.addLayout(row)
 
-        self.cfg = load_ribbon_config(load_settings(include_secrets=False))
+        self.cfg = self._config_laden()
         self._katalog_laden()
         self._baum_reihenfolge = None      # Drag&Drop-Reihenfolge (Baum)
         self._tree_fuellen()
         self._baum_reihenfolge_geaendert() # Start-Reihenfolge merken
-        s = load_settings(include_secrets=False)
+        s = self._settings_laden()
         self.cb_automatik.setChecked(s.get('ribbon_automatik', True))
         self.cb_darstellung.setCurrentIndex(max(0, self.cb_darstellung.findData(s.get('ribbon_darstellung', 'symbole'))))
         optionen_aktualisieren()
@@ -436,10 +448,11 @@ class RibbonEditorPanel(QWidget):
     def _katalog_laden(self):
         """Alle bekannten Aktionen (key -> Beschriftung) sammeln."""
         self.katalog = {}
-        from ui.ribbon import _default_config
-        for tab, entries in _default_config().items():
+        defaults = self.preference_provider.default_config() if self.preference_provider is not None else _default_config()
+        for tab, entries in defaults.items():
             for e in entries:
-                self.katalog.setdefault(e["key"], e["label"])
+                if not ist_sep(e):
+                    self.katalog.setdefault(e["key"], e["label"])
 
     # -------------------------------------------------------- Modul-Baum
     def showEvent(self, event):
@@ -480,6 +493,9 @@ class RibbonEditorPanel(QWidget):
                 subs = []
                 if page.get("sub"):
                     subs = [it["title"] for it in page["sub"]["items"]]
+                if (self.preference_provider is not None and titel == "Kommunikation"
+                        and self.preference_provider.catalog_for_page("Kommunikation: Mailclient")):
+                    subs.append("Kommunikation: Mailclient")
                 bandlos = titel not in standard
                 aus.append((titel, subs, bandlos, anzeige))
         except Exception:
@@ -513,7 +529,7 @@ class RibbonEditorPanel(QWidget):
                     ordner.addChild(kind)
                     self._tree_items[schluessel] = kind
             # Gespeicherte Reihenfolge anwenden (falls vorhanden)
-            reihenfolge = self._baum_reihenfolge or load_ribbon_reihenfolge(load_settings(include_secrets=False))
+            reihenfolge = self._baum_reihenfolge or load_ribbon_reihenfolge(self._settings_laden())
             if reihenfolge:
                 pos = {t: i for i, t in enumerate(reihenfolge)}
                 items = []
@@ -616,6 +632,11 @@ class RibbonEditorPanel(QWidget):
             tab = self._aktueller_tab()
             self._listen_tab = tab
             eintraege = self.cfg.get(tab, [])
+            if self.preference_provider is not None:
+                available = bool(self.preference_provider.catalog_for_page(tab or ''))
+                self.b_add.setEnabled(available)
+                self.b_add.setToolTip('' if available else 'Keine registrierten Befehle in diesem Bereich.')
+                self.b_sep.setEnabled(bool(eintraege))
             self._letzte_gruppe = None
             for e in eintraege:
                 if ist_sep(e):
@@ -700,11 +721,20 @@ class RibbonEditorPanel(QWidget):
     def _aktionsdialog(self, eintrag=None):
         tab = self._aktueller_tab() or ''
         kompakt = tab.startswith(_KV_KOMPAKT_PREFIX)
-        katalog = ({e["key"]: e["label"] for e in _default_config().get(tab, [])}
-                   if kompakt else self.katalog)
-        return AktionDialog(self, katalog, eintrag, nur_kompakt=kompakt)
+        if self.preference_provider is not None:
+            katalog = self.preference_provider.catalog_for_page(tab)
+        else:
+            katalog = ({e["key"]: e["label"] for e in _default_config().get(tab, [])}
+                       if kompakt else self.katalog)
+        dlg = AktionDialog(self, katalog, eintrag, nur_kompakt=kompakt)
+        if self.preference_provider is not None and (eintrag or {}).get('key') in self.preference_provider.REQUIRED:
+            dlg.cb_befehl.setEnabled(False)
+            dlg.cb_befehl.setToolTip('Dieser Befehl muss für offene Serveränderungen erreichbar bleiben.')
+        return dlg
 
     def _hinzufuegen(self):
+        if self.preference_provider is not None and not self.preference_provider.catalog_for_page(self._aktueller_tab() or ''):
+            return
         dlg = self._aktionsdialog()
         if dlg.exec() != QDialog.Accepted:
             return
@@ -810,6 +840,9 @@ class RibbonEditorPanel(QWidget):
         item = self.lst.currentItem()
         if item is None or item.data(Qt.UserRole) is None:
             return          # Kopfzeilen sind nicht entfernbar
+        if self.preference_provider is not None and item.data(Qt.UserRole).get('key') in self.preference_provider.REQUIRED:
+            QMessageBox.information(self, 'Ribbon', 'Dieser Befehl muss für offene Serveränderungen erreichbar bleiben.')
+            return
         self.lst.takeItem(self.lst.row(item))
 
     def _items(self):
@@ -842,24 +875,68 @@ class RibbonEditorPanel(QWidget):
             self.cfg[tab] = [it.data(Qt.UserRole) for it in self._items()
                              if it.data(Qt.UserRole) is not None]
 
+    def _settings_laden(self):
+        return self.preference_provider.load() if self.preference_provider is not None else load_settings(include_secrets=False)
+
+    def _config_laden(self):
+        return self.preference_provider.config() if self.preference_provider is not None else load_ribbon_config(self._settings_laden())
+
+    def _settings_speichern(self, data):
+        if self.preference_provider is not None:
+            try:
+                self.preference_provider.save(data)
+            except (ValueError, RuntimeError, PermissionError) as exc:
+                QMessageBox.warning(self, "Ribbon", str(exc))
+                return False
+        else:
+            save_settings(data)
+            self.owner.settings.update(data)
+        return True
+
+    def sync_presentation(self):
+        """Nativer Ribbon-Pfeil aktualisiert nur seine beiden Auswahlfelder."""
+        if self.preference_provider is None:
+            return
+        data = self._settings_laden()
+        self.cb_automatik.setChecked(data.get('ribbon_automatik', True))
+        self.cb_darstellung.setCurrentIndex(max(0,self.cb_darstellung.findData(data.get('ribbon_darstellung','symbole'))))
+
+    def reload_preferences(self):
+        """Neuen Serverscope laden; kein alter Editorinhalt bleibt erhalten."""
+        self._listen_tab = None
+        self._baum_reihenfolge = None
+        self.cfg = self._config_laden()
+        data = self._settings_laden()
+        self._katalog_laden()
+        self._tree_fuellen()
+        self._baum_reihenfolge_geaendert()
+        self.cb_automatik.setChecked(data.get('ribbon_automatik', True))
+        self.cb_darstellung.setCurrentIndex(max(0,self.cb_darstellung.findData(data.get('ribbon_darstellung','symbole'))))
+        self.cb_hoehe.setCurrentIndex(max(0,self.cb_hoehe.findData(data.get('ribbon_hoehe','normal'))))
+        self._ersten_baum_knoten_waehlen()
+
     def _speichern(self):
         self._aktuelle_config()
-        s = load_settings(include_secrets=False)
+        s = self._settings_laden()
         s["ribbon_config"] = self.cfg
         s["ribbon_hoehe"] = self.cb_hoehe.currentData() or "normal"
         s['ribbon_automatik'] = self.cb_automatik.isChecked()
         s['ribbon_darstellung'] = self.cb_darstellung.currentData() or 'symbole'
         s["ribbon_config_explizit"] = True
         s["ribbon_shortcuts_layout_editiert"] = True
+        s["ribbon_abschluss_druck_layout_editiert"] = True
+        s["ribbon_abschluss_druck_layout_v2"] = True
         # Reihenfolge nur persistieren, wenn der Nutzer sie im Baum
         # verändert hat (sonst alte Werte mit aktuellen Tabs auffrischen)
         self._baum_reihenfolge_geaendert()
         s["ribbon_reihenfolge"] = self._baum_reihenfolge
         s["ribbon_kommunikation_position_v2"] = True
-        save_settings(s)
-        self.owner.settings.update(s)
+        if not self._settings_speichern(s):
+            return
         self.app._apply_ribbon_config()
         self.app._apply_ribbon_tabs()
+        if self.preference_provider is not None:
+            self.cfg = self._config_laden()
         self._liste_laden()                 # Kopfzeilen neu (Splits/Grenzen)
         QMessageBox.information(
             self, "Ribbon",
@@ -872,16 +949,16 @@ class RibbonEditorPanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             return
-        s = load_settings(include_secrets=False)
+        s = self._settings_laden()
         s["ribbon_config"] = None
         s.pop("ribbon_config_explizit", None)
         self._listen_tab = None
         self._baum_reihenfolge = None
         s["ribbon_tabs"] = {}          # Bänder: alle Standard wieder
         s["ribbon_reihenfolge"] = []    # Tab-Reihenfolge: Standard wieder
-        save_settings(s)
-        self.owner.settings.update(s)
-        self.cfg = load_ribbon_config(s)
+        if not self._settings_speichern(s):
+            return
+        self.cfg = self._config_laden()
         self._liste_laden()
         self._tabs_laden()          # Baum (inkl. Häkchen) neu füllen
         self._ersten_baum_knoten_waehlen()

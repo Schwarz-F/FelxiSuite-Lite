@@ -185,7 +185,7 @@ class DokumentDesignerMixin:
                 'Der Dokumenteditor ist nur für reguläre ReportLab-Belege verfügbar.')
         try:
             from integrations.reportlab_designer.document_output import (
-                quellvorlage, _girocode_im_layout)
+                quellvorlage, _girocode_im_layout, _paypal_im_layout)
             from integrations.reportlab_designer.vendor.document_header import beleginfos_in_dokument
             from integrations.reportlab_designer.vendor.sortware_bindings import bind_spec
             from integrations.reportlab_designer.beleg_context import (
@@ -207,7 +207,7 @@ class DokumentDesignerMixin:
                                          meta=meta, items=_items_fuer_a4(record))
             qr_data = (context.get('images') or {}).get('zahlung.qr', '')
             def druckfelder_aktualisieren(spec):
-                return _girocode_im_layout(beleginfos_in_dokument(spec, gebunden=True), qr_data)
+                return _paypal_im_layout(_girocode_im_layout(beleginfos_in_dokument(spec, gebunden=True), qr_data),(context.get("images") or {}).get("zahlung.paypal_qr",""))
 
             if self._reportlab_dokument_session:
                 snapshot = self._reportlab_dokument_session

@@ -7,6 +7,7 @@ from copy import deepcopy
 from PySide6.QtCore import QSignalBlocker
 from core.berechnung import brutto_summe, compute_tax_breakdown, nachlass_betrag, nachlass_positionen
 from core.doktypen import doktyp
+from core.dokument_rabatt import ist_alt_belegrabatt, ist_positionsrabatt, synchronisieren, belegrabatt_basis, belegrabatt_anlegen, belegrabatte_sync
 from core.positionen_bearbeitung import ist_textposition
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
 
@@ -16,6 +17,8 @@ class BelegdatenEditorMixin:
     def _items_final(self):
         """Positionen einschließlich Textzeilen in Originalreihenfolge speichern."""
         from ui.positions_dates import period
+        synchronisieren(self.items)
+        belegrabatte_sync(self.items)
         zeitraum = period(self)
         positionen = []
         for it in self.items:
@@ -56,14 +59,14 @@ class BelegdatenEditorMixin:
 
     def _rabatt_items_entfernen(self):
         self.items = [i for i in self.items
-                      if not str(i.get("name", "")).startswith("Rabatt")]
+                      if not ist_alt_belegrabatt(i)]
 
 
     def _rabatt_positionen_geaendert(self, vorher):
         """Gelöschten oder manuell geänderten Nachlass nicht neu erzeugen."""
         def nachlaesse(items):
-            return [i for i in items if i.get("rabatt_manuell")
-                    or str(i.get("name", "")).startswith("Rabatt")]
+            return [i for i in items if not ist_positionsrabatt(i) and (i.get("rabatt_manuell")
+                    or ist_alt_belegrabatt(i))]
         alt, neu = nachlaesse(vorher), nachlaesse(self.items)
         if alt != neu:
             with QSignalBlocker(self.cb_rabatt), QSignalBlocker(self.e_rabatt_wert):
@@ -99,6 +102,7 @@ class BelegdatenEditorMixin:
         rabatt_erlaubt (z. B. Rechnung, Anforderung, Auftrag/Bestellung)."""
         if self.typ == "Gutschein" or self.cfg is None:
             return
+        synchronisieren(self.items)
         if not self.cfg.get("rabatt_erlaubt") \
                 or not self.cb_rabatt.isChecked():
             self._rabatt_items_entfernen()
@@ -114,22 +118,23 @@ class BelegdatenEditorMixin:
         alt = getattr(self,"rec",None) or {}
         alt_items = alt.get("items") or []
         alt_cfg = alt.get("rabatt") or self._rabatt_aus_items(alt_items)
-        def nachlass(it):return str(it.get("name", "")).startswith("Rabatt")
+        def nachlass(it):return ist_alt_belegrabatt(it)
         alt_rabatte = [i for i in alt_items if nachlass(i)]
         if alt_rabatte and alt_cfg.get("aktiv") and [i for i in self.items if nachlass(i)] == alt_rabatte:
             try:
                 gleich = (float(alt_cfg.get("wert",0)) == wert and
                     (alt_cfg.get("einheit")=="%") == (einheit=="%") and
-                    compute_tax_breakdown([i for i in alt_items if not nachlass(i)]) ==
-                    compute_tax_breakdown([i for i in self.items if not nachlass(i)]))
+                    compute_tax_breakdown(belegrabatt_basis(alt_items)) ==
+                    compute_tax_breakdown(belegrabatt_basis(self.items)))
             except (ValueError,TypeError):gleich=False
             if gleich:return
         self._rabatt_items_entfernen()
         try:
-            gesamt = brutto_summe(self.items)
+            basis=belegrabatt_basis(self.items)
+            gesamt = brutto_summe(basis)
             betrag = nachlass_betrag(gesamt,wert,einheit)
             name = f"Rabatt ({wert:g}%)" if einheit=="%" else "Rabatt"
-            self.items.extend(nachlass_positionen(self.items,betrag,name,rabatt_aufgeteilt=True))
+            self.items.extend(nachlass_positionen(basis,betrag,name,rabatt_aufgeteilt=True))
         except ValueError:
             # Unvollständige/ungültige Eingabe wird beim Speichern gemeldet.
             pass
@@ -143,7 +148,7 @@ class BelegdatenEditorMixin:
         Prozent, sonst fester EUR-Wert."""
         for it in items or []:
             name = str(it.get("name", ""))
-            if it.get("rabatt_manuell") or not name.startswith("Rabatt"):
+            if it.get("rabatt_manuell") or not ist_alt_belegrabatt(it):
                 continue
             preis = float(it.get("preis", 0) or 0)
             if "(" in name and name.rstrip().endswith("%)"):
@@ -161,16 +166,10 @@ class BelegdatenEditorMixin:
 
 
     def _rabatt_anwenden(self, name, betrag, mwst, basis_gesamt, prozent):
-        """Rabatt aus dem Dialog über die Rabatt-Box einarbeiten (gleicher
-        Mechanismus wie manuell: % oder fester EUR-Wert -> Rabattzeile)."""
-        self.cb_rabatt.setChecked(True)
-        if prozent is not None:
-            self.rabatt_einheit.setCurrentText("%")
-            self.e_rabatt_wert.setText(f"{prozent:g}")
-        else:
-            self.rabatt_einheit.setCurrentText("EUR")
-            self.e_rabatt_wert.setText(f"{betrag:.2f}")
-        self._rabatt_sync()
+        """Append, rather than replace, a new independent full-invoice discount."""
+        wert=prozent if prozent is not None else betrag
+        belegrabatt_anlegen(self.items,wert,"%" if prozent is not None else "EUR")
+        self._pos_refresh()
 
 
     def _pseudo_record(self):
@@ -359,7 +358,14 @@ class BelegdatenEditorMixin:
         if label is not None:
             label.setVisible(konto)
         self.zahlungs_girocode.setVisible(qr)
-        self.zahlungs_details.setVisible(konto or qr)
+        paypal="PayPal" in aktiv
+        for name in ("zahlungs_paypal_email","zahlungs_paypal_link","zahlungs_paypal_qr"):
+            field=getattr(self,name,None)
+            if field is not None:
+                field.setVisible(paypal)
+                label=self.zahlungs_details.layout().labelForField(field)
+                if label is not None:label.setVisible(paypal)
+        self.zahlungs_details.setVisible(konto or qr or paypal)
 
 
     def _zahlung(self):
@@ -378,7 +384,10 @@ class BelegdatenEditorMixin:
                 "konten": konten_beleg,
                 "primaer_iban": selected.get("iban") if selected else None,
                 "girocode_anzeigen": bool(giro_erlaubt and self.zahlungs_girocode.isChecked()),
-                "qr_auf_bon": bool(giro_erlaubt and self.zahlungs_girocode.isChecked())}
+                "qr_auf_bon": bool(giro_erlaubt and self.zahlungs_girocode.isChecked()),
+                **({"paypal_email": self.zahlungs_paypal_email.text().strip(),
+                    "paypal_link":self.zahlungs_paypal_link.text().strip(),
+                    "paypal_qr_anzeigen":self.zahlungs_paypal_qr.isChecked()} if "PayPal" in methoden and hasattr(self,"zahlungs_paypal_email") else {})}
 
 
     def _faelligkeitsdatum(self, typ_cfg, ausstellungsdatum=None):
@@ -547,6 +556,8 @@ class BelegdatenEditorMixin:
         return normalisiere_finanzbeleg(record)
 
     def _render(self):
+        if self.cfg and self.cfg.get("rabatt_erlaubt"):
+            synchronisieren(self.items)
         # Rabattzeile aktuell halten (Mengen-/Positionsänderungen ändern
         # die Rabattbasis); Guard gegen Rekursion über _rabatt_sync
         if (getattr(self, "cb_rabatt", None) is not None
@@ -561,6 +572,7 @@ class BelegdatenEditorMixin:
                 self._rabatt_sync()
             finally:
                 self._in_rabatt_sync = False
+        belegrabatte_sync(self.items)
         self._pos_render_table()
         try:
             steuergruppen = compute_tax_breakdown(self.items)

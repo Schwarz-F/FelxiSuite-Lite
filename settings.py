@@ -148,8 +148,7 @@ MODUL_TABS = {
     "Dokumente & Vorlagen": {"dokumentvorlagen"}
 }
 IMMER_SICHTBAR = {"Dashboard", "Firma & Logo", "Einstellungen"}
-BETRIEBSMODULE = ("rechnungen", "kasse", "warenwirtschaft",
-                  "personal", "bondruck", "kommunikation", "dokumentvorlagen")
+from ui.allgemein_panel import BETRIEBSMODULE
 
 
 def modul_aktiv(modul, einstellungen=None):
@@ -214,6 +213,8 @@ def load_settings(*, include_secrets=True):
             # ohne Modulschalter sichtbar. Bestehende Profile nicht oeffnen.
             if "dokumentvorlagen" not in roh:
                 s["dokumentvorlagen"] = bool(s.get("rechnungen", True))
+    from ui.workspace_shell import normalize_workspace_mode
+    s["ansicht_modus"] = normalize_workspace_mode(s.get("ansicht_modus"))
     # Historischer Tabellen-Rueckschalter ist ersatzlos entfallen.
     s.pop("tabellen_modern", None)
     # Reiseplanung ist ausschließlich ein Dokumenttyp. Alte Profile
@@ -235,6 +236,9 @@ def update_ribbon_presentation(mode):
 
 def save_settings(s):
     cleaned = dict(s)
+    if "ansicht_modus" in cleaned:
+        from ui.workspace_shell import normalize_workspace_mode
+        cleaned["ansicht_modus"] = normalize_workspace_mode(cleaned["ansicht_modus"])
     cleaned.pop("tabellen_modern", None)
     # Vor dem Datenbank-Commit sichern, damit bei fehlendem OS-Keyring
     # niemals versehentlich ein Secret im Klartext abgelegt wird.
@@ -316,273 +320,7 @@ def _list_printers():
     return [], (" | ".join(fehler) or "Keine Drucker gefunden.")
 
 
-class AllgemeinPanel(QWidget):
-    """Betriebsmodus + Drucker (Inhalt des früheren SettingsTab)."""
-
-    def __init__(self, app, owner):
-        super().__init__()
-        self.app = app
-        self.owner = owner          # SettingsTab (hält self.settings)
-        outer = QVBoxLayout(self)
-
-        gb = QGroupBox("Betriebsmodus der Anwendung")
-        v = QVBoxLayout(gb)
-        gb.setToolTip("Module ändern die Arbeitsbereiche, nicht die vorhandenen Daten oder Benutzerrechte.")
-        self.cb_re = QCheckBox("Aufträge & Rechnungen")
-        self.cb_re.setToolTip("Belege, Mahnwesen, Verträge und Reiseplanung in Aufträge. "
-                              "Die Kasse behält ihre zugehörigen Belege.")
-        self.cb_ka = QCheckBox("Kassensystem")
-        self.cb_ka.setToolTip("Kasse, Kassenverwaltung, Sammelgruppen und Terminals")
-        self.cb_ww = QCheckBox("Warenwirtschaft")
-        self.cb_ww.setToolTip("Lager, Wareneingang/-ausgang und Lieferscheine; "
-                              "Artikelstamm bleibt für Aufträge und Kasse verfügbar.")
-        self.cb_pn = QCheckBox("Personal")
-        self.cb_pn.setToolTip("Mitarbeiterportal, Zeiterfassung, Dienstplan und Lohnabrechnung")
-        self.cb_bd = QCheckBox("Bondruck")
-        self.cb_bd.setToolTip("Freie Bons und Parktickets; Kassenbons gehören zur Kasse.")
-        self.cb_mail = QCheckBox("Kommunikation & E-Mail")
-        self.cb_mail.setToolTip("Nativer Mailclient, Kundenpost und Reise-Rückmeldungen. "
-                                "Externe Outlook-Entwürfe bleiben bei erlaubten Aktionen möglich.")
-        self.cb_vorlagen = QCheckBox("Dokumente & Vorlagen")
-        self.cb_vorlagen.setToolTip("Konfiguration von Dokumenttypen, Ausgaben, "
-                                    "ReportLab-Designvorlagen und Personalisierung.")
-        s = self.owner.settings
-        self.module_checkboxen = dict(zip(BETRIEBSMODULE, (
-            self.cb_re, self.cb_ka, self.cb_ww, self.cb_pn, self.cb_bd,
-            self.cb_mail, self.cb_vorlagen)))
-        for modul, cb in self.module_checkboxen.items():
-            cb.setChecked(modul_aktiv(modul, s))
-            v.addWidget(cb)
-        outer.addWidget(gb)
-
-        # ---- Nach-Erstellung (Dokumente/Aufträge) konfigurieren ----
-        # Was der Dialog nach dem Erstellen vorschlägt — bei Brief-
-        # Ausgabe kommt die Druck-Option hinzu. 'Dialog überspringen'
-        # unterdrückt den Dialog ganz (Voreinstellungen gelten dann
-        # nicht; es passiert nichts).
-        gb_ne = QGroupBox("Nach dem Erstellen von Dokumenten/Aufträgen")
-        v_ne = QVBoxLayout(gb_ne)
-        v_ne.addWidget(QLabel(
-            "Voreinstellungen des Nach-Erstellung-Dialogs (Dokumente "
-            "senden / PDF öffnen / bei Brief-Ausgabe drucken)."))
-        self.ne_email = QCheckBox("'E-Mail senden' vorselektieren")
-        self.ne_pdf = QCheckBox("'PDF öffnen' vorselektieren")
-        self.ne_druck = QCheckBox("'Jetzt drucken' vorselektieren "
-                                  "(bei Brief-Ausgabe)")
-        self.ne_skip = QCheckBox("Dialog überspringen (nichts tun)")
-        self.ne_email.setChecked(
-            s.get("nach_erstellung_email", True))
-        self.ne_pdf.setChecked(s.get("nach_erstellung_pdf", False))
-        self.ne_druck.setChecked(s.get("nach_erstellung_druck", False))
-        self.ne_skip.setChecked(
-            s.get("nach_erstellung_ueberspringen", False))
-        for cb in (self.ne_email, self.ne_pdf, self.ne_druck, self.ne_skip):
-            v_ne.addWidget(cb)
-        ausgabe_zeile = QHBoxLayout()
-        ausgabe_zeile.addWidget(QLabel("Ausgabe im Editor vorbelegen:"))
-        self.ne_ausgabe = QComboBox()
-        self.ne_ausgabe.addItem("Digital")
-        try:
-            from documents.layouts import UMSCHLAGE as _U
-            for _k, _u in _U.items():
-                self.ne_ausgabe.addItem(f"Brief ({_u['label']})")
-        except Exception:
-            pass
-        _vorwahl = s.get("ausgabe_vorbelegung", "Digital")
-        _idx = self.ne_ausgabe.findText(_vorwahl)
-        if _idx >= 0:
-            self.ne_ausgabe.setCurrentIndex(_idx)
-        ausgabe_zeile.addWidget(self.ne_ausgabe)
-        ausgabe_zeile.addStretch()
-        v_ne.addLayout(ausgabe_zeile)
-        gb_ne.setParent(self)
-        gb_ne.hide()  # Per-document/order options live in Dokumente & Vorlagen.
-
-        gb_kassenmail = QGroupBox("Kasse · Beleg per E-Mail")
-        kassenmail = QFormLayout(gb_kassenmail)
-        self.pos_belegmail = QComboBox()
-        for text, modus in (
-            ("Nicht anbieten", "aus"),
-            ("Manuell über Kassenoptionen", "manuell"),
-            ("Vorschau nach abgeschlossenem Verkauf öffnen", "nach_verkauf"),
-        ):
-            self.pos_belegmail.addItem(text, modus)
-        self.pos_belegmail.setToolTip(
-            "Nutzt die gemeinsame Mailvorschau und das eingerichtete Mailprogramm. "
-            "Es wird nie automatisch eine E-Mail versendet.")
-        self._pos_belegmail_laden(s)
-        kassenmail.addRow("Rechnung oder Quittung:", self.pos_belegmail)
-        outer.addWidget(gb_kassenmail)
-
-        gb3 = QGroupBox("Darstellung")
-        v3 = QVBoxLayout(gb3)
-        h_modus = QHBoxLayout()
-        h_modus.addWidget(QLabel("Ansichtsmodus:"))
-        self.modus_combo = QComboBox()
-        self.modus_combo.addItem("Sidebar (linke Navigation)", "sidebar")
-        self.modus_combo.addItem("Top-Ribbon (Menüband)", "ribbon")
-        self.modus_combo.addItem("Browser (Launcher und Arbeits-Tabs)", "browser")
-        self.modus_combo.addItem("Rahmenlos (Ribbon + Fenster-Buttons)",
-                                 "frameless")
-        idx_m = self.modus_combo.findData(
-            s.get("ansicht_modus", "sidebar"))
-        self.modus_combo.setCurrentIndex(max(0, idx_m))
-        h_modus.addWidget(self.modus_combo)
-        h_modus.addStretch()
-        v3.addLayout(h_modus)
-        self.cb_auftraege_getrennt = QCheckBox("Aufträge: Finanzen und Dokumente in getrennten Tabs anzeigen")
-        self.cb_auftraege_getrennt.setChecked(s.get("auftraege_getrennte_tabs", False))
-        v3.addWidget(self.cb_auftraege_getrennt)
-        h_reset = QHBoxLayout()
-        self.b_darstellung_reset = QPushButton("Darstellung zurücksetzen")
-        self.b_darstellung_reset.setProperty("class", "secondary")
-        self.b_darstellung_reset.setToolTip(
-            "Fenstergröße/-position und zuletzt gewählte Unterseiten "
-            "löschen – alles startet wieder im Auslieferungszustand.")
-        self.b_darstellung_reset.clicked.connect(
-            self._darstellung_zuruecksetzen)
-        h_reset.addWidget(self.b_darstellung_reset)
-        h_reset.addStretch()
-        v3.addLayout(h_reset)
-        outer.addWidget(gb3)
-
-        # Artikelverwaltung: Standard-Einbuchort (nur Artikelverwaltung)
-        gb_aw = QGroupBox("Artikelverwaltung – Standard-Lagerort")
-        v_aw = QVBoxLayout(gb_aw)
-        h_ort = QHBoxLayout()
-        h_ort.addWidget(QLabel(
-            "Lagerort für neue Artikel und Bestandsänderungen:"))
-        self.aw_ort_combo = QComboBox()
-        self.aw_ort_combo.setMinimumWidth(220)
-        self._fill_aw_orte()
-        h_ort.addWidget(self.aw_ort_combo)
-        h_ort.addStretch()
-        v_aw.addLayout(h_ort)
-        from ui.bedienhinweise import als_kurzinfo
-        als_kurzinfo(self.aw_ort_combo, "Legt den Buchungsort für neue Artikel und Bestandsänderungen fest. "
-                     "In der Artikelverwaltung bleibt der Gesamtbestand über alle Lagerorte sichtbar.")
-        outer.addWidget(gb_aw)
-
-        row = QHBoxLayout()
-        b = QPushButton("Übernehmen && speichern")
-        b.clicked.connect(self.uebernehmen)
-        row.addWidget(b)
-        row.addStretch()
-        outer.addLayout(row)
-        outer.addStretch()
-
-    def _pos_belegmail_laden(self, daten):
-        index = self.pos_belegmail.findData(daten.get("pos_belegmail_modus", "manuell"))
-        self.pos_belegmail.setCurrentIndex(index if index >= 0 else self.pos_belegmail.findData("manuell"))
-
-    def _darstellung_zuruecksetzen(self):
-        """UI-State (Fenstergeometrie, zuletzt gewählte Unterseiten)
-        löschen und die laufende Ansicht auf die Defaults setzen."""
-        antwort = QMessageBox.question(
-            self, "Darstellung zurücksetzen",
-            "Gespeicherte Fenstergröße/-position und die zuletzt "
-            "gewählten Unterseiten werden gelöscht. Die übrigen "
-            "Einstellungen bleiben unverändert.\n\nJetzt zurücksetzen?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if antwort != QMessageBox.Yes:
-            return
-        from settings import reset_ui_state
-        reset_ui_state()
-
-        # Fenster live auf die Boot-Defaults zurücksetzen
-        app = self.app
-        if not app.isMaximized():
-            from ui.sizing import fit_to_screen
-            fit_to_screen(app, 1400, 940, min_w=1000, min_h=640)
-            app.setMinimumSize(560, 420)
-
-        # Shells live auf Unterseiten-Default (erste Seite) setzen
-        for shell in (getattr(app, "tabs", None),):
-            if shell is None:
-                continue
-            for i in range(shell.count()):
-                p = getattr(shell, "_pages", [{}])[i]
-                sub = p.get("sub")
-                if sub and sub.get("items"):
-                    it0 = sub["items"][0]
-                    shell._show_subpage(p, it0["widget"], it0["title"])
-
-        QMessageBox.information(
-            self, "Darstellung zurücksetzen",
-            "Die Darstellung wurde zurückgesetzt. Fenstergröße und "
-            "Unterseiten starten ab jetzt wieder im Standard.")
-
-    def _fill_aw_orte(self):
-        """Lagerorte für den Standard-Einbuchort der Artikelverwaltung
-        laden (lazy Import, um Zyklen beim App-Start zu vermeiden)."""
-        try:
-            from warenwirtschaft import load_lagerorte
-            orte = load_lagerorte()
-        except Exception:
-            orte = []
-        self.aw_ort_combo.clear()
-        for o in orte:
-            self.aw_ort_combo.addItem(o.get("name", ""), o.get("id"))
-        name = self.owner.settings.get("artikel_standard_lagerort", "")
-        idx = self.aw_ort_combo.findText(name)
-        self.aw_ort_combo.setCurrentIndex(idx if idx >= 0 else 0)
-        # Nach-Erstellung-Voreinstellungen beim Refresh nachziehen
-        s = self.owner.settings
-        self._pos_belegmail_laden(s)
-        self.ne_email.setChecked(s.get("nach_erstellung_email", True))
-        self.ne_pdf.setChecked(s.get("nach_erstellung_pdf", False))
-        self.ne_druck.setChecked(s.get("nach_erstellung_druck", False))
-        self.ne_skip.setChecked(
-            s.get("nach_erstellung_ueberspringen", False))
-        idx_a = self.ne_ausgabe.findText(
-            s.get("ausgabe_vorbelegung", "Digital"))
-        if idx_a >= 0:
-            self.ne_ausgabe.setCurrentIndex(idx_a)
-
-    def uebernehmen(self):
-        requested_mode = self.modus_combo.currentData() or 'sidebar'
-        shell = getattr(self.app, 'tabs', None)
-        if (getattr(shell, 'is_browser', False)
-                and requested_mode != getattr(self.app, '_ansicht_modus', None)
-                and not shell.close_documents()):
-            return
-        # Drucker-Settings (etikettendrucker, logo_auf_bon, qr_auf_bon,
-        # drucker_sprache) speichert BondruckerPanel._save() — die Widgets
-        # wurden dorthin umgezogen.
-        self.owner.settings.update({
-            **{modul: cb.isChecked() for modul, cb in self.module_checkboxen.items()},
-            "auftraege_getrennte_tabs": self.cb_auftraege_getrennt.isChecked(),
-            "ansicht_modus": self.modus_combo.currentData() or "sidebar",
-            "artikel_standard_lagerort":
-                self.aw_ort_combo.currentText().strip() or "Hauptlager",
-            "pos_belegmail_modus": self.pos_belegmail.currentData() or "manuell",
-            "nach_erstellung_email": self.ne_email.isChecked(),
-            "nach_erstellung_pdf": self.ne_pdf.isChecked(),
-            "nach_erstellung_druck": self.ne_druck.isChecked(),
-            "nach_erstellung_ueberspringen": self.ne_skip.isChecked(),
-            "ausgabe_vorbelegung": self.ne_ausgabe.currentText(),
-        })
-        save_settings(self.owner.settings)
-        if getattr(self.app, "uebersicht_tab", None) is not None:
-            self.app._belegansicht_anwenden()
-        self.owner.apply_mode()
-        # Ansichtsmodus geändert? -> Shell live tauschen (app._switch_shell)
-        modus = self.owner.settings.get("ansicht_modus", "sidebar")
-        if modus != getattr(self.app, "_ansicht_modus", modus):
-            self.app._switch_shell(modus)
-            self.app.settings_tab.apply_mode()
-            QMessageBox.information(
-                self, "Einstellungen",
-                "Einstellungen übernommen – Ansicht umgeschaltet."
-                + ("\n\nRahmenlos: Fenster per Topbar verschieben "
-                   "(Doppelklick = maximieren), an den Rändern "
-                   "in der Größe ändern und wie gewohnt an Bildschirm-"
-                   "ränder andocken (Aero-Snap, Win+Pfeiltasten); "
-                   "Schließen/Minimieren/Maximieren rechts oben."
-                   if modus == "frameless" else ""))
-            return
-        QMessageBox.information(self, "Einstellungen",
-                                "Einstellungen übernommen.")
+from ui.allgemein_panel import AllgemeinPanel
 
 
 class SettingsTab(QWidget):
@@ -715,10 +453,8 @@ class SettingsTab(QWidget):
 
     def _register_sortieren(self):
         """Verbindliche, nachvollziehbare Reihenfolge der Einstellungen."""
-        ordnung = ("Allgemein", "Zahlungsbedingungen", "Druckereinstellungen",
-                   "Firma & Logo", "Daten", "TSE", "SumUp-Terminals",
-                   "Benutzer & Rechte", "Darstellung", "Ribbon", "Tastatur",
-                   "Import / Export", "Softwareupdates", "Zugangsdaten")
+        from ui.workspace_subpages import SETTINGS_PAGE_ORDER
+        ordnung = SETTINGS_PAGE_ORDER
         bar = self.sub.tabBar()
         for ziel, name in enumerate(ordnung):
             index = next((i for i in range(self.sub.count())
@@ -865,129 +601,7 @@ class AuftragsDatenpflegePanel(QWidget):
             "Andere Belegarten wurden nicht gelöscht.")
 
 
-class ZahlungsbedingungenPanel(QWidget):
-    """NEU: Untertab 'Zahlungsbedingungen' – Standard-Skonto für neue
-    Rechnungen sowie Standardwerte für Mahnfrist und Mahngebühr. Die
-    Werte sind Vorbelegungen und bleiben pro Vorgang änderbar."""
-
-    def __init__(self, app):
-        super().__init__()
-        self.app = app
-        s = load_settings(include_secrets=False)
-        outer = QVBoxLayout(self)
-
-        gb_sk = QGroupBox("Skonto (Vorbelegung neuer Rechnungen)")
-        fsk = QFormLayout(gb_sk)
-        self.cb_skonto = QCheckBox("Bei neuen Rechnungen vorausgewählt")
-        self.cb_skonto.setChecked(bool(s.get("skonto_aktiv")))
-        self.e_skonto_prozent = QLineEdit(
-            f"{float(s.get('skonto_prozent', 2) or 0):g}")
-        self.e_skonto_prozent.setFixedWidth(80)
-        self.e_skonto_tage = QLineEdit(
-            str(int(s.get("skonto_tage", 14) or 14)))
-        self.e_skonto_tage.setFixedWidth(80)
-        fsk.addRow("", self.cb_skonto)
-        fsk.addRow("Skonto (%):", self.e_skonto_prozent)
-        fsk.addRow("Zahlbar innerhalb (Tage):", self.e_skonto_tage)
-        outer.addWidget(gb_sk)
-
-        gb_m = QGroupBox("Mahnwesen (Vorbelegung je Mahnstufe)")
-        fm = QFormLayout(gb_m)
-        self.e_mahn_frist = QLineEdit(
-            str(int(s.get("mahn_frist_tage", 7) or 7)))
-        self.e_mahn_frist.setFixedWidth(80)
-        self.e_mahn_gebuehr = QLineEdit(
-            f"{float(s.get('mahn_gebuehr', 5) or 0):.2f}")
-        self.e_mahn_gebuehr.setFixedWidth(80)
-        fm.addRow("Basis – Zahlungsfrist (Tage):", self.e_mahn_frist)
-        fm.addRow("Basis – Mahngebühr (EUR):", self.e_mahn_gebuehr)
-
-        # ---- Per-Stufe: Frist + Gebühr für 1./2./3. Mahnung ----
-        self.mahn_stufen_felder = {}
-        labels = {1: "1. Mahnung (Zahlungserinnerung)",
-                  2: "2. Mahnung",
-                  3: "3. Mahnung (Letzte Mahnung)"}
-        for stufe in (1, 2, 3):
-            frist_key = f"mahn_frist_tage_{stufe}"
-            geb_key = f"mahn_gebuehr_{stufe}"
-            e_frist = QLineEdit(str(int(
-                s.get(frist_key, s.get("mahn_frist_tage", 7) or 7))))
-            e_frist.setFixedWidth(80)
-            geb_basis = float(s.get("mahn_gebuehr", 5) or 0)
-            e_geb = QLineEdit(f"{float(s.get(geb_key, geb_basis)):.2f}")
-            e_geb.setFixedWidth(80)
-            hbox = QHBoxLayout()
-            hbox.addWidget(QLabel("Frist (Tage):"))
-            hbox.addWidget(e_frist)
-            hbox.addWidget(QLabel("Gebühr (EUR):"))
-            hbox.addWidget(e_geb)
-            holder = QWidget()
-            holder.setLayout(hbox)
-            fm.addRow(labels[stufe] + ":", holder)
-            self.mahn_stufen_felder[stufe] = (e_frist, e_geb)
-        outer.addWidget(gb_m)
-
-        row = QHBoxLayout()
-        b = QPushButton("Speichern")
-        b.clicked.connect(self._speichern)
-        row.addWidget(b)
-        row.addStretch()
-        outer.addLayout(row)
-        from ui.bedienhinweise import als_kurzinfo
-        for feld in (self.cb_skonto, self.e_skonto_prozent, self.e_skonto_tage,
-                     self.e_mahn_frist, self.e_mahn_gebuehr,
-                     *(feld for paar in self.mahn_stufen_felder.values() for feld in paar)):
-            als_kurzinfo(feld, "Nur eine Vorbelegung. Der Wert kann pro Vorgang geändert werden.")
-        outer.addStretch()
-
-    def _speichern(self):
-        try:
-            prozent = float(self.e_skonto_prozent.text()
-                            .replace(",", "."))
-            tage = int(self.e_skonto_tage.text())
-            frist = int(self.e_mahn_frist.text())
-            gebuehr = float(self.e_mahn_gebuehr.text()
-                            .replace(",", "."))
-        except ValueError:
-            return QMessageBox.warning(self, "Zahlungsbedingungen",
-                                       "Bitte gültige Zahlen eingeben.")
-        if not 0 <= prozent <= 100:
-            return QMessageBox.warning(self, "Zahlungsbedingungen",
-                                       "Skonto: 0–100 % erlaubt.")
-        if tage < 1 or frist < 1:
-            return QMessageBox.warning(
-                self, "Zahlungsbedingungen",
-                "Tage müssen mindestens 1 sein.")
-        if gebuehr < 0:
-            return QMessageBox.warning(self, "Zahlungsbedingungen",
-                                       "Mahngebühr darf nicht negativ "
-                                       "sein.")
-        stufen = {}
-        for stufe, (e_frist, e_geb) in self.mahn_stufen_felder.items():
-            try:
-                s_frist = int(e_frist.text())
-                s_geb = float(e_geb.text().replace(",", "."))
-            except ValueError:
-                return QMessageBox.warning(
-                    self, "Zahlungsbedingungen",
-                    f"Bitte gültige Werte für die {stufe}. Mahnung "
-                    "eingeben.")
-            if s_frist < 1 or s_geb < 0:
-                return QMessageBox.warning(
-                    self, "Zahlungsbedingungen",
-                    f"{stufe}. Mahnung: Frist ≥ 1 Tag, Gebühr ≥ 0 EUR.")
-            stufen[stufe] = (s_frist, s_geb)
-        s = load_settings()
-        s.update({"skonto_aktiv": self.cb_skonto.isChecked(),
-                  "skonto_prozent": prozent, "skonto_tage": tage,
-                  "mahn_frist_tage": frist,
-                  "mahn_gebuehr": round(gebuehr, 2)})
-        for stufe, (s_frist, s_geb) in stufen.items():
-            s[f"mahn_frist_tage_{stufe}"] = s_frist
-            s[f"mahn_gebuehr_{stufe}"] = round(s_geb, 2)
-        save_settings(s)
-        QMessageBox.information(self, "Zahlungsbedingungen",
-                                "Standardwerte gespeichert.")
+from ui.zahlungsbedingungen_panel import ZahlungsbedingungenPanel
 
 
 class BondruckerPanel(QWidget):

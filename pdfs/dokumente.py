@@ -441,9 +441,11 @@ def _positionen(el, normal, fn, fb, accent, items, preise=True,
     optionale Einzel-/Gesamtbeträge. Rückgabe = Summe der Positionen."""
     if not items:
         return 0.0
+    from core.dokument_rabatt import druckpositionen
+    visible_items=druckpositionen(items)
     if preise:
         data = [["Pos", "Bezeichnung", "Menge", "Einzelpreis", "Gesamt"]]
-        for i, it in enumerate(items, 1):
+        for i, it in enumerate(visible_items, 1):
             name = it.get("name", "")
             if it.get("beschreibung"):
                 name += f" – {it['beschreibung']}"
@@ -451,14 +453,14 @@ def _positionen(el, normal, fn, fb, accent, items, preise=True,
             data.append([str(i), Paragraph(name, normal),
                          "" if rein_text else f"{it['menge']:g}",
                          "" if rein_text else f"{it['preis']:.2f} EUR",
-                         "" if rein_text else f"{it['menge'] * it['preis']:.2f} EUR"])
+                         "" if rein_text else f"{it.get('gesamt',it['menge']*it['preis']) if it.get('_rabatt_gebunden') else it['menge']*it['preis']:.2f} EUR"])
         summe = sum(i["menge"] * i["preis"] for i in items)
         data.append(["", "", "", f"{gesamt_label}:", f"{summe:.2f} EUR"])
         widths = [12 * mm, 76 * mm, 16 * mm, 28 * mm, 28 * mm]
         breit = True
     else:
         data = [["Pos", "Bezeichnung", "Menge"]]
-        for i, it in enumerate(items, 1):
+        for i, it in enumerate(visible_items, 1):
             name = it.get("name", "")
             if it.get("beschreibung"):
                 name += f" – {it['beschreibung']}"

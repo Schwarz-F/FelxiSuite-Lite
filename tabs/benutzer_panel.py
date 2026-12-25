@@ -1,13 +1,13 @@
 """Untertab 'Benutzer & Rechte' der Einstellungen: Personal anlegen,
 Gruppen + Rechte definieren, AD-Gruppen-Mapping, LDAP-Konfiguration."""
-from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtCore import Qt, QSignalBlocker, QSize
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLabel, QLineEdit, QPushButton, QCheckBox,
                                QGroupBox, QListWidget, QListWidgetItem,
                                QComboBox, QTreeWidget, QTreeWidgetItem,
                                QHeaderView, QMessageBox, QInputDialog,
-                               QTabWidget)
+                               QTabWidget, QAbstractItemView)
 from core.auth import (PERMISSIONS, RECHTE_KATEGORIEN, load_benutzer,
                        save_benutzer, load_gruppen_cfg, save_gruppen_cfg,
                        load_ldap_cfg, save_ldap_cfg, _hash_pw)
@@ -223,20 +223,48 @@ class BenutzerRechtePanel(QWidget):
         ordner sind reine Anzeige (kein UserRole), Häkchen setzen nur
         Blätter; beim Speichern werden Ordner herausgefiltert."""
         w = QWidget(); h = QHBoxLayout(w)
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Gruppen:"))
-        self.grp_liste = QListWidget()
-        self.grp_liste.currentTextChanged.connect(self._load_gruppe)
-        left.addWidget(self.grp_liste, 1)
+        from ui.tabellen_seitenlayout import tabellen_seitenrand
+        tabellen_seitenrand(h)
+        h.setSpacing(12)
+        left = QVBoxLayout(); left.setSpacing(8)
         row = QHBoxLayout()
-        b_neu = QPushButton("Neu"); b_neu.setProperty("class", "secondary")
-        b_neu.clicked.connect(self._neue_gruppe)
-        b_del = QPushButton("Löschen"); b_del.setProperty("class", "danger")
-        b_del.clicked.connect(self._del_gruppe)
-        row.addWidget(b_neu); row.addWidget(b_del); row.addStretch()
+        row.addWidget(QLabel("Gruppen"))
+        row.addStretch()
+        from ui.shell import svg_icon, ICON_AKZENT
+        from ui.ribbon import ICONS
+        from ui.kit import TEXT
+        def aktion(label, symbol, slot, gefahr=False):
+            button = QPushButton()
+            button.setProperty("class", "danger" if gefahr else "secondary")
+            button.setFixedSize(32, 30)
+            button.setIcon(svg_icon(ICONS[symbol], ICON_AKZENT.get(symbol, TEXT), 17))
+            button.setIconSize(QSize(17, 17))
+            button.setToolTip(label); button.setAccessibleName(label)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+            return button
+        self.b_gruppe_neu = aktion("Neue Gruppe", "plus", self._neue_gruppe)
+        self.b_gruppe_loeschen = aktion("Gruppe löschen", "trash", self._del_gruppe, gefahr=True)
+        self.b_gruppe_loeschen.setEnabled(False)
         left.addLayout(row)
+        # Die gleiche QTreeWidget-Oberfläche wie bei den Stammdaten:
+        # Standard-Theme/AeroUI, abgerundeter Rahmen, dichte moderne Zeilen.
+        self.grp_liste = QTreeWidget()
+        self.grp_liste.setAccessibleName("Gruppen")
+        self.grp_liste.setColumnCount(1)
+        self.grp_liste.setHeaderHidden(True)
+        self.grp_liste.setRootIsDecorated(False)
+        self.grp_liste.setIndentation(0)
+        self.grp_liste.setItemsExpandable(False)
+        self.grp_liste.setAlternatingRowColors(True)
+        self.grp_liste.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.grp_liste.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.grp_liste.setUniformRowHeights(True)
+        self.grp_liste.header().setSectionResizeMode(QHeaderView.Stretch)
+        self.grp_liste.itemSelectionChanged.connect(self._gruppen_auswahl)
+        left.addWidget(self.grp_liste, 1)
         h.addLayout(left, 1)
-        right = QVBoxLayout()
+        right = QVBoxLayout(); right.setSpacing(8)
         right.addWidget(QLabel(
             "Rechte der Gruppe (Häkchen = erlaubt, nach Bereichen "
             "sortiert):"))
@@ -250,9 +278,9 @@ class BenutzerRechtePanel(QWidget):
         self.e_ad_gruppe.setPlaceholderText("z. B. APP-Buchhaltung – leer = kein Mapping")
         arow.addWidget(self.e_ad_gruppe, 1)
         right.addLayout(arow)
-        b_save = QPushButton("Gruppe speichern")
-        b_save.clicked.connect(self._save_gruppe)
-        right.addWidget(b_save)
+        self.b_gruppe_speichern = QPushButton("Gruppe speichern")
+        self.b_gruppe_speichern.clicked.connect(self._save_gruppe)
+        right.addWidget(self.b_gruppe_speichern)
         h.addLayout(right, 2)
         self._rechte_baum_fuellen()
         return w
@@ -342,12 +370,27 @@ class BenutzerRechtePanel(QWidget):
                     return QMessageBox.warning(self, "Gruppe", "Dieser Gruppenname existiert bereits.")
                 g[name.strip()] = {"rechte": [], "ad_gruppe": ""}
                 save_gruppen_cfg(g)
-            self.refresh()
+            self.refresh(gruppenwahl=name.strip())
+
+    def _gruppenname(self):
+        gewaehlte = self.grp_liste.selectedItems()
+        return gewaehlte[0].text(0) if len(gewaehlte) == 1 else ""
+
+    def _gruppen_auswahl(self):
+        name = self._gruppenname()
+        erlaubt = self._darf_verwalten()
+        self.b_gruppe_neu.setEnabled(erlaubt)
+        self.b_gruppe_loeschen.setEnabled(erlaubt and bool(name) and name.casefold() != "administratoren")
+        self.b_gruppe_speichern.setEnabled(erlaubt and bool(name))
+        self.rechte_baum.setEnabled(erlaubt and bool(name))
+        self.e_ad_gruppe.setEnabled(erlaubt and bool(name))
+        if erlaubt:
+            self._load_gruppe(name)
 
     def _del_gruppe(self):
         if not self._darf_verwalten():
             return
-        name = self.grp_liste.currentItem().text() if self.grp_liste.currentItem() else ""
+        name = self._gruppenname()
         if name.casefold() == "administratoren":
             return QMessageBox.warning(self, "Gruppe",
                                        "'Administratoren' bleibt erhalten.")
@@ -371,14 +414,14 @@ class BenutzerRechtePanel(QWidget):
     def _save_gruppe(self):
         if not self._darf_verwalten():
             return
-        it = self.grp_liste.currentItem()
-        if not it: return
+        name = self._gruppenname()
+        if not name: return
         from core import storage
         with storage.transaction():
             g = load_gruppen_cfg()
-            if it.text() not in g:
+            if name not in g:
                 return QMessageBox.warning(self, "Gruppe", "Die Gruppe existiert nicht mehr.")
-            g[it.text()] = {
+            g[name] = {
                 "rechte": [self._rechte_items[k].data(0, Qt.UserRole)
                            for k in self._rechte_items
                            if self._rechte_items[k].checkState(0)
@@ -464,13 +507,28 @@ class BenutzerRechtePanel(QWidget):
         self.setEnabled(self._data_source.authorized)
         self._load_user()
 
-    def refresh(self):
+    def refresh(self, *, gruppenwahl=None):
         if self._server_source:
             return self._refresh_server_users()
         if not self._darf_verwalten():
             return
         gruppen = sorted(load_gruppen_cfg().keys())
-        self.grp_liste.clear(); self.grp_liste.addItems(gruppen)
+        vorher = gruppenwahl if gruppenwahl is not None else self._gruppenname()
+        with QSignalBlocker(self.grp_liste):
+            self.grp_liste.clear()
+            ziel = None
+            for name in gruppen:
+                item = QTreeWidgetItem([name])
+                item.setSizeHint(0, QSize(0, max(32, self.grp_liste.fontMetrics().height() + 12)))
+                self.grp_liste.addTopLevelItem(item)
+                if name == vorher:
+                    ziel = item
+            if ziel is None and self.grp_liste.topLevelItemCount():
+                ziel = self.grp_liste.topLevelItem(0)
+            if ziel is not None:
+                self.grp_liste.setCurrentItem(ziel)
+                ziel.setSelected(True)
+        self._gruppen_auswahl()
         self.gruppen_liste.clear()
         for g in gruppen:
             it = QListWidgetItem(g)

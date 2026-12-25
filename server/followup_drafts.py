@@ -99,6 +99,14 @@ def _get_frozen(conn,ctx,ident):
     return row
 
 
+def _require_unallocated(conn,ctx,ident):
+    # The archive itself remains inaccessible to the runtime. Its immutable
+    # number allocation acts as a fail-closed barrier even for an orphaned number.
+    if conn.execute("""SELECT 1 FROM document_number_allocations
+        WHERE tenant_id=%s AND company_id=%s AND record_id=%s""",(*_scope(ctx),ident)).fetchone():
+        raise HTTPException(409,"Numbered follow-up is immutable")
+
+
 def _existing(conn,ctx,ident):
     return conn.execute("""SELECT kind,id FROM followup_drafts
         WHERE tenant_id=%s AND company_id=%s AND parent_id=%s ORDER BY kind""",(*_scope(ctx),ident)).fetchall()
@@ -172,6 +180,7 @@ def edit_followup(ident:UUID,payload:EditCommand,request:Request,if_match:str|No
     except (ValueError,TypeError):raise HTTPException(400,"UUID Idempotency-Key required") from None
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request,write=True);lock_scope(conn,ctx)
+        _require_unallocated(conn,ctx,ident)
         row=_get_frozen(conn,ctx,ident)
         details=_details(row["kind"],payload.details)
         fingerprint=sha256(json.dumps([str(ident),expected,details],sort_keys=True,ensure_ascii=False,separators=(",",":")).encode("utf-8")).hexdigest()
@@ -215,8 +224,12 @@ def preview(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:AuthCo
     from server.draft_preview import render_draft_preview,PreviewUnavailable
     from server.company_profiles import CompanyData
     revision=_etag(if_match)
+    resolved=None
+    central=request.app.state.db.config.document_design_pilot
     with request.app.state.db.connection() as conn:
+        if central:conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         _auth(conn,ctx,request)
+        _require_unallocated(conn,ctx,ident)
         record=_dto(_get_frozen(conn,ctx,ident));data=record["data"]
         if revision!=record["revision"]:raise HTTPException(412,"Follow-up revision mismatch")
         try:
@@ -224,12 +237,37 @@ def preview(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:AuthCo
             cr=data["company_profile_revision"]
             if not company["adresse_zeilen"] or type(cr) is not int or cr<1:raise ValueError
         except (ValueError,TypeError,KeyError):raise HTTPException(409,"Invalid company snapshot") from None
+        if central:
+            from server.document_designs import resolve_binding_snapshot
+            resolved=resolve_binding_snapshot(conn,ctx,KIND_CODES[data["kind"]])
+    render_headers={}
     try:
-        pdf=render_draft_preview(company,data,revision,cr,followup={"kind":data["kind"],"parent_number":data["parent_number"]})
+        if resolved and resolved["binding"]["revision"]:
+            from server.design_render_process import render_bound_preview,RenderBusy
+            try:pdf=render_bound_preview(data,resolved)
+            except RenderBusy:raise HTTPException(503,"Preview renderer busy") from None
+            render_headers={"X-Preview-Render":"central", "X-Design-Binding-Revision":str(resolved["binding"]["revision"]),
+                            "X-Template-SHA256":resolved["template"]["sha256"],"X-Output-SHA256":resolved["output"]["sha256"]}
+        else:
+            pdf=render_draft_preview(company,data,revision,cr,followup={"kind":data["kind"],"parent_number":data["parent_number"]})
+            if central:render_headers={"X-Preview-Render":"standard", "X-Design-Binding-Revision":"0"}
     except (PreviewUnavailable,ValueError,TypeError,KeyError,ArithmeticError):raise HTTPException(422,"Complete follow-up draft preview cannot be rendered") from None
     except ImportError:raise HTTPException(503,"Preview renderer unavailable") from None
+    if central:
+        # Rendering happens outside the DB transaction. Recheck the live grant,
+        # draft revision and selected binding before releasing the bytes.
+        from server.document_designs import _binding_rows
+        with request.app.state.db.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            _auth(conn,ctx,request)
+            _require_unallocated(conn,ctx,ident)
+            if _get_frozen(conn,ctx,ident)["revision"]!=revision:
+                raise HTTPException(412,"Follow-up revision changed while rendering")
+            binding=_binding_rows(conn,ctx).get(KIND_CODES[data["kind"]])
+            if (binding["revision"] if binding else 0)!=resolved["binding"]["revision"]:
+                raise HTTPException(412,"Design binding changed while rendering")
     return Response(pdf,media_type="application/pdf",headers={
         "Cache-Control":"no-store","ETag":f'"{revision}"',"X-Draft-Id":str(ident),"X-Company-Profile-Revision":str(cr),
         "X-Content-SHA256":sha256(pdf).hexdigest(),"X-Tenant-Id":ctx.tenant_id,"X-Company-Id":ctx.company_id,
         "X-Parent-Id":data["parent_id"],"X-Parent-Revision":str(data["parent_revision"]),"X-Parent-Number":data["parent_number"],
-        "X-Followup-Kind":KIND_CODES[data["kind"]],"Content-Disposition":'inline; filename="Folgebelegentwurf.pdf"'})
+        "X-Followup-Kind":KIND_CODES[data["kind"]],"Content-Disposition":'inline; filename="Folgebelegentwurf.pdf"',**render_headers})

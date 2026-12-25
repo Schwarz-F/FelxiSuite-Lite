@@ -36,32 +36,6 @@ class ReisevertraegeDialog(QDialog):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.status)
 
-        konfig = reisevertrag.postfach(profil)
-        einstellungen_erlaubt = session is None or session.darf('tab_einstellungen')
-        self._einstellungen_erlaubt = einstellungen_erlaubt
-        if einstellungen_erlaubt:
-            form = QFormLayout()
-            self.adresse = QLineEdit(konfig.get('adresse', ''))
-            self.host = QLineEdit(konfig.get('host', ''))
-            self.port = QSpinBox()
-            self.port.setRange(1, 65535)
-            self.port.setValue(konfig.get('port', 993))
-            self.benutzer = QLineEdit(konfig.get('benutzer', ''))
-            self.passwort = QLineEdit()
-            self.automatisch = QCheckBox('Bei geöffneter Anwendung automatisch abrufen')
-            self.automatisch.setChecked(konfig.get('automatisch', True))
-            self.passwort.setEchoMode(QLineEdit.Password)
-            self.passwort.setPlaceholderText('Passwort oder App-Passwort')
-            if konfig:
-                self.passwort.setPlaceholderText('Leer lassen, um das gespeicherte Passwort zu behalten')
-            form.addRow('Antwortadresse', self.adresse)
-            form.addRow('IMAP-Server (TLS)', self.host)
-            form.addRow('TLS-Port', self.port)
-            form.addRow('Benutzername', self.benutzer)
-            form.addRow('Passwort', self.passwort)
-            form.addRow(self.automatisch)
-            layout.addLayout(form)
-
         self.ansichten = QTabWidget()
         layout.addWidget(self.ansichten, 1)
         vertraege = QWidget()
@@ -77,14 +51,10 @@ class ReisevertraegeDialog(QDialog):
         vertragslayout.addWidget(self.hinweis)
 
         aktionen = QHBoxLayout()
-        if einstellungen_erlaubt:
-            speichern = QPushButton('Postfach speichern')
-            speichern.clicked.connect(self._speichern)
-            aktionen.addWidget(speichern)
         self.abruf = QPushButton('Antworten abrufen')
         self.abruf.clicked.connect(self._abrufen)
         aktionen.addWidget(self.abruf)
-        self.bestaetigen = QPushButton('Bestätigung in Outlook')
+        self.bestaetigen = QPushButton('Bestätigung verfassen')
         self.bestaetigen.clicked.connect(self._bestaetigung)
         aktionen.addWidget(self.bestaetigen)
         self.nachweis = QPushButton('Annahme-Mail speichern')
@@ -127,7 +97,7 @@ class ReisevertraegeDialog(QDialog):
         self.rueck_abruf = QPushButton('Rückmeldungen abrufen')
         self.rueck_abruf.clicked.connect(self._rueck_abrufen)
         self.rueck_nummer.returnPressed.connect(self.rueck_abruf.click)
-        aktionen.insertWidget(1 if einstellungen_erlaubt else 0, self.rueck_abruf)
+        aktionen.insertWidget(0, self.rueck_abruf)
         self.ansichten.currentChanged.connect(self._ansicht_gewechselt)
         self._laden()
         self._ansicht_gewechselt(0)
@@ -142,8 +112,6 @@ class ReisevertraegeDialog(QDialog):
         self.rueck_text.setPlainText(aktuell.data(0, Qt.UserRole) if aktuell else '')
 
     def _rueck_abrufen(self):
-        if not self._gespeichert():
-            return
         self.rueck_liste.clear()
         self.rueck_text.clear()
         nummer_suche = self.rueck_nummer.text().strip()
@@ -186,7 +154,7 @@ class ReisevertraegeDialog(QDialog):
     def _laden(self):
         self.konfig = reisevertrag.postfach(self.profil)
         adresse = self.konfig.get('adresse')
-        self.status.setText(f'Antwortpostfach {adresse}' if adresse else 'Antwortpostfach einrichten')
+        self.status.setText(f'Antwortkonto {adresse} (Aerion)' if adresse and self.konfig.get('aerion') else ('Bisherige Antwortadresse '+str(adresse)+'; in Firmenprofil > Mailkonten Aerion-Antwortkonto auswählen.' if adresse else 'Antwortkonto unter Firmenprofil > Mailkonten auswählen'))
         self.abruf.setEnabled(bool(adresse))
         self.rueck_abruf.setEnabled(bool(adresse))
         self.liste.clear()
@@ -242,40 +210,7 @@ class ReisevertraegeDialog(QDialog):
             except (ValueError, OSError) as exc:
                 QMessageBox.warning(self, 'Annahme-Mail', str(exc))
 
-    def _speichern(self):
-        try:
-            reisevertrag.postfach_speichern(self.profil, self.adresse.text(), self.host.text(),
-                                           self.port.value(), self.benutzer.text(), self.passwort.text(),
-                                           automatisch=self.automatisch.isChecked())
-        except Exception as exc:
-            QMessageBox.warning(self, 'Antwortpostfach', str(exc))
-            return
-        self.rueck_liste.clear()
-        self.rueck_text.clear()
-        self.rueck_status.setText('Postfach gespeichert. Rückmeldungen können erneut abgerufen werden.')
-        self.passwort.clear()
-        self.passwort.setPlaceholderText('Leer lassen, um das gespeicherte Passwort zu behalten')
-        self._laden()
-        self.adresse.setText(self.konfig['adresse'])
-        self.host.setText(self.konfig['host'])
-        self.benutzer.setText(self.konfig['benutzer'])
-
-    def _gespeichert(self):
-        if self._einstellungen_erlaubt:
-            adresse = self.adresse.text().strip()
-            eingabe = dict(adresse=adresse, host=self.host.text().strip(), port=self.port.value(),
-                           benutzer=self.benutzer.text().strip() or adresse,
-                           automatisch=self.automatisch.isChecked())
-            if self.passwort.text() or any(self.konfig.get(key, True if key == 'automatisch' else None) != wert
-                                           for key, wert in eingabe.items()):
-                QMessageBox.information(self, 'Antwortpostfach',
-                                        'Bitte zuerst „Postfach speichern“ wählen und dann erneut abrufen.')
-                return False
-        return True
-
     def _abrufen(self):
-        if not self._gespeichert():
-            return
         self.abruf.setEnabled(False)
         try:
             from services.aerion_mail import fachvertragsabruf

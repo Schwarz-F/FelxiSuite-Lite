@@ -3,9 +3,9 @@
 Die zentrale Arbeitsumgebung für digitale Geschäftsprozesse.
 
 <!-- felxisuite:version:start -->
-![Version 0.3.2](https://img.shields.io/badge/FelxiSuite_Lite-0.3.2-green)
+![Version 0.3.3](https://img.shields.io/badge/FelxiSuite_Lite-0.3.3-green)
 
-**Version:** 0.3.2 · Stabile Version
+**Version:** 0.3.3 · Stabile Version
 <!-- felxisuite:version:end -->
 
 ## Funktionsbereiche
@@ -20,8 +20,9 @@ und die Anwendung mit `python main.py` starten. Windows ist die primäre Testpla
 
 ## Updates
 
-FelxiSuite Lite prüft Ed25519-signierte ZIP-Patches gegen einen getrennt
-bereitgestellten öffentlichen Herausgeberschlüssel. Das signierte Manifest
+FelxiSuite Lite prüft Ed25519-signierte ZIP-Patches gegen den in der vertrauenswürdigen Installation fest hinterlegten öffentlichen
+Herausgeberschlüssel. Explizite externe Prüfschlüssel bleiben vorrangig; ungültige
+oder nicht lesbare eigene Schlüssel werden niemals stillschweigend ersetzt. Das signierte Manifest
 enthält die SHA-256-Prüfsummen der Nutzdateien. Die signierte Altdateiliste entfernt ausschließlich bekannte unveränderte historische Programmdateien. Bearbeitete Dateien, eigene Vorlagen und Datenprofile bleiben erhalten; Wiederherstellung erfolgt über die Update-Sicherung. Für den direkten Umstieg von
 0.2.9 und 0.3.0-beta.2 steht das Prüf- und Installationswerkzeug
 `tools/install_signed_update.py` zur Verfügung. Bei älteren Installern das aktuelle, separat vertrauenswürdig bezogene Werkzeug aus dem vollständigen Quellpaket verwenden; die Altinstaller kennen die erweiterten Dateipfade und die Löschliste noch nicht.

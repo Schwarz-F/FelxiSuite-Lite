@@ -71,6 +71,10 @@ class ServerProductDataSource:
     def products(self):
         return [deepcopy(data) for data, _, _ident in self._records.values()]
 
+    def identity(self, number):
+        _,revision,ident=self._records.get(number,(None,None,None))
+        return ident,revision
+
     def product(self, number):
         data, revision, _ident = self._records.get(number, (None, None, None))
         return deepcopy(data), revision

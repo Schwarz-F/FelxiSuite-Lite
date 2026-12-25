@@ -148,7 +148,7 @@ class BondruckTab(EditablePositionsTable, QWidget):
         self.table.setMinimumHeight(200)
         # ALLE Felder per Doppelklick auf die jeweilige Zelle editierbar –
         # der große Positions-Editor öffnet sich nur noch über ⛶.
-        self._pos_setup_table()
+        self._pos_setup_table(rabattspalte=True)
         vp.addWidget(self.table, 1)
 
         prow = QHBoxLayout()
@@ -447,13 +447,14 @@ class BondruckTab(EditablePositionsTable, QWidget):
         betrag = min(betrag, max(gesamt, 0.0))
         if betrag <= 0:
             return
-        self.items.append({"name": name, "beschreibung": "Preisnachlass",
-                           "menge": 1, "preis": -betrag, "mwst": mwst,
-                           "aus_lager": False})
+        from core.dokument_rabatt import belegrabatt_anlegen
+        belegrabatt_anlegen(self.items,prozent if prozent is not None else betrag,"%" if prozent is not None else "EUR")
         self._render_pos()
 
     def _render_pos(self):
         """Tabelle + Summen + Vorschau aus self.items aktualisieren."""
+        from core.dokument_rabatt import synchronisieren,belegrabatte_sync
+        synchronisieren(self.items);belegrabatte_sync(self.items)
         self._pos_render_table()
         brutto = brutto_summe(self.items)
         self.lbl_total.setText(f"Gesamt: {brutto:.2f} EUR")

@@ -28,10 +28,16 @@ class FirmenMailPanel(QFrame):
         box=QFrame();form=QFormLayout(box);form.setContentsMargins(0,6,0,0)
         self.route=QComboBox()
         for label,key in (("Outlook / bisheriger Mailclient","outlook"),("Aerion in Sortware","aerion"),("Outlook bevorzugt, Aerion als Fallback","outlook_aerion")):self.route.addItem(label,key)
+        self.receive=QComboBox();self.receive.setToolTip("Zentrales Antwortkonto für Reiseangebote und fachliche Rückmeldungen; keine zweite IMAP-Anmeldung.")
         self.sender=QComboBox();self.save_route=mail_icon_button("save","Standard-Mailweg speichern",self,self._save_route)
         form.addRow("Beleg-E-Mail:",self.route)
         sr=QHBoxLayout();sr.addWidget(self.sender,1);sr.addWidget(self.save_route)
-        form.addRow("Standard-Absender:",sr);outer.addWidget(box)
+        form.addRow("Standard-Absender:",sr)
+        form.addRow("Reise-Antwortkonto:",self.receive)
+        self.receive.activated.connect(self._save_receive)
+        self.route.activated.connect(self._save_route)
+        self.sender.activated.connect(self._save_route)
+        outer.addWidget(box)
         self.status=QLabel("");self.status.setTextFormat(Qt.PlainText);self.status.setWordWrap(True);outer.addWidget(self.status)
         self._buttons()
 
@@ -40,12 +46,14 @@ class FirmenMailPanel(QFrame):
         scope=mail.scope_for_company(self.app,name)
         if scope!=self.ctx:
             self._generation+=1;self._busy=False
+        if scope==self.ctx and name==self.company:
+            self._buttons();return
         self.company=name;self.ctx=scope;self.refresh()
 
     def invalidate(self):
         self._generation+=1;self._busy=False;self.ctx=None
         if self._dialog is not None:self._dialog.reject()
-        self.tree.clear();self.sender.clear();self.status.clear();self._buttons()
+        self.tree.clear();self.sender.clear();self.receive.clear();self.status.clear();self._buttons()
 
     def _can(self):
         if self._busy or self.ctx is None:return False
@@ -60,11 +68,11 @@ class FirmenMailPanel(QFrame):
         allowed=self._can()
         self.add.setEnabled(allowed)
         for b in (self.edit,self.test,self.remove):b.setEnabled(allowed and self._selected() is not None)
-        self.route.setEnabled(allowed);self.sender.setEnabled(allowed);self.save_route.setEnabled(allowed)
+        self.route.setEnabled(allowed);self.sender.setEnabled(allowed);self.receive.setEnabled(allowed);self.save_route.setEnabled(allowed)
         self.tree.setEnabled(allowed)
 
     def refresh(self):
-        self.tree.blockSignals(True);self.tree.clear();self.sender.clear()
+        self.tree.blockSignals(True);self.tree.clear();self.sender.clear();self.receive.clear();self.receive.addItem("Nicht eingerichtet",None)
         if not self.ctx or not mail.darf(self.app,"akt_mail_konten"):
             self.status.setText("Firmenprofil zuerst speichern." if not self.company else "Mailkonten für diese Sitzung nicht freigegeben.")
         else:
@@ -72,7 +80,9 @@ class FirmenMailPanel(QFrame):
                 auth="OAuth2" if a["auth"]=="oauth2" else "Passwort / App-Passwort"
                 item=QTreeWidgetItem([a["name"] or a["address"],a["address"],auth]);item.setData(0,Qt.UserRole,a["id"]);self.tree.addTopLevelItem(item)
                 self.sender.addItem(a["address"],a["id"])
+                self.receive.addItem(a["address"],a["id"])
             backend,ident=mail.preference(self.ctx);self.route.setCurrentIndex(max(0,self.route.findData(backend)));self.sender.setCurrentIndex(max(0,self.sender.findData(ident)))
+            self.receive.setCurrentIndex(max(0,self.receive.findData(mail.receive_preference(self.ctx))))
             self.status.setText("" if self.tree.topLevelItemCount() else "Noch kein Konto für dieses Firmenprofil eingerichtet.")
         self.tree.blockSignals(False);self._buttons()
 
@@ -144,3 +154,12 @@ class FirmenMailPanel(QFrame):
             mail.set_preference(self.ctx,self.route.currentData(),self.sender.currentData())
             self.status.setText("Standard-Mailweg gespeichert.")
         except mail.MailError as e:self.status.setText(str(e))
+
+    def _save_receive(self,*_):
+        if not self._can():return
+        try:
+            mail.bind_receive_preference(self.app,self.ctx,self.receive.currentData())
+            self.status.setText("Reise-Antwortkonto gespeichert.")
+        except mail.MailError as e:
+            self.receive.setCurrentIndex(max(0,self.receive.findData(mail.receive_preference(self.ctx))))
+            self.status.setText(str(e))

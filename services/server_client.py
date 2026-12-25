@@ -182,6 +182,9 @@ class ConfirmedOrderPreview(DraftPreview):
 class FollowupDraftPreview(DraftPreview):
     kind: str
     parent_number: str
+    binding_revision: int = 0
+    template_sha256: str | None = None
+    output_sha256: str | None = None
 
 
 class ServerClient:
@@ -190,7 +193,7 @@ class ServerClient:
         self._transport = transport
         self.features = frozenset()
 
-    def _request(self, method, path, *, session=None, payload=None, params=None, headers=None, binary=False):
+    def _request(self, method, path, *, session=None, payload=None, params=None, headers=None, binary=False, timeout_seconds=None):
         if os.environ.get("FELXI_TEST_NO_EXTERNAL") == "1" and self._transport is None:
             try: loopback = ipaddress.ip_address(urlsplit(self.base_url).hostname).is_loopback
             except ValueError: loopback = False
@@ -211,7 +214,7 @@ class ServerClient:
                     verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 except ImportError:
                     verify=ssl.create_default_context()
-            with httpx.Client(verify=verify, trust_env=False, follow_redirects=False, timeout=8.0,
+            with httpx.Client(verify=verify, trust_env=False, follow_redirects=False, timeout=httpx.Timeout(timeout_seconds,connect=5.0) if timeout_seconds is not None else (httpx.Timeout(24.0,connect=5.0) if binary=="preview" else 8.0),
                               transport=self._transport) as client:
                 # The path is constructed exclusively from static routes and UUIDs.
                 with client.stream(method, self.base_url + "/api/v1" + path,
@@ -240,7 +243,8 @@ class ServerClient:
                         return raw,{key:response.headers.get(key,"") for key in (
                             "Content-Type","ETag","X-Draft-Id","X-Company-Profile-Revision","X-Content-SHA256","Cache-Control",
                             "X-Internal-Order-Number","X-Confirmed-At","X-Tenant-Id","X-Company-Id",
-                            "X-Parent-Id","X-Parent-Revision","X-Parent-Number","X-Followup-Kind")}
+                            "X-Parent-Id","X-Parent-Revision","X-Parent-Number","X-Followup-Kind")} | {
+                            key:response.headers[key] for key in ("X-Preview-Render","X-Design-Binding-Revision","X-Template-SHA256","X-Output-SHA256","X-Archive-Number") if key in response.headers}
                     if binary:return raw,response.headers.get("X-Attachment-SHA256"),response.headers.get("Content-Type","")
                     return json.loads(raw)
         except ServerError:
@@ -544,7 +548,17 @@ class ServerClient:
             or headers.get("X-Parent-Number")!=selected["parent_number"] or headers.get("X-Followup-Kind")!=code
             or "no-store" not in headers.get("Cache-Control","").lower()):
             raise ServerError("Folgebelegvorschau nicht eindeutig verifiziert.")
+        if "followup_server_render" in self.features:
+            mode=headers.get("X-Preview-Render");binding=headers.get("X-Design-Binding-Revision","")
+            template_hash=headers.get("X-Template-SHA256");output_hash=headers.get("X-Output-SHA256")
+            if mode=="central" and re.fullmatch(r"[1-9][0-9]{0,3}",binding) and int(binding)<=1000 and all(type(h) is str and re.fullmatch(r"[0-9a-f]{64}",h) for h in (template_hash,output_hash)):
+                return FollowupDraftPreview(ident,revision,cr,session.tenant_id,session.company_id,content,kind,selected["parent_number"],int(binding),template_hash,output_hash)
+            if mode!="standard" or binding!="0" or template_hash is not None or output_hash is not None:
+                raise ServerError("Zentrale Renderfassung nicht eindeutig bestätigt.")
+            return FollowupDraftPreview(ident,revision,cr,session.tenant_id,session.company_id,content,kind,selected["parent_number"])
         if "document_design_registry" in self.features:
+            # Older servers have no headless renderer; retain their verified
+            # portable-draft compatibility until they are explicitly upgraded.
             from services.server_document_design import DesignRegistry,allowed
             if allowed(self,session):
                 resolved=DesignRegistry(self,session).resolved(code)
@@ -557,6 +571,40 @@ class ServerClient:
                     except (ValueError,TypeError,KeyError,RuntimeError,ImportError):
                         raise ServerError("Zentrale Vorlage konnte nicht vollständig gerendert werden. Kein lokaler Ausweichpfad.") from None
         return FollowupDraftPreview(ident,revision,cr,session.tenant_id,session.company_id,content,kind,selected["parent_number"])
+
+    def followup_preflight_allowed(self,session):
+        return bool(self.followup_allowed(session) and "document_design_registry" in self.features
+                    and "followup_issuance_preflight" in self.features)
+
+    def followup_preflight(self,session,selected):
+        from server.followup_details import COMMON,TYPED,PREFLIGHT_ISSUE_LABELS
+        if not self.followup_preflight_allowed(session):raise ServerError("Zentrale Ausgabeprüfung nicht verfügbar.",403)
+        ident=str(UUID(selected["id"]));revision=selected["revision"];kind=selected["kind"]
+        if type(revision) is not int or revision<1 or kind not in TYPED:raise ServerError("Ungültiger Folgebelegstand.")
+        result=self._request("GET","/followup-drafts/"+ident+"/preflight",session=session,headers={"If-Match":f'"{revision}"'})
+        try:
+            if type(result) is not dict or set(result)!={"tenant_id","company_id","id","revision","kind","missing_fields","issues","binding_revision","template_sha256","output_sha256","numbering","technical_ready","issuance_enabled"}:raise ValueError
+            if (result["tenant_id"],result["company_id"],result["id"],result["revision"],result["kind"])!=(session.tenant_id,session.company_id,ident,revision,kind) or type(result["revision"]) is not int:raise ValueError
+            missing,issues=result["missing_fields"],result["issues"]
+            if (type(missing) is not list or type(issues) is not list or len(set(missing))!=len(missing) or len(set(issues))!=len(issues)
+                    or set(missing)-set((*COMMON,*TYPED[kind])) or set(issues)-set(PREFLIGHT_ISSUE_LABELS)):raise ValueError
+            if result["technical_ready"] is not (not (missing or issues)) or result["issuance_enabled"] is not False:raise ValueError
+            rev=result["binding_revision"]
+            if type(rev) is not int or not 0<=rev<=1000:raise ValueError
+            if rev==0:
+                if "design_binding" not in issues or any(result[k] is not None for k in ("template_sha256","output_sha256","numbering")):raise ValueError
+            else:
+                if "design_binding" in issues or not all(type(result[k]) is str and re.fullmatch(r"[0-9a-f]{64}",result[k]) for k in ("template_sha256","output_sha256")):raise ValueError
+            number=result["numbering"]
+            if number is not None:
+                code={"Bestellbestätigung":"CONFIRMATION","Lieferschein":"DELIVERY","Leistungsnachweis":"SERVICE"}[kind]
+                if (type(number) is not dict or set(number)!={"series","period","prefix","width"} or number["series"]!="FOLLOWUP_"+code
+                        or type(number["period"]) is not str or not re.fullmatch(r"[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?",number["period"])
+                        or type(number["prefix"]) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_-]{0,15}",number["prefix"]) or number["prefix"]=="BEST"
+                        or type(number["width"]) is not int or not 3<=number["width"]<=8):raise ValueError
+            elif result["technical_ready"]:raise ValueError
+            return result
+        except (ValueError,TypeError,KeyError,AttributeError):raise ServerError("Ausgabeprüfung nicht eindeutig bestätigt.") from None
 
     def followup_record(self,session,ident):
         if not self.followup_allowed(session):raise ServerError("Folgebelege nicht freigegeben.",403)
@@ -714,10 +762,10 @@ class ServerClient:
         return result
 
 
-    def dashboard_summary(self,session):
+    def dashboard_summary(self,session,*,recent=False):
         if "dashboard_summary" not in self.features or not session.allowed("dashboard-summary","read"):
             raise ServerError("Dashboard nicht freigegeben.",403)
-        return self._request("GET","/dashboard-summary",session=session)
+        return self._request("GET","/dashboard-summary",session=session,params={"recent":True} if recent else None)
 
     def company_profile(self,session):
         if "company_profile_revision" not in self.features or not session.allowed("company-profile","read"):

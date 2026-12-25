@@ -62,6 +62,22 @@ except Exception:                                   # pragma: no cover
 
 from ui.tab_style import NAV_ABSTAND_INHALT, NAV_RAND, NAV_ZEILENABSTAND, RIBBON_TAB_INNEN
 
+def update_ribbon_toggle_icon(button, full):
+    """Klares SVG-Chevron, gleicher Button für volle und kompakte Leiste."""
+    button.ensurePolished()
+    color = button.palette().buttonText().color().name()
+    key = (bool(full), color)
+    if getattr(button, "_sortware_toggle_icon", None) != key:
+        path = '<path d="M5 15l7-7 7 7"/>' if full else '<path d="M5 9l7 7 7-7"/>'
+        button.setText("")
+        button.setIcon(svg_icon(path, color, 18))
+        button.setIconSize(QSize(18, 18))
+        button._sortware_toggle_icon = key
+    label = "Symbolleiste anzeigen" if full else "Volles Menüband anzeigen"
+    button.setAccessibleName(label)
+    button.setToolTip(label)
+
+
 class _RibbonTabButton(QPushButton):
     """Vollständige Beschriftung als Widgetzustand erhalten.
 
@@ -554,6 +570,21 @@ def load_ribbon_config(settings):
                             for k in ("key","label","icon","group","size","hidden"))
                         and actual.get("show_text") is not False
                         for actual,vorlage in zip(entries,expected)))
+    # "Offen" bekommt die große Standarddarstellung wie "Bezahlt".
+    # Automatisch gespeicherte Altleisten und exakt unveränderte Standards
+    # migrieren; ausdrückliche, individuelle Ribbon-Einstellungen bleiben frei.
+    orders = stored.get("Aufträge")
+    standard_orders = base.get("Aufträge", [])
+    old_orders = [{**entry, "size": "small"} if entry["key"] == "auftraege.offen" else entry
+                  for entry in standard_orders]
+    if isinstance(orders, list) and (not settings.get("ribbon_config_explizit") or stock_mail(orders, old_orders)):
+        stored["Aufträge"] = [
+            {**entry, "size": "large"}
+            if isinstance(entry, dict) and entry.get("key") == "auftraege.offen"
+            and entry.get("label", "Offen") == "Offen" and entry.get("icon", "clock") == "clock"
+            and entry.get("group", "Workflow") == "Workflow" and entry.get("size") == "small"
+            and entry.get("show_text") is not False and not entry.get("hidden") else entry
+            for entry in orders]
     variants=[]
     for basis in (old_mail,standard_mail):
         for ohne_anhang in (False,True):
@@ -578,6 +609,25 @@ def load_ribbon_config(settings):
             and not alt_shortcuts[0].get("hidden")):
         stored[shortcuts] = [alt_shortcuts[0] if e["key"] == waehler_key else e
                              for e in base.get(shortcuts, [])]
+    # Neue Nachdruckbefehle auch in gekürzten Abschlussleisten nachtragen.
+    # V2: Eine frühere Migration setzte PDF-Export als Anker voraus. Gerade
+    # individuell auf Kassenaktionen gekürzte Leisten hatten diesen nicht.
+    # Erst ein Speichern mit der korrigierten Version gilt als bewusste Wahl.
+    abschluss = _KV_KOMPAKT_PREFIX + "Kasse & Abschluss"
+    alt_abschluss = stored.get(abschluss)
+    if (not settings.get("ribbon_abschluss_druck_layout_v2")
+            and isinstance(alt_abschluss, list) and alt_abschluss):
+        print_keys = {"kv.abschluss_drucken", "kv.abschluss_bondruck"}
+        known = {e.get("key") for e in alt_abschluss if isinstance(e, dict)}
+        standard = base.get(abschluss, [])
+        if known.intersection(e["key"] for e in standard):
+            fehlend = [e for e in standard if e["key"] in print_keys - known]
+            if fehlend:
+                entries = list(alt_abschluss)
+                before = next((i for i, e in enumerate(entries)
+                               if isinstance(e, dict) and e.get("key") in ("kv.abschluss_pdf", "kv.abschluss_xlsx")), len(entries))
+                entries[before:before] = fehlend
+                stored[abschluss] = entries
     if settings.get("ribbon_config_explizit") is True:
         # Eine explizit gespeicherte Liste ersetzt den Bereich vollständig.
         # Eine leere Liste (alle Befehle entfernt) ist ebenfalls eine Wahl.
@@ -1018,7 +1068,7 @@ RIBBON_GROUPS = {
               size="small", enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.offen_vorhanden"),
             A("Offen", "clock", "auftraege.offen",
-              size="small", enabled_key="auftraege.hat_auswahl",
+              enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.nicht_offen_vorhanden"),
         ]},
         {"titel": "Export & Belege", "aktionen": [
@@ -1523,7 +1573,7 @@ RIBBON_GROUPS["Kommunikation: Mailclient"] = [
         A("Weiterleiten","send","mail.weiterleiten",enabled_key="mail.can_reply"),
         A("Entwurf bearbeiten","edit","mail.entwurf",enabled_key="mail.can_edit")]},
     {"titel":"Verwalten","aktionen":[
-        A("Gelesen/Ungelesen","check","mail.gelesen",size="small",enabled_key="mail.can_mutate"),
+        A("Gelesen/Ungelesen","check","mail.gelesen",size="small",enabled_key="mail.can_seen"),
         A("Markieren","star","mail.markieren",size="small",enabled_key="mail.can_mutate"),
         A("Archiv","archive","mail.archiv",enabled_key="mail.can_mutate"),
         A("Spam","archive","mail.spam",size="small",enabled_key="mail.can_mutate"),
@@ -1857,12 +1907,14 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.btn_file.setMenu(self.menu_file)
         tb.addWidget(self.btn_file)
 
-        self.btn_collapse = QPushButton("▲")
+        self.btn_collapse = QPushButton()
         self.btn_collapse.setObjectName("RibbonCollapse")
         self.btn_collapse.setFixedSize(28, 28)
         self.btn_collapse.setCursor(Qt.PointingHandCursor)
         self.btn_collapse.setToolTip("Volles Menüband / Symbolleiste")
         self.btn_collapse.clicked.connect(self.toggle_ribbon)
+        from ui.responsive_ribbon import presentation
+        update_ribbon_toggle_icon(self.btn_collapse, presentation(self) == "klassisch")
         # Echte Tabbreiten statt gleichmäßig verteilten Mini-Tabs:
         # Bei Platzmangel bleibt der ganze Text erhalten und die Leiste
         # kann mit den Pfeilen bewegt werden (kein vorschnelles „...“).
@@ -2036,17 +2088,18 @@ class RibbonShell(TabShellPagesMixin, QWidget):
                 self._separatoren.append((sep, None, None))
                 continue
             large = spec.get("size", "large") == "large"
-            slot = actions.get(spec["key"])
+            slot = None if spec.get("server_unavailable") else actions.get(spec["key"])
             # Auch eine alte benutzerdefinierte Ribbon-Konfiguration
             # darf diese bestandsunabhängigen Funktionen nicht an eine
             # Artikelauswahl binden.
-            unabhaengig = spec["key"] in UNABHAENGIGE_WWS_AKTIONEN
+            unabhaengig = spec["key"] in UNABHAENGIGE_WWS_AKTIONEN and not spec.get("server_guarded")
             enabled_fn = (None if unabhaengig else
                           actions.get(spec.get("enabled_key"))
                           if spec.get("enabled_key") else None)
             from ui.compact_commands import CommandButton
             btn = CommandButton()
             btn.setObjectName("ribbonBtn")
+            if spec.get("server_guarded"):btn.setProperty("serverGuarded",True)
             btn.setText(spec["label"].replace("&", "&&"))
             if spec.get("key") == "dokumente.systembearbeitung" or spec.get("checked_key"):
                 btn.setCheckable(True)
@@ -2280,6 +2333,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
 
     def bandhoehe_anpassen(self, *, nur_aktiv=False):
         """Inaktive Körper bei Bedarf messen, aber nur den aktiven einpassen."""
+        from ui.responsive_ribbon import presentation
+        update_ribbon_toggle_icon(self.btn_collapse, presentation(self) == "klassisch")
         stack = self.body_stack
         active = stack.currentWidget()
         # Mail owns the standard band body inline, right of its account
@@ -2385,7 +2440,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             try:
                 sichtbar = zustand(sichtbar_fn)
             except Exception:
-                sichtbar = True          # Prädikat streikt -> lieber zeigen
+                try:sichtbar = not bool(btn.property("serverGuarded"))
+                except RuntimeError:continue  # Widget wurde bereits gelöscht
             try:
                 if (not btn.isHidden()) != sichtbar:
                     btn.setVisible(sichtbar)
@@ -2415,9 +2471,9 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             if enabled_fn is None:
                 continue
             try:
-                an = zustand(enabled_fn)
+                an = (not spec.get("server_guarded") or _slot is not None) and zustand(enabled_fn)
             except Exception:
-                an = True
+                an = not bool(spec.get("server_guarded"))
             try:
                 if btn.isEnabled() != an:
                     btn.setEnabled(an)
@@ -3298,13 +3354,15 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         if self._persist_presentation:
             from settings import update_ribbon_presentation
             update_ribbon_presentation(mode)
+        else:
+            persist=getattr(self.window(),"server_save_ribbon_presentation",None)
+            if callable(persist) and not persist(mode):return
         owner = getattr(self.window(), 'settings_tab', None)
         if owner is not None:
             owner.settings.update(ribbon_automatik=False, ribbon_darstellung=mode)
         self._presentation_preferences = (False, mode)
         self._collapsed = False
-        self.btn_collapse.setText('▲' if mode == 'klassisch' else '▼')
-        self.btn_collapse.setToolTip('Zwischen vollem Menüband und Symbolleiste wechseln')
+        update_ribbon_toggle_icon(self.btn_collapse, mode == "klassisch")
         self.bandhoehe_anpassen(nur_aktiv=True)
         mail = getattr(getattr(self.window(), "kommunikation_tab", None), "mail", None)
         if mail is not None and mail.isVisible():

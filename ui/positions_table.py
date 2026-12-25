@@ -4,9 +4,9 @@ und Bondruck/Kassenbon).
 - ALLE Felder sind direkt in der Tabelle editierbar: Doppelklick (oder
   F2 / Eingabe / Direkteingabe) auf das jeweilige Feld – der große
   Positions-Editor öffnet sich NUR noch über den ⛶-Button.
-- Rabatt-Button: fragt Rabatt ab ('10%' oder '5.00', wie im POS) und
-  übergibt ihn an den Host (`_rabatt_anwenden`), der ihn je nach Kontext
-  als Rabatt-Position bzw. über die Rabatt-Box einarbeitet.
+- Rabatt-Button: gemeinsamer Touchdialog für ausgewählten Artikel oder
+  gesamten Beleg. Artikelbezogene Nachlässe sind fest mit der Artikelzeile
+  verbunden; Belegrabatte werden über den Host verwaltet.
 
 Die Host-Klasse stellt bereit:
 - self.items           -> Positionsliste (Liste von Dicts)
@@ -20,7 +20,10 @@ from PySide6.QtWidgets import (QPushButton, QAbstractItemView, QInputDialog,
                                QHeaderView)
 
 from core.positionen_bearbeitung import ist_textposition, position_aendern, positions_zahl
-from ui.positionen_tabellen import fuelle_positionstabelle
+from ui.positionen_tabellen import fuelle_positionstabelle,rabattspalte_einrichten,rabattzelle_aendern
+from core.dokument_rabatt import (anlegen, rabattfaehig, positionsbetrag, synchronisieren, verschieben, belegrabatt_basis, auswahl_entfernen)
+from core.berechnung import brutto_summe, nachlass_betrag
+from copy import deepcopy
 
 COL_NAME, COL_BEM, COL_MENGE, COL_PREIS, COL_MWST, COL_SUMME = range(6)
 
@@ -33,13 +36,14 @@ def _pos_float(text, extras=""):
 class EditablePositionsTable:
     """Mixin für inline-editierbare Positions-Tabellen (siehe Modul-Doc)."""
 
-    def _pos_setup_table(self, mit_rabatt=True, mit_freitext=True):
+    def _pos_setup_table(self, mit_rabatt=True, mit_freitext=True, rabattspalte=False):
         """Tabelle konfigurieren: Doppelklick editiert das einzelne Feld.
         mit_rabatt=False lässt den 'Rabatt…'-Eintrag weg (z. B. Lieferschein);
         mit_freitext=False den Freitext-Eintrag (Text gehört ins Freitext-
         Feld, nicht in die Tabelle).
         """
         self._pos_updating = False
+        if rabattspalte:rabattspalte_einrichten(self.table,6)
         self.table.setEditTriggers(
             QAbstractItemView.DoubleClicked
             | QAbstractItemView.EditKeyPressed
@@ -73,6 +77,13 @@ class EditablePositionsTable:
         zeile, spalte = item.row(), item.column()
         if not 0 <= zeile < len(self.items):
             return
+        if spalte==7 and getattr(self.table,"_rabattspalte",False):
+            try:rabattzelle_aendern(self.items,zeile,item.text())
+            except ValueError as exc:QMessageBox.warning(self,"Rabatt",str(exc))
+            self._pos_refresh();return
+        if self.items[zeile].get("doc_rabatt_ziel") or self.items[zeile].get("doc_belegrabatt_id"):
+            self._pos_render_table()
+            return
         from ui.positions_dates import change_date
         if spalte == 6:
             if change_date(self, item, 6):
@@ -103,8 +114,12 @@ class EditablePositionsTable:
 
     def _pos_render_table(self):
         """Positionsliste in einem signalgeschützten Qt-Update anzeigen."""
+        synchronisieren(self.items)
         self._pos_updating = True
         try:
+            if getattr(self.table,"_rabattspalte",False):
+                cfg=getattr(self,"cfg",None)
+                self.table.setColumnHidden(7,cfg is not None and not cfg.get("rabatt_erlaubt"))
             fuelle_positionstabelle(self.table, self.items)
             from ui.positions_dates import render_dates
             render_dates(self, 6)
@@ -167,9 +182,7 @@ class EditablePositionsTable:
         rows = sorted({i.row() for i in self.table.selectedIndexes()},
                       reverse=True)
         vorher = list(self.items)
-        for r in rows:
-            if 0 <= r < len(self.items):
-                del self.items[r]
+        auswahl_entfernen(self.items,rows)
         hook = getattr(self, "_rabatt_positionen_geaendert", None)
         if hook is not None:
             hook(vorher)
@@ -182,7 +195,7 @@ class EditablePositionsTable:
         r = rows[0]
         n = r + delta
         if 0 <= n < len(self.items):
-            self.items[r], self.items[n] = self.items[n], self.items[r]
+            n = verschieben(self.items,r,delta)
             self._pos_refresh()
             self.table.selectRow(n)
 
@@ -193,53 +206,42 @@ class EditablePositionsTable:
         b.setProperty("class", "secondary")
         b.setFixedWidth(40)
         b.setMinimumHeight(28)
-        b.setToolTip("Rabatt auf die Summe aller Positionen "
-                     "('10%' oder '5.00')")
+        b.setToolTip("Rabatt auf ausgewählten Artikel oder gesamten Beleg")
         b.clicked.connect(self._rabatt_dialog)
         self.btn_rabatt = b
         return b
 
     # -------------------------------------------------- Rabatt-Dialog
     def _rabatt_dialog(self):
-        if getattr(self, "_rabatt_offen", False):
-            return
-        self._rabatt_offen = True
+        if getattr(self,"_rabatt_offen",False):return
+        from pos.rabatt_dialog import RabattDialog
+        self._rabatt_offen=True
         try:
-            items = [i for i in self.items if i.get("preis", 0) > 0]
-            gesamt = round(sum(i["menge"] * i["preis"] for i in items), 2)
-            if gesamt <= 0:
-                return QMessageBox.information(
-                    self, "Rabatt", "Keine Positionen vorhanden.")
-            text, ok = QInputDialog.getText(
-                self, "Rabatt",
-                "Rabatt eingeben (z. B. '10%' oder '5.00'):")
-            if not ok or not text.strip():
-                return
-            text = text.strip().replace(",", ".")
+            cfg=getattr(self,"cfg",None)
+            # Document records have a separately persisted global discount;
+            # bondruck/generic editors add a new rebate to the current sum.
+            total=brutto_summe(self.items)
+            selected=sorted({i.row() for i in self.table.selectedIndexes()})
+            index=selected[0] if len(selected)==1 else None
+            position=None
+            if index is not None and 0<=index<len(self.items) and rabattfaehig(self.items[index]):
+                available=brutto_summe([self.items[index]])
+                if available>0:position=(self.items[index].get("name","Artikel"),available)
+            if total<=0 and position is None:return QMessageBox.information(self,"Rabatt","Keine rabattfähigen Positionen vorhanden.")
+            before=deepcopy(self.items)
+            dlg=RabattDialog(total,self,position=position)
+            if dlg.exec()!=QDialog.Accepted or dlg.rabatt is None:return
+            if self.items!=before:return QMessageBox.warning(self,"Rabatt","Der Beleg hat sich geändert. Bitte erneut auswählen.")
+            wert,unit=dlg.rabatt
             try:
-                if text.endswith("%"):
-                    prozent = float(text[:-1])
-                    if not 0 < prozent <= 100:
-                        raise ValueError
-                    betrag = round(gesamt * prozent / 100, 2)
-                    name = f"Rabatt ({prozent:g}%)"
-                    prozent = round(prozent, 2)
+                if dlg.positionsrabatt and position is not None:
+                    anlegen(self.items,index,wert,unit)
+                    self._pos_refresh()
+                    self.table.selectRow(index)
                 else:
-                    betrag = round(float(text), 2)
-                    name = "Rabatt"
-                    prozent = None
-            except ValueError:
-                return QMessageBox.warning(self, "Rabatt",
-                                           "Ungültige Eingabe.")
-            if betrag <= 0 or betrag - gesamt > 0.005:
-                return QMessageBox.warning(self, "Rabatt",
-                                           "Ungültiger Rabattbetrag.")
-            mwst_text, ok = QInputDialog.getItem(
-                self, "Rabatt", "MwSt-Satz des Rabatts:",
-                ["0", "7", "19"], 0, False)
-            if not ok:
-                return
-            self._rabatt_anwenden(name, betrag, float(mwst_text),
-                                  gesamt, prozent)
-        finally:
-            self._rabatt_offen = False
+                    amount=nachlass_betrag(total,wert,unit)
+                    name=f"Rabatt ({wert:g}%)" if unit=="%" else "Rabatt"
+                    self._rabatt_anwenden(name,amount,0,total,wert if unit=="%" else None)
+            except ValueError as exc:
+                QMessageBox.warning(self,"Rabatt",str(exc))
+        finally:self._rabatt_offen=False

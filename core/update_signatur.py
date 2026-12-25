@@ -16,6 +16,10 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key, l
 _SIGNATURFELD = "signature_ed25519"
 _SIGNATURKONTEXT = b"FelxiSuite-Lite update manifest v1\n"
 
+# Publisher public key verified against the signed 0.3.2 release. Never take
+# a trust anchor from the ZIP being verified. The private key is not shipped.
+_HERAUSGEBER_PUBLIC_PEM = b'-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA812p0Y9Z4VKJLfdurKNg60raTDcj1T19U1HZ7e2wocw=\n-----END PUBLIC KEY-----\n'
+
 
 def _signaturdaten(manifest):
     daten = {k: v for k, v in manifest.items() if k != _SIGNATURFELD}
@@ -90,17 +94,37 @@ def manifest_signieren(manifest, schluessel):
     return {**manifest, _SIGNATURFELD: base64.b64encode(signatur).decode("ascii")}
 
 
+def pruefschluessel_laden():
+    """Use explicit local trust settings, or the pinned official public key.
+
+    Invalid, unreadable or dangling custom key files fail closed. Only a genuinely
+    absent legacy default file permits the built-in trust anchor.
+    """
+    override = os.environ.get("FELXISUITE_UPDATE_TRUST_KEY")
+    pfad = Path(override) if override else Path.home() / ".felxisuite-update-trust.pem"
+    try:
+        pem = pfad.read_bytes()
+    except FileNotFoundError:
+        if override or pfad.is_symlink():
+            raise ValueError("Kein gültiger FelxiSuite-Prüfschlüssel eingerichtet.") from None
+        pem = _HERAUSGEBER_PUBLIC_PEM
+    except OSError:
+        raise ValueError("Kein gültiger FelxiSuite-Prüfschlüssel eingerichtet.") from None
+    try:
+        key = load_pem_public_key(pem)
+    except (ValueError, TypeError):
+        raise ValueError("Kein gültiger FelxiSuite-Prüfschlüssel eingerichtet.") from None
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("Der FelxiSuite-Prüfschlüssel muss ein Ed25519-Schlüssel sein.")
+    return key
+
+
 def manifest_verifizieren(manifest, pruefschluessel=None):
     signatur = manifest.get(_SIGNATURFELD)
     if not isinstance(signatur, str):
         raise ValueError("Das Updatepaket besitzt keine Herausgebersignatur.")
     if pruefschluessel is None:
-        pfad = Path(os.environ.get("FELXISUITE_UPDATE_TRUST_KEY")
-                    or Path.home() / ".felxisuite-update-trust.pem")
-        try:
-            pruefschluessel = load_pem_public_key(pfad.read_bytes())
-        except (OSError, ValueError):
-            raise ValueError("Kein gültiger FelxiSuite-Prüfschlüssel eingerichtet.") from None
+        pruefschluessel = pruefschluessel_laden()
     if not isinstance(pruefschluessel, Ed25519PublicKey):
         raise ValueError("Der FelxiSuite-Prüfschlüssel muss ein Ed25519-Schlüssel sein.")
     try:

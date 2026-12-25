@@ -24,6 +24,7 @@ class ServerOrderDraftDataSource:
         self.read_only = True
         self.allow_confirmed = False
         self.allow_followups = False
+        self.allow_archives = False
         self.loaded = False
         self._company = ""
         self._rows = []
@@ -55,6 +56,11 @@ class ServerOrderDraftDataSource:
     def enable_followup_read(self,session):
         if self._scope!=_scope(session) or not self.allow_confirmed:raise PermissionError("Folgebelege nicht freigegeben.")
         self.allow_followups=True
+
+    def enable_archive_read(self,session):
+        if self._scope!=_scope(session) or not self.allow_followups or not session.allowed("confirmed-orders","read"):
+            raise PermissionError("Bestätigungsarchiv nicht freigegeben.")
+        self.allow_archives=True
 
     def followup_row(self,ident):
         return next((deepcopy(row) for row in self._rows if row["id"]==ident and row["status"]=="followup_draft"),None)
@@ -139,6 +145,12 @@ class ServerOrderDraftDataSource:
                     if normalize_details(data["kind"],{"document_date":document_date}).get("document_date")!=document_date:
                         raise ValueError("Ungültiges Dokumentdatum.")
                 confirmed["document_date"]=document_date
+                if "archive_number" in data:
+                    number=data["archive_number"]
+                    if not self.allow_archives or data["kind"]!="Bestellbestätigung" or not isinstance(number,str) or not re.fullmatch(r"[A-Z][A-Z0-9_-]{0,19}-[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?-[0-9]{2,12}",number):
+                        raise ValueError("Unzulässige Archivnummer.")
+                    confirmed["archive_number"]=number
+                    confirmed["number"]=number
             customer = data.get("customer_snapshot")
             totals = data.get("totals")
             nonfinancial=status=="followup_draft" and data["kind"]!="Bestellbestätigung"

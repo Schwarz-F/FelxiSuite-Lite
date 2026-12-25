@@ -49,8 +49,8 @@ def capabilities(role):
     return {
         "owner": frozenset({"*", "resource.read", "resource.write", "order_draft.read", "order_draft.write", "inventory.read", "inventory.write"}),
         "admin": frozenset({"*", "resource.read", "resource.write", "order_draft.read", "order_draft.write", "inventory.read", "inventory.write"}),
-        "editor": frozenset({"resource.read", "resource.write", "order_draft.read", "order_draft.write","company_profile.read","dashboard.read","confirmed_order.read"}),
-        "viewer": frozenset({"resource.read", "order_draft.read","company_profile.read","dashboard.read","confirmed_order.read"}),
+        "editor": frozenset({"resource.read", "resource.write", "order_draft.read", "order_draft.write","company_profile.read","dashboard.read","confirmed_order.read","payment_terms.read"}),
+        "viewer": frozenset({"resource.read", "order_draft.read","company_profile.read","dashboard.read","confirmed_order.read","payment_terms.read"}),
     }.get(role, frozenset())
 
 @dataclass(frozen=True)

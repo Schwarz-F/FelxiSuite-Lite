@@ -47,8 +47,8 @@ def refresh_output_choices(editor, *, combo=None, standardtext=None):
 
 
 class AusgabetypenDialog(ReportLabBibliothekDialog):
-    def __init__(self,app=None,parent=None):
-        super().__init__(app,parent)
+    def __init__(self,app=None,parent=None,*,data_source=None):
+        super().__init__(app,parent,data_source=data_source)
         self.setWindowTitle('Ausgabetypen bearbeiten')
         from ui.sizing import fit_to_screen
         fit_to_screen(self,1000,620,min_w=640,min_h=430)
@@ -71,6 +71,9 @@ class AusgabetypenDialog(ReportLabBibliothekDialog):
             'Gespeicherte Dokumente behalten ihre gewählte Formatversion.')
 
     def refresh(self,*_):
+        if self._source is not None:
+            from ui.server_design_binding import list_outputs
+            return list_outputs(self)
         self._bibliothek=output_library()
         selected=self.auswahl()
         entries=self._bibliothek.liste()
@@ -99,6 +102,14 @@ class AusgabetypenDialog(ReportLabBibliothekDialog):
         if not ident:
             QMessageBox.information(self, 'Ausgabetypen', 'Bitte zuerst einen Ausgabetyp auswählen.')
             return
+        if self._source is not None:
+            source = self._source
+            record = source.selected(ident)
+            if record:
+                source.preview(ident, lambda pdf: self._show_example(pdf, record['name'])
+                               if self.isVisible() and self.auswahl() == ident else None,
+                               lambda err: QMessageBox.warning(self, 'Ausgabetyp-Vorschau', str(err)))
+            return
         try:
             from integrations.reportlab_designer.vendor.output_formats import preview_document, output_choice
             from integrations.reportlab_designer.vendor.sortware_bindings import bind_spec, beispieldaten
@@ -109,24 +120,32 @@ class AusgabetypenDialog(ReportLabBibliothekDialog):
             context = beispieldaten()
             context['beleg']['_word_record'] = {'ausgabe': output_choice(record)}
             pdf = render_pdf(load_spec(bind_spec(preview_document(record['spec']), context)))
-            dialog = QDialog(self)
-            dialog.setWindowTitle('Beispielvorschau · ' + record['meta']['name'])
-            layout = QVBoxLayout(dialog)
-            caption = QLabel('Formatansicht im Beispieldokument · erste Seite und Folgeseite')
-            layout.addWidget(caption)
-            viewer = PdfPreviewWidget(dialog)
-            layout.addWidget(viewer, 1)
-            viewer.load(pdf)
-            close = QPushButton('Schließen')
-            close.clicked.connect(dialog.accept)
-            layout.addWidget(close)
-            from ui.sizing import fit_to_screen
-            fit_to_screen(dialog, 840, 810, min_w=520, min_h=440)
-            dialog.exec()
+            self._show_example(pdf, record['meta']['name'])
         except Exception as exc:
             QMessageBox.warning(self, 'Ausgabetyp-Vorschau', str(exc))
 
+    def _show_example(self, pdf, name):
+        from ui.pdf_render import PdfPreviewWidget
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Beispielvorschau · ' + name)
+        layout = QVBoxLayout(dialog)
+        caption = QLabel('Formatansicht im Beispieldokument · erste Seite und Folgeseite')
+        layout.addWidget(caption)
+        viewer = PdfPreviewWidget(dialog)
+        layout.addWidget(viewer, 1)
+        viewer.load(pdf)
+        close = QPushButton('Schließen')
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        from ui.sizing import fit_to_screen
+        fit_to_screen(dialog, 840, 810, min_w=520, min_h=440)
+        dialog.exec()
+
     def neu(self):
+        source = self._source
+        if source is not None and not source.can_write():
+            return
+        registry = source.registry if source is not None else None
         # Die technischen Grundeigenschaften werden nur beim Anlegen gewählt.
         # Im Briefkopf-Designer bleiben anschließend ausschließlich Gestaltung
         # und unter „Seite“ die Seitengeometrie editierbar.
@@ -179,6 +198,13 @@ class AusgabetypenDialog(ReportLabBibliothekDialog):
             spec['output_format']['brief_form']=form.currentData()
             spec['page']['size']=paper.currentData()
             spec['page']['orientation']=orientation.currentData()
+            if source is not None:
+                from server.portable_design import validate_design
+                from uuid import uuid4
+                if source.registry is registry and source.can_write():
+                    source._open({'id':str(uuid4()), 'revision':0, 'kind':'output',
+                                  'spec':validate_design(spec,'output')})
+                return
             meta=self._bibliothek.anlegen(name.text().strip(),spec=spec)
             self.refresh();self.waehlen(meta['id']);self._starten(meta['id'])
         except (OSError,ValueError) as exc:

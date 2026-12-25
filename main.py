@@ -94,11 +94,16 @@ def _baum_aufnehmen(win, ziel, layout_pfad):
 
 
 def main():
-    with ExitStack() as laufzeit:
-        _main(laufzeit)
+    transition=None
+    while True:
+        # A local profile lock is released before entering a server scope.
+        # The existing QApplication and Python process survive the mode change.
+        with ExitStack() as laufzeit:
+            transition=_main(laufzeit,transition)
+        if transition is None:return
 
 
-def _main(laufzeit):
+def _main(laufzeit,transition=None):
     update_marker = os.environ.pop("FELXI_UPDATE_HEALTH", "")
     update_profil = os.environ.pop("FELXI_UPDATE_DATA_DIR", "")
     hauptfenster_test = "--felxi-update-hauptfenster" in sys.argv
@@ -127,12 +132,19 @@ def _main(laufzeit):
     elif update_marker:
         raise RuntimeError("Zu dieser Update-Startprüfung fehlt der Installationsstatus.")
     from core import startprofil
-    aktivprofil = update_profil if update_marker else profil
+    # Command-line profile selection applies only to initial startup. An
+    # explicit subsequent mode choice is authoritative.
+    aktivprofil = update_profil if update_marker else (profil if transition is None else None)
     # Isolated command-line profiles, update and layout probes retain the
     # explicitly requested local startup. Server mode branches before SQLite,
     # settings, local startup checks, preloads, authentication and timers.
     try:
-        server, force_local = startprofil.server_aus_argv()
+        if transition is not None:
+            mode,url=transition
+            if mode not in ("lokal","server"):raise ValueError("Ungültiger Betriebswechsel.")
+            server,force_local=(url,False) if mode=="server" else (None,True)
+        else:
+            server, force_local = startprofil.server_aus_argv()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     local_probe = any(a == flag or a.startswith(flag+"=") for a in sys.argv[1:]
@@ -141,8 +153,7 @@ def _main(laufzeit):
         raise SystemExit("Serverbetrieb nicht mit lokalen Profil-/Update-/Designprüfungen kombinieren.")
     if not (aktivprofil or update_marker or local_probe or force_local):
         if server or startprofil.betriebsart()=="server":
-            _server_start(server or startprofil.gespeicherter_server())
-            return
+            return _server_start(server or startprofil.gespeicherter_server())
     from core import storage
     from core.profilsperre import ProfilBelegt, profilsperre
     # Explizite CLI-Profile (z.B. Update/Designer/Tests) überschreiben die
@@ -165,7 +176,7 @@ def _main(laufzeit):
                 if auswahl.exec() != LoginDatenquelleDialog.Accepted:
                     return
                 if auswahl.server_auswahl:
-                    try:startprofil.starte_mit_server(auswahl.server_auswahl)
+                    try:return startprofil.waehle_betriebsart("server",auswahl.server_auswahl)
                     except (ValueError,OSError) as exc:QMessageBox.warning(None,"Datenquelle",str(exc))
                     return
                 if not auswahl.auswahl:return
@@ -358,12 +369,11 @@ def _main(laufzeit):
             start_log.flush("Startdiagnose ohne Anmeldung")
             if dlg.neue_serverquelle:
                 try:
-                    startprofil.starte_mit_server(dlg.neue_serverquelle)
+                    return startprofil.waehle_betriebsart("server",dlg.neue_serverquelle)
                 except (OSError,ValueError,RuntimeError) as exc:
                     QMessageBox.warning(None,"Datenquelle",f"Serverwechsel fehlgeschlagen: {exc}")
                     etappe_start=vorm_login_start=time.perf_counter()
                     continue
-                return
             if dlg.neues_datenprofil:
                 try:
                     startprofil.starte_mit_profil(dlg.neues_datenprofil)
@@ -439,7 +449,8 @@ def _server_start(url):
     app=QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
     from ui.app_styles import build_server_qss
-    app.setStyleSheet(build_server_qss())
+    from ui.qss_builder import theme_anwenden
+    theme_anwenden(app,qss=build_server_qss())
     app.setWindowIcon(app_icon())
     set_windows_app_id("FelxiSuite.Lite")
     try:
@@ -450,11 +461,28 @@ def _server_start(url):
     from ui.server_workspace import ServerWorkspace
     # Same native UI and revision-checked master commands in normal startup.
     # The diagnostic pilot and an explicit read-only safety mode remain opt-in.
-    win=ServerWorkspace(url,local_restart=startprofil.starte_lokal,
+    transition=None
+    def select_local():
+        nonlocal transition
+        transition=startprofil.waehle_betriebsart("lokal")
+        # Do not depend on Qt last-window-close; the transition is explicit.
+        app.quit()
+    win=ServerWorkspace(url,local_restart=select_local,
                         shared_ui=("--server-pilot-diagnostic" not in sys.argv),
                         shared_write_preview=("--server-shared-read-only" not in sys.argv))
     win.show()
     app.exec()
+    if transition is not None:
+        # closeEvent revokes the old server scope and clears all data widgets.
+        # Drain jobs before disposing the window and opening the local profile.
+        from PySide6.QtCore import QThreadPool
+        from shiboken6 import delete,isValid
+        if not QThreadPool.globalInstance().waitForDone(60000):
+            QMessageBox.warning(None,"Betriebsart","Die bisherigen Serveranfragen sind noch nicht beendet. Der lokale Datenbestand wurde nicht geöffnet.")
+            return None
+        if isValid(win):delete(win)
+        app.processEvents()
+    return transition
 
 
 def _hauptfenster_pruefen(app):

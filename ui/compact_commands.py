@@ -108,7 +108,6 @@ class CompactCommandRibbon(QFrame):
     def configure(self, titles, actions, *, config=None):
         from ui.ribbon import load_ribbon_config, ICONS, ANSICHT_GRUPPE
         from ui.shell import svg_icon, ICON_AKZENT, klick_verbinden
-        from settings import load_settings
         kasse = 'Kassenverwaltung' in titles
         if bool(self.property('kassenKompakt')) != kasse:
             self.setProperty('kassenKompakt', kasse)
@@ -118,15 +117,18 @@ class CompactCommandRibbon(QFrame):
             for widget in (self, self.more, *(button for button, _ in self.buttons)):
                 widget.style().unpolish(widget)
                 widget.style().polish(widget)
-        cfg = (load_ribbon_config(load_settings(include_secrets=False))
-               if config is None else config)
+        if config is None:
+            from settings import load_settings
+            cfg = load_ribbon_config(load_settings(include_secrets=False))
+        else:
+            cfg = config
         if 'Warenwirtschaft' in titles:
             cfg = dict(cfg)
             cfg['Warenwirtschaft'] = list(cfg.get('Warenwirtschaft', [])) + ANSICHT_GRUPPE['aktionen']
         specs, seen = [], set()
         for title in titles:
             for spec in cfg.get(title, []):
-                if spec.get('hidden'):
+                if spec.get('hidden') or spec.get('server_unavailable'):
                     continue
                 key = spec.get('key')
                 if (key and key not in seen and
@@ -166,11 +168,16 @@ class CompactCommandRibbon(QFrame):
         for button, spec in self.buttons:
             from ui.ribbon import aktionssichtbarkeit
             visible = aktionssichtbarkeit(spec, self._actions)
-            allowed = bool(visible()) if callable(visible) else True
+            try:
+                allowed = bool(visible()) if callable(visible) else True
+                enabled = self._actions.get(spec.get('enabled_key'))
+                active = bool(enabled()) if callable(enabled) and (spec.get('server_guarded') or
+                              spec['key'] not in UNABHAENGIGE_WWS_AKTIONEN) else True
+            except Exception:
+                if not spec.get('server_guarded'):raise
+                allowed=active=False
             button.setVisible(allowed)
-            enabled = self._actions.get(spec.get('enabled_key'))
-            button.setEnabled(bool(enabled()) if callable(enabled) and
-                              spec['key'] not in UNABHAENGIGE_WWS_AKTIONEN else True)
+            button.setEnabled(active)
             checked_key = ('dokumente.systembearbeitung_aktiv' if
                            spec['key'] == 'dokumente.systembearbeitung' else spec.get('checked_key'))
             checked = self._actions.get(checked_key)

@@ -79,7 +79,10 @@ def reisevertrag_aus_planung(app, record, parent):
         if not _vorschau_bestaetigen(parent, vorschau):
             return
         with storage.transaction():
-            version = reisevertrag.bereitstellen(gespeicherte_planung(), vorschau=vorschau)
+            planung=gespeicherte_planung()
+            from services.aerion_mail import require_reiseantwortkonto
+            require_reiseantwortkonto(app,planung)
+            version = reisevertrag.bereitstellen(planung, vorschau=vorschau)
     except (ValueError, RuntimeError, OSError, SQLiteError) as exc:
         QMessageBox.warning(parent, title, str(exc))
         return

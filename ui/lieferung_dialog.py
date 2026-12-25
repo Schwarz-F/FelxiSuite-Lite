@@ -69,11 +69,6 @@ class LieferungDialog(QDialog, EditablePositionsTable):
     gestarteter.
     """
 
-    def exec(self):
-        from ui.browser_shell import browser_exec
-        embedded = browser_exec(self)
-        return super().exec() if embedded is None else embedded
-
     def __init__(self, app, bestellung=None, parent=None):
         super().__init__(parent)
         self.app = app
