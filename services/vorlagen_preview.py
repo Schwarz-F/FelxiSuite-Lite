@@ -235,3 +235,71 @@ def reise_typvorschau_pdf(layout, typ, data, ausgabe):
     build_reisevergleich_pdf(stream, company=data['firma'], recipient=data['kunde'],
                             meta=meta, record=demo)
     return stream.getvalue()
+
+
+# Gemeinsame fiktive Vorschauwerte; ohne Qt-Widget-Import im Kindprozess.
+VORLAGE_TITEL = {"standard": "Rechnung", "rechnung_kompakt": "Rechnung", "lieferschein": "Lieferschein",
+                 "gutschein": "Gutschein", "quittung": "Quittung",
+                 "brief": "Brief", "uebersicht": "Bestellungsübersicht",
+                 "auftrag": "Auftrag", "abonnement": "Abonnement",
+                 "abbruch": "Abbruchbericht", "angebot": "Angebot"}
+
+# Demo-Belegnummern je Vorlage (Preview + Beispiel-PDF, echte Präfixe)
+PV_META = {"standard": ("Rechnungs-Nr.", "R-000042"),
+           "rechnung_kompakt": ("Rechnungs-Nr.", "R-000042"),
+           "lieferschein": ("Lieferschein-Nr.", "L-000017"),
+           "gutschein": ("Gutschein-Nr.", "G-2026-0042"),
+           "quittung": ("Quittungs-Nr.", "Q-000012"),
+           "brief": ("Nummer", "B-000007"),
+           "uebersicht": ("Bestell-Nr.", "B-2026-0005"),
+           "auftrag": ("Auftrags-Nr.", "A-000033"),
+           "abonnement": ("Abonnement-Nr.", "AB-000009"),
+           "abbruch": ("Bestell-Nr.", "B-2026-0005"),
+           "angebot": ("Angebots-Nr.", "AN-000031")}
+
+
+def _designer_vorlage_pdf_erzeugen(auftrag, ziel):
+    """Derselbe ReportLab-Renderer für Live-Vorschau und Beispiel-PDF.
+
+    Lädt ausschließlich die konkret ausgewählte JSON-Vorlage aus der
+    lokalen Vorlagenbibliothek, ohne Dokumentdatenbank-Zugriff.
+    """
+    from pathlib import Path
+    from integrations.reportlab_designer.vendor.sortware_library import Bibliothek, spec_pruefen
+    from integrations.reportlab_designer.vendor.sortware_bindings import beispieldaten, bind_spec, abonnement_demo
+    from integrations.reportlab_designer.vendor.app.spec import load_spec
+    from integrations.reportlab_designer.vendor.app.render import render_pdf
+
+    lib = Bibliothek(auftrag["bibliothek"])
+    eintrag = lib.hole(auftrag["template_id"])
+    from integrations.reportlab_designer.vendor.document_header import stock_bearbeiter_field, unedited_system_doc
+    from integrations.reportlab_designer.standard_layout import gesicherte_systemvorlage_aktualisieren
+    adapted = gesicherte_systemvorlage_aktualisieren(eintrag)
+    spec = stock_bearbeiter_field(adapted) if unedited_system_doc({**eintrag, "spec": adapted}) else adapted
+    demo = beispieldaten()
+    typ = str(eintrag.get("meta", {}).get("dokumenttyp") or "").strip()
+    if typ:
+        titel = VORLAGE_TITEL.get(typ.lower(), typ.replace("_", " ").title())
+        demo["beleg"]["titel"] = titel
+        demo["beleg"]["typ"] = titel
+        # The designer previously always injected invoice demo fields, so a
+        # letter/offer could appear headed 'Rechnung' in its live preview.
+        demo["beleg"]["nummer_label"], demo["beleg"]["nummer"] = PV_META.get(
+            typ.lower(), ("Beleg-Nr.", "X-000001"))
+        abonnement_demo(demo, typ)
+    from integrations.reportlab_designer.contract_templates import DIENST, REISE
+    if typ in (DIENST, REISE):
+        from integrations.reportlab_designer.vendor import vertrags_demo
+        if typ == DIENST:
+            bound = vertrags_demo.ausgabe_spec(spec, vertrags_demo.beispielwerte(),
+                                              demo["firma"], empfaenger=demo["kunde"])
+        else:
+            bound = vertrags_demo.briefkopf_spec(spec_pruefen(spec), demo["firma"], demo["kunde"], {},
+                                                 custom=vertrags_demo.reise_beispielwerte())
+    else:
+        bound = bind_spec(spec_pruefen(spec), demo)
+    target = Path(ziel)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(render_pdf(load_spec(bound)))
+    return str(target)
+

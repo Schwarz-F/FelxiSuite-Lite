@@ -313,6 +313,8 @@ def _body(rec, company, bilder=None):
         m.append(f"{meta.get('nummer_label', 'Nummer')}: {meta['nummer']}")
     if meta.get("datum"):
         m.append("Datum: " + meta["datum"])
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+    m.append("Issuer: " + dokument_issuer(rec, meta))
     if meta.get("leistungsinfo"):
         m.append(meta["leistungsinfo"])
     if meta.get("faellig"):

@@ -62,7 +62,7 @@ class _HotelOptionSeite(QWidget):
 
 
 class HoteloptionenPanel(QWidget):
-    def __init__(self, editor, definitions, values, parent=None):
+    def __init__(self, editor, definitions, values, parent=None, *, allow_empty=False):
         super().__init__(parent)
         self.editor=editor
         self.definitions=deepcopy(definitions)
@@ -88,7 +88,7 @@ class HoteloptionenPanel(QWidget):
         self.next.clicked.connect(lambda:self.cycle(1))
         self.add.clicked.connect(lambda:self.add_option())
         self.remove.clicked.connect(self.remove_option)
-        for i in hotel_ids(values,include_empty=True) or [1]: self.add_option(i,notify=False)
+        for i in hotel_ids(values,include_empty=True) or ([] if allow_empty else [1]): self.add_option(i,notify=False)
         self._loading=False
         self.combo.setCurrentIndex(0)
 

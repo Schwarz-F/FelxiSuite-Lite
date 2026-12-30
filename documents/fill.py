@@ -223,6 +223,7 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     """Flaches Dict aller Platzhalter-Werte (None/leer → '')."""
     empf = rec.get("empfaenger") or {}
     meta = meta or {}
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
     items = rec.get("items") or []
     from core.berechnung import compute_tax_breakdown, primary_konto
     steuer = compute_tax_breakdown(items)
@@ -273,11 +274,15 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     # the corrected invoice shown in the same document.
     betrag = nachher.get("gesamtbetrag", rec.get("gesamtbetrag", brutto))
     bezahlt = nachher.get("bezahlter_betrag", rec.get("bezahlter_betrag", 0))
+    from core.beleg_regeln import zahlungssaldo
+    saldo_label, saldo_abs = zahlungssaldo(betrag, bezahlt)
+    incoming = rec.get("typ") in ("Eingangsrechnung","Reisekostenabrechnung") or rec.get("beleg_richtung") == "eingang" or rec.get("buchungsart") == "betriebsausgabe"
+    rueckzahlung = rec.get("typ") == "Rechnung" and not incoming and saldo_label != "Offen"
     werte = {
         "typ": rec.get("typ", ""),
         "titel": meta.get("titel", ""),
         "nummer": meta.get("nummer", ""),
-        "bearbeiter": rec.get("bearbeiter") or meta.get("bearbeiter") or "",
+        "bearbeiter": dokument_issuer(rec, meta),
         "nummer_label": meta.get("nummer_label", ""),
         "datum": _datum_formatiert(meta.get("datum", "")),
         "faellig": _datum_formatiert(meta.get("faellig") or ""),
@@ -324,6 +329,8 @@ def _werte(rec, company, meta, footer_notes, global_footer):
         "summe_brutto": geld(betrag),
         "summe_bezahlt": geld(bezahlt),
         "saldo": geld(float(betrag or 0) - float(bezahlt or 0)),
+        "saldo_bezeichnung": "R\u00fcckzahlung f\u00e4llig" if rueckzahlung else "Offene Verbindlichkeit" if incoming else "Offener Saldo",
+        "saldo_anzeige": geld(saldo_abs) if rueckzahlung else geld(float(betrag or 0) - float(bezahlt or 0)),
         "mwst_zeilen": _mehrzeilig([
             f"{t['rate']:g}%: {geld(t['mwst'])} MwSt. auf "
             f"{geld(t['brutto'])}" for t in steuer if t["rate"] > 0]),
@@ -346,7 +353,8 @@ def _werte(rec, company, meta, footer_notes, global_footer):
                         "Es handelt sich nicht um den Verzicht auf "
                         "Erstattung von Aufwendungen."
                         if rec.get("spendenquittung") else ""),
-        "empfang_text": ("" if rec.get("spendenquittung")
+        "empfang_text": (rec.get("quittung_zahlungsdetails") if rec.get("quittung_zahlungsnachweis")
+                         else "" if rec.get("spendenquittung")
                          else f"Betrag dankend erhalten: "
                               f"{geld(rec.get('gesamtbetrag', brutto))}"),
         "abo.intervall": abo.get("intervall", ""),
@@ -404,6 +412,15 @@ def _werte(rec, company, meta, footer_notes, global_footer):
     # eingeschränkt. Systemfelder (z.B. firma.name) bleiben geschützt.
     from core.formular_schema import word_werte
     werte.update(word_werte(rec.get("formular_werte") or {}))
+    if rec.get("typ") in ("Rechnung","Eingangsrechnung") and (rec.get("beleg_richtung")=="eingang" or rec.get("typ")=="Eingangsrechnung"):
+        for key in ("originalbelegnummer","originalbelegdatum","eingangsdatum","kostenkategorie","zahlungsreferenz"):
+            werte["beleg."+key]=str(rec.get(key) or "")
+        werte["kunde.lieferantennr"]=str(empf.get("lieferantennr") or "")
+        werte["zahlung_zeilen"]=""
+        if str(werte.get("global_footer") or "").strip().casefold().rstrip(".!") in {"danke für ihren einkauf","vielen dank für ihren einkauf","vielen dank für ihren auftrag","danke für ihren auftrag"}:
+            werte["global_footer"]=""
+        werte["firma.iban"]="";werte["firma.bic"]=""
+
     if rec.get("typ") == "Reiseplanung":
         from core.reisegesamtpreis import ausgabevariablen
         from documents.reiseoptionen import zusatzleistungs_werte
@@ -752,6 +769,36 @@ def _standard_issuer_beschriftung(root):
                     lokal = max(0, start - offset)
                     t.text = value[:lokal] + ("Issuer" if offset <= start else "") + value[ende - offset:]
                 offset = finish
+
+
+def _standard_issuer_einfuegen(root):
+    """Add an editable normal Word row, once, to a proven stock DOCX.
+
+    The shipped source is not rewritten. Prefer the actual document metadata
+    paragraph with date, then the ordinary document title on other layouts.
+    """
+    paras = list(root.iter(f"{{{_W_NS}}}p"))
+    if any(re.search(r"\{\{\s*(?:beleg\.)?bearbeiter\s*\}\}", _absatz_text(p))
+           for p in paras):
+        return
+    anchor = next((p for p in paras if "{{datum}}" in _absatz_text(p)
+                   and ("Datum:" in _absatz_text(p) or "{{nummer}}" in _absatz_text(p))), None)
+    if anchor is None:
+        anchor = next((p for p in paras if "{{titel}}" in _absatz_text(p)), None)
+    if anchor is not None:
+        runs = list(anchor.findall(f"{{{_W_NS}}}r"))
+        _fuege_zeile_an(anchor, runs[-1] if runs else None, "Issuer: {{bearbeiter}}")
+        return
+    # Special forms without standard number/date anchors still get an ordinary
+    # editable paragraph after their first body paragraph, never an overlay.
+    body = root.find(f".//{{{_W_NS}}}body")
+    if body is not None:
+        paragraph = ET.Element(f"{{{_W_NS}}}p")
+        run = ET.SubElement(paragraph, f"{{{_W_NS}}}r")
+        ET.SubElement(run, f"{{{_W_NS}}}t").text = "Issuer: {{bearbeiter}}"
+        i = next((i + 1 for i, element in enumerate(body)
+                  if element.tag == f"{{{_W_NS}}}p"), 0)
+        body.insert(i, paragraph)
 
 
 def _marker_zusammenfuehren(root):
@@ -1381,6 +1428,22 @@ def fuelle_docx(vorlage_pfad, ziel_pfad, rec, company, meta,
             # damit Marker-Erkennung und Ersetzung greifen.
             _marker_zusammenfuehren(root)
             _standard_issuer_beschriftung(root)
+            from integrations.reportlab_designer.standard_layout import TEMPLATES, ist_systemquelle
+            from pathlib import Path
+            key = Path(vorlage_pfad).stem
+            if (TEMPLATES / (key + ".docx")).is_file() and ist_systemquelle(vorlage_pfad, key):
+                # If an approved template already uses the variable in a
+                # header/footer, leave its authored placement unchanged.
+                existing = False
+                for name in namen:
+                    if _DOC_TEILE.match(name) and name != "word/document.xml":
+                        other = ET.fromstring(zin.read(name))
+                        if any(re.search(r"\{\{\s*(?:beleg\.)?bearbeiter\s*\}\}",
+                                         _absatz_text(p)) for p in other.iter(f"{{{_W_NS}}}p")):
+                            existing = True
+                            break
+                if not existing:
+                    _standard_issuer_einfuegen(root)
             from documents.reiseoptionen import (hotelblock, hotelbilder, hotelvergleich,
                                             leistungsblock, zusatzvergleich, reiseoptionspreise)
             zusatzvergleich(root, werte)

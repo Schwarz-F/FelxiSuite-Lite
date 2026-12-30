@@ -12,9 +12,10 @@ WORD_FIELDS = {
     "gutschein": ("Gutschein", "wert:Wert;code:Code;barcode:Barcode"),
     "rabatt": ("Rabatt", "wert:Wert;einheit:Einheit"),
     "item": ("Word-Positionszeilen", "pos:Position;name:Bezeichnung;leistungsdatum:Leistungsdatum;beschreibung:Beschreibung;artikelnr:Artikelnummer;menge:Menge;einheit:Einheit;preis:Einzelpreis;rabatt:Positionsrabatt;gesamt:Gesamtbetrag;mwst:Mehrwertsteuer"),
-    "": ("Beleg (Word)", "typ:Dokumenttyp;titel:Titel;nummer:Belegnummer;nummer_label:Nummernbezeichnung;datum:Belegdatum;bearbeiter:Issuer;faellig:Fälligkeitsdatum;bestellnr:Bestellnummer;referenz:Belegreferenz;zahlung_zeilen:Zahlungsinformationen;summe_netto:Nettosumme;mwst_summe:Umsatzsteuer;summe_brutto:Bruttosumme;summe_bezahlt:Bereits bezahlt;saldo:Offener Saldo;mwst_zeilen:Steueraufschlüsselung;preise_anzeigen:Preise anzeigen;intro_text:Einleitung;anrede:Anrede;spende_text:Spendenquittung;dokumente:Auftragsdokumente;verlauf:Auftragsverlauf;abbruch_grund:Abbruchgrund;unterschrift:Unterschrift;bemerkung:Bemerkung;global_footer:Globale Fußzeile;footer_notes:Fußnotizen;datum_heute:Heutiges Datum"),
+    "": ("Beleg (Word)", "typ:Dokumenttyp;titel:Titel;nummer:Belegnummer;nummer_label:Nummernbezeichnung;datum:Belegdatum;bearbeiter:Issuer;faellig:Fälligkeitsdatum;bestellnr:Bestellnummer;referenz:Belegreferenz;zahlung_zeilen:Zahlungsinformationen;summe_netto:Nettosumme;mwst_summe:Umsatzsteuer;summe_brutto:Bruttosumme;summe_bezahlt:Bereits bezahlt;saldo:Offener Saldo (vorzeichenbehaftet);saldo_bezeichnung:Saldenbezeichnung;saldo_anzeige:Anzeige Saldo oder R\u00fcckzahlung;mwst_zeilen:Steueraufschlüsselung;preise_anzeigen:Preise anzeigen;intro_text:Einleitung;anrede:Anrede;spende_text:Spendenquittung;empfang_text:Zahlungsnachweis;dokumente:Auftragsdokumente;verlauf:Auftragsverlauf;abbruch_grund:Abbruchgrund;unterschrift:Unterschrift;bemerkung:Bemerkung;global_footer:Globale Fußzeile;footer_notes:Fußnotizen;datum_heute:Heutiges Datum"),
     "firma": ("Unternehmen", "ustid:USt-IdNr. (Word);logo:Firmenlogo"),
     "zahlung": ("Zahlung", "qr:Girocode;paypal_qr:PayPal-QR"),
+    "anzahlung": ("Anzahlungszeilen", "datum:Zahlungsdatum;beschreibung:Zahlungsart und Referenz;betrag:Betrag der Anzahlung"),
     "dokument": ("Dokument", "bilder:Dokumentbilder"),
 }
 

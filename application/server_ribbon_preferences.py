@@ -9,7 +9,7 @@ from hashlib import sha256
 import json
 from uuid import UUID
 from PySide6.QtCore import QSettings
-from ui.ribbon import ICONS, SEP_KEY, ist_sep
+from ui.ribbon import ICONS, SEP_KEY, ist_sep, _auftraege_standardgruppen
 
 
 class ServerRibbonPreferences:
@@ -120,6 +120,8 @@ class ServerRibbonPreferences:
         # New capabilities remain visible after upgrades; explicit user removal
         # of previously known actions persists. Retry remains reachable.
         ordered.extend(deepcopy(spec) for key,spec in registry.items() if key not in seen and (key not in recognized or key in self.REQUIRED))
+        if page == "Aufträge":
+            ordered = _auftraege_standardgruppen(ordered, base)
         return ordered
 
     def config(self):

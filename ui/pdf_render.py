@@ -92,7 +92,7 @@ def _render_qtpdf(quelle, breite):
             buffer.close()
 
 
-def render_seiten(quelle, breite=680):
+def render_seiten(quelle, breite=680, *, prefer_pymupdf=False):
     """Liefert (QPixmap-Liste, Fehlertext). Verarbeitet Dateinamen und Bytes.
 
     Fehler im ersten Backend werden nicht verschluckt, aber ein zweiter
@@ -100,7 +100,7 @@ def render_seiten(quelle, breite=680):
     """
     fehler = []
     # macOS: PyMuPDF vermeidet die von QtPdf/PDFium abhängige Qt-Ansicht.
-    backends = ([_render_pymupdf, _render_qtpdf] if sys.platform == 'darwin'
+    backends = ([_render_pymupdf, _render_qtpdf] if sys.platform == 'darwin' or prefer_pymupdf
                 else [_render_qtpdf, _render_pymupdf])
     for funktion in backends:
         if funktion is _render_pymupdf and not HAS_PYMUPDF:
@@ -128,9 +128,10 @@ class PdfPreviewWidget(QWidget):
     zusätzlich an die Höhe des sichtbaren Bereichs angepasst.
     """
 
-    def __init__(self, parent=None, breite=850, *, ganze_seite=False):
+    def __init__(self, parent=None, breite=850, *, ganze_seite=False, prefer_pymupdf=False):
         super().__init__(parent)
         self._ganze_seite = ganze_seite
+        self._prefer_pymupdf = prefer_pymupdf
         self._breite = max(250, int(breite))
         self._seiten = []
         self._labels = []
@@ -188,13 +189,31 @@ class PdfPreviewWidget(QWidget):
 
     def load(self, quelle):
         bilder, fehler = render_seiten(quelle, breite=max(
-            self._breite, self._scroll.viewport().width() - 26))
+            self._breite, self._scroll.viewport().width() - 26),
+            prefer_pymupdf=self._prefer_pymupdf)
         self._leeren()
         if fehler:
             label = QLabel(fehler)
             label.setWordWrap(True)
             self._lay.addWidget(label)
             raise ValueError(fehler)
+        self._bilder_anzeigen(bilder)
+        return None
+
+    def load_rasterbilder(self, paths):
+        """Nur im GUI-Thread bereits im Kindprozess gerasterte Bilder laden."""
+        bilder = []
+        for path in paths:
+            pixmap = QPixmap()
+            if not pixmap.load(str(path), "PNG") or pixmap.isNull():
+                raise ValueError("Vorschau-Bild konnte nicht geladen werden.")
+            bilder.append(pixmap)
+        if not bilder:
+            raise ValueError("Keine Vorschau-Seiten.")
+        self._leeren()
+        self._bilder_anzeigen(bilder)
+
+    def _bilder_anzeigen(self, bilder):
         self._seiten = bilder
         for bild in bilder:
             label = QLabel()

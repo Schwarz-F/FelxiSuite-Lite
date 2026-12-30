@@ -75,6 +75,12 @@ class BenutzerRechtePanel(QWidget):
             if self._server_source:
                 b.hide()
                 b.setEnabled(False)
+        if self._server_source:
+            self._role_probe=QPushButton("Rollenwechsel prüfen (nur Vorschau)")
+            self._role_probe.setVisible(False)
+            self._role_probe.setEnabled(False)
+            self._role_probe.clicked.connect(self._role_preflight)
+            row.addWidget(self._role_probe)
         row.addStretch()
         form.addRow("", row)
         lay.addWidget(gb)
@@ -99,6 +105,7 @@ class BenutzerRechtePanel(QWidget):
         self.cb_aktiv.setChecked(not self._server_source)
         if self._server_source:
             self.gruppen_liste.clear()
+            self._role_probe.setEnabled(False)
             return
         for i in range(self.gruppen_liste.count()):
             self.gruppen_liste.item(i).setCheckState(Qt.Unchecked)
@@ -166,6 +173,7 @@ class BenutzerRechtePanel(QWidget):
                 self.e_name.setText(row["display_name"])
                 self.cb_aktiv.setChecked(row["enabled"])
                 self.gruppen_liste.addItem(row["role"])
+            self._role_probe_state()
             return
         if not self._darf_verwalten():
             return
@@ -228,7 +236,7 @@ class BenutzerRechtePanel(QWidget):
         h.setSpacing(12)
         left = QVBoxLayout(); left.setSpacing(8)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Gruppen"))
+        row.addWidget(QLabel("Serverrollen" if self._server_source else "Gruppen"))
         row.addStretch()
         from ui.shell import svg_icon, ICON_AKZENT
         from ui.ribbon import ICONS
@@ -246,6 +254,8 @@ class BenutzerRechtePanel(QWidget):
         self.b_gruppe_neu = aktion("Neue Gruppe", "plus", self._neue_gruppe)
         self.b_gruppe_loeschen = aktion("Gruppe löschen", "trash", self._del_gruppe, gefahr=True)
         self.b_gruppe_loeschen.setEnabled(False)
+        if self._server_source:
+            for b in (self.b_gruppe_neu,self.b_gruppe_loeschen):b.hide();b.setEnabled(False)
         left.addLayout(row)
         # Die gleiche QTreeWidget-Oberfläche wie bei den Stammdaten:
         # Standard-Theme/AeroUI, abgerundeter Rahmen, dichte moderne Zeilen.
@@ -265,24 +275,24 @@ class BenutzerRechtePanel(QWidget):
         left.addWidget(self.grp_liste, 1)
         h.addLayout(left, 1)
         right = QVBoxLayout(); right.setSpacing(8)
-        right.addWidget(QLabel(
-            "Rechte der Gruppe (Häkchen = erlaubt, nach Bereichen "
-            "sortiert):"))
+        right.addWidget(QLabel("Serverrechte (nur lesend; zusätzliche Fachfreigaben gelten):" if self._server_source else
+            "Rechte der Gruppe (Häkchen = erlaubt, nach Bereichen sortiert):"))
         self.rechte_baum = QTreeWidget()
         self.rechte_baum.setHeaderHidden(True)
         self.rechte_baum.itemChanged.connect(self._rechte_knoten_geaendert)
         right.addWidget(self.rechte_baum, 1)
-        arow = QHBoxLayout()
-        arow.addWidget(QLabel("AD-Gruppe (CN):"))
-        self.e_ad_gruppe = QLineEdit()
-        self.e_ad_gruppe.setPlaceholderText("z. B. APP-Buchhaltung – leer = kein Mapping")
-        arow.addWidget(self.e_ad_gruppe, 1)
-        right.addLayout(arow)
-        self.b_gruppe_speichern = QPushButton("Gruppe speichern")
-        self.b_gruppe_speichern.clicked.connect(self._save_gruppe)
-        right.addWidget(self.b_gruppe_speichern)
+        if not self._server_source:
+            arow = QHBoxLayout()
+            arow.addWidget(QLabel("AD-Gruppe (CN):"))
+            self.e_ad_gruppe = QLineEdit()
+            self.e_ad_gruppe.setPlaceholderText("z. B. APP-Buchhaltung – leer = kein Mapping")
+            arow.addWidget(self.e_ad_gruppe, 1)
+            right.addLayout(arow)
+            self.b_gruppe_speichern = QPushButton("Gruppe speichern")
+            self.b_gruppe_speichern.clicked.connect(self._save_gruppe)
+            right.addWidget(self.b_gruppe_speichern)
         h.addLayout(right, 2)
-        self._rechte_baum_fuellen()
+        if not self._server_source:self._rechte_baum_fuellen()
         return w
 
     def _rechte_baum_fuellen(self, rechte=None):
@@ -339,7 +349,7 @@ class BenutzerRechtePanel(QWidget):
         den Zustand NACH dem Klick-Toggle (Unchecked->Checked usw.):
         Checked = alle AN, Unchecked = alle AUS. PartiallyChecked kommt
         nur programmatisch vor (Anzeige-Refresh) und wird ignoriert."""
-        if getattr(self, "_rechte_baum_laeuft", False) or spalte != 0:
+        if self._server_source or getattr(self, "_rechte_baum_laeuft", False) or spalte != 0:
             return
         if item.data(0, Qt.UserRole) != "__kategorie__":
             self._kategorie_states_aktualisieren()
@@ -377,6 +387,7 @@ class BenutzerRechtePanel(QWidget):
         return gewaehlte[0].text(0) if len(gewaehlte) == 1 else ""
 
     def _gruppen_auswahl(self):
+        if self._server_source:return self._server_roles_selected()
         name = self._gruppenname()
         erlaubt = self._darf_verwalten()
         self.b_gruppe_neu.setEnabled(erlaubt)
@@ -491,6 +502,71 @@ class BenutzerRechtePanel(QWidget):
             self._data_source.clear()
             self.refresh()
 
+    def _role_probe_state(self):
+        from services.server_role_preflight import allowed
+        client=getattr(self.app,"client",None);session=getattr(self.app,"session",None)
+        ready=bool(client and self._data_source.authorized and allowed(client,session))
+        self._role_probe.setVisible(ready)
+        row=self._geladen
+        self._role_probe.setEnabled(bool(ready and row and row["enabled"] and row["id"]!=session.user["id"] and row["role"] in ("admin","editor","viewer") and not self.app._busy))
+
+    def _role_preflight(self):
+        from services.server_role_preflight import preflight
+        self._role_probe_state()
+        if not self._role_probe.isEnabled():return
+        row=dict(self._geladen);session=self.app.session
+        names={"admin":"Administrator","editor":"Bearbeiter","viewer":"Leser"}
+        roles=[r for r in names if r!=row["role"]]
+        label,ok=QInputDialog.getItem(self,"Rollenwechsel prüfen","Vorschau der neuen Rolle (keine Speicherung):",[names[r] for r in roles],0,False)
+        if not ok or not label or self.app.session is not session or self._geladen!=row:return
+        desired=next(r for r in roles if names[r]==label)
+        def finished(result):
+            if self.app.session is not session or self._geladen!=row:return
+            QMessageBox.information(self,"Nur Vorschau",f"{row['username']}: {names[row['role']]} -> {names[result['desired_role']]} geprüft. Keine Änderung gespeichert, keine Sitzungen beendet.")
+        self.app._submit(lambda:preflight(self.app.client,session,row,desired),finished)
+
+    def _server_roles_selected(self):
+        if not getattr(self,"_server_role_widget",None):return
+        chosen=self.grp_liste.selectedItems()
+        selected=chosen[0].data(0,Qt.UserRole) if len(chosen)==1 else None
+        roles=self._data_source.roles()
+        with QSignalBlocker(self.rechte_baum):
+            self.rechte_baum.clear()
+            if selected not in roles:return
+            granted=set(roles[selected]);all_keys=self._data_source.permissions_catalog()
+            if "*" in granted:
+                wildcard=QTreeWidgetItem(["Alle freigegebenen Serverrechte (*)"]);wildcard.setFlags(Qt.ItemIsEnabled);self.rechte_baum.addTopLevelItem(wildcard)
+            parents={}
+            labels={"administration":"Administration","archive_mail_send":"Archivmailversand","archive_mail_draft":"Archivmailentwürfe","cash_cart_draft":"Kassenwarenkorb","cash_cart_prepare":"Kassenvorbereitung","cash_lifecycle_rehearsal":"Kassenlebenszyklusprobe","cash_float_profiles":"Wechselgeldprofile","cash_shortcut_profiles":"Kassen-Shortcuts","company_profile":"Firmenprofil","company_users":"Benutzer & Rechte","confirmation_archive":"Bestätigungsarchiv","confirmed_order":"Interne Auftragsbestätigung","contract_drafts":"Verträge","creditor_invoice_drafts":"Eingangsrechnungen","dashboard":"Dashboard","inventory":"Warenwirtschaft","invoice_issuance_rehearsal":"Rechnungsausstellungsprobe","mail_association":"Mailzuordnungen","mail_compose_attachment":"Mailentwurfsanhänge","mail_compose_drafts":"Mailentwürfe","mail_compose_send":"Mailversand","mail_inbox":"Mailpostfach","mail_inbox_move":"Mail verschieben","mail_public_pdf":"Mail-PDF-Anlagen","order_draft":"Auftragsentwürfe","payment_terms":"Zahlungsbedingungen","personal_master":"Personalstamm","resource":"Stammdaten","sender_accounts":"Absenderkonten","travel_drafts":"Reiseplanung","travel_clarification_private":"Private Reise-Klaerung","travel_clarification_shared":"Geteilte Reise-Klaerung","travel_provider_lists":"Reiseanbieterlisten"}
+            for key in sorted(all_keys,key=lambda k:(labels.get(k.split(".")[0],k).casefold(),k)):
+                prefix,mode=key.split(".",1);group=labels.get(prefix,prefix.replace("_"," "))
+                if prefix not in parents:
+                    parent=QTreeWidgetItem([group]);parent.setFlags(Qt.ItemIsEnabled);self.rechte_baum.addTopLevelItem(parent);parents[prefix]=parent
+                item=QTreeWidgetItem([{"read":"Ansehen","write":"Bearbeiten"}.get(mode,mode)]);item.setData(0,Qt.UserRole,key);item.setToolTip(0,key);item.setFlags(Qt.ItemIsEnabled);item.setCheckState(0,Qt.Checked if "*" in granted or key in granted else Qt.Unchecked);parents[prefix].addChild(item)
+            self.rechte_baum.expandAll()
+
+    def _refresh_server_roles(self):
+        roles=self._data_source.roles();widget=getattr(self,"_server_role_widget",None)
+        if not roles:
+            if widget is not None:
+                with QSignalBlocker(self.grp_liste):self.grp_liste.clear()
+                self.rechte_baum.clear()
+                idx=self.sub.indexOf(widget)
+                if idx>=0:self.sub.removeTab(idx)
+                widget.hide()
+            return
+        if widget is None:
+            self._server_role_widget=widget=self._build_gruppen()
+        if self.sub.indexOf(widget)<0:self.sub.addTab(widget,"Gruppen && Rechte")
+        previous=self.grp_liste.currentItem();key=previous.data(0,Qt.UserRole) if previous is not None else "admin"
+        with QSignalBlocker(self.grp_liste):
+            self.grp_liste.clear();selected=None
+            for role,name in (("owner","Eigentümer"),("admin","Administratoren"),("editor","Bearbeiter"),("viewer","Leser")):
+                item=QTreeWidgetItem([name]);item.setData(0,Qt.UserRole,role);item.setToolTip(0,role);self.grp_liste.addTopLevelItem(item)
+                if role==key:selected=item
+            if selected is not None:self.grp_liste.setCurrentItem(selected);selected.setSelected(True)
+        self._server_roles_selected()
+
     def _refresh_server_users(self):
         ident = self._geladen.get("id") if self._geladen is not None else None
         self._clear_user()
@@ -506,6 +582,8 @@ class BenutzerRechtePanel(QWidget):
         self._user_form_group.setTitle("Benutzer (Teilliste)" if self._data_source.truncated else "Benutzer")
         self.setEnabled(self._data_source.authorized)
         self._load_user()
+        self._role_probe_state()
+        self._refresh_server_roles()
 
     def refresh(self, *, gruppenwahl=None):
         if self._server_source:

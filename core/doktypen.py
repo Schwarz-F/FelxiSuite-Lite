@@ -185,7 +185,6 @@ _BASIS = {"system": False, "intern": False, "prefix": "X", "genus": "f",
           "unterschrift": False, "preise_anzeigen": True,
           "bon_druck": True,
           "email_rechnung_anlage": "normal",  # normal|xrechnung|zugferd
-          "tse_erforderlich": False,       # Dokumenttyp: TSE-Signierung erforderlich (nicht bloß QR/Text)
           "bon_only": False,  # vollständig ohne DOCX/PDF, mit Formularvariablen
           "ocr_anhaenge": False,  # Nutzerbestätigung für jedes OCR-Ergebnis
           "formular_anhaenge_aktiv": True,

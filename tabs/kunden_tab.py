@@ -311,6 +311,10 @@ class KundenTab(QWidget):
         self.e_unternehmen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.e_unternehmen.setToolTip("Unternehmen auswählen oder 'Alle Unternehmen' für globale Sichtbarkeit")
         fk.addRow("Zugeordnet zu:", self.e_unternehmen)
+        self.cb_lieferant = QCheckBox("Kann auch als Lieferant ausgewählt werden")
+        self.cb_lieferant.setObjectName("kundenKannAlsLieferant")
+        self.cb_lieferant.setToolTip("Der Kunde wird als aktuelle Referenz im Lieferantenpicker angeboten; es entsteht kein zweiter Stammdatensatz.")
+        fk.addRow("", self.cb_lieferant)
 
         # USt-IdNr. (nur bei Geschäftskunden sichtbar)
         self.lbl_ustid = QLabel("USt-IdNr.:")
@@ -430,6 +434,9 @@ class KundenTab(QWidget):
         if self._server_source:
             logo_host.hide()
             fk.setRowVisible(self.cb_lieferadresse, False)
+            supported=bool(getattr(self._data_source,"supplier_references",False))
+            fk.setRowVisible(self.cb_lieferant,supported)
+            self.cb_lieferant.setToolTip("Zentrale Lieferantenreferenz; Einkaufs- und Kreditorenverknuepfung folgt.")
             fk.setRowVisible(self._lieferblock, False)
             self.e_unternehmen.setEnabled(False)
         stamm_outer.addWidget(gb_k)
@@ -454,7 +461,9 @@ class KundenTab(QWidget):
                 spalte, QHeaderView.Stretch if spalte == 1 else QHeaderView.ResizeToContents)
         self.vorgaenge_tabelle.itemDoubleClicked.connect(self._vorgang_vorschau)
         vorg_layout.addWidget(self.vorgaenge_tabelle, 1)
-        self.detail_tabs.addTab(vorg_page, "Vorgänge")
+        self.vorgaenge_tab_index=self.detail_tabs.addTab(vorg_page, "Vorgänge")
+        if self._server_source:
+            self.detail_tabs.currentChanged.connect(self._server_history_tab_changed)
 
         # Abrechnungs- und SEPA-Angaben bewusst aus dem Stammdaten-Tab
         # ausgelagert: alle primären Eingaben passen ohne Scrollen hinein.
@@ -799,6 +808,11 @@ class KundenTab(QWidget):
         self._aktualisiere_bearbeitungsaktionen()
 
     def _panel_zu(self):
+        if self._server_source:
+            from ui.server_customer_history_binding import clear
+            clear(self)
+            from ui.server_customer_contacts_binding import clear as clear_contacts
+            clear_contacts(self)
         if getattr(self, "detail_edit_mode", None) is not None:
             self.detail_edit_mode.reset()
         manager = getattr(self, 'detail_manager', None)
@@ -896,11 +910,48 @@ class KundenTab(QWidget):
 
     def set_server_customer_source(self,source):
         if not self._server_source:raise RuntimeError("Not a server customer view")
+        from ui.server_customer_history_binding import clear
+        clear(self)
+        from ui.server_customer_contacts_binding import clear as clear_contacts
+        clear_contacts(self)
         self._data_source=source
         self._source_read_only=source.read_only
         self._server_form_baseline=None
+        self.refresh_server_properties()
         self.detail_edit_mode.reset(bearbeitbar=False)
         self._aktualisiere_bearbeitungsaktionen()
+
+    def refresh_server_properties(self):
+        """Only verified server definitions enter native form widgets."""
+        if not self._server_source:return
+        changed=False
+        customer=next((k for k in self._customers() if k.get("kundennr")==self._original_nr),{})
+        for area,field in ((self.eigenschaften,"formular_werte"),(self.firmen_eigenschaften,"firmen_formular_werte")):
+            if area.konfiguration==self._properties(area.ziel):continue
+            area.laden({});area.aktualisieren();area.laden(customer.get(field,{}))
+            changed=True
+        if changed:
+            self._typ_changed(self.typ_combo.currentText())
+            self._register_synchronisieren()
+            self.detail_edit_mode.reset(bearbeitbar=not self._source_read_only and bool(self._original_nr))
+            self._server_properties_baseline=self._server_property_raw()
+
+    def _server_property_raw(self):
+        return {"formular_werte":self.eigenschaften.rohwerte(),"firmen_formular_werte":self.firmen_eigenschaften.rohwerte()}
+
+    def _server_property_changes(self):
+        if self._data_source.property_revision is None:return {}
+        result={};baseline=getattr(self,"_server_properties_baseline",{}) or {}
+        for area,name in ((self.eigenschaften,"formular_werte"),(self.firmen_eigenschaften,"firmen_formular_werte")):
+            if name=="firmen_formular_werte" and self.typ_combo.currentText()!="Geschäft":continue
+            keys={f["key"] for f in area.konfiguration["felder"]}
+            if not keys:continue
+            raw=area.rohwerte()
+            if self._original_nr and baseline.get(name)==raw:continue
+            values=area.werte()
+            result[name]={k:values[k] for k in keys}
+        if result:result["properties_revision"]=self._data_source.property_revision
+        return result
 
     def _customers(self):
         return self._data_source.customers() if self._data_source is not None else load_kunden()
@@ -909,7 +960,10 @@ class KundenTab(QWidget):
         return self._data_source.profiles() if self._data_source is not None else load_profiles()
 
     def _contacts(self):
-        return self._data_source.contacts() if self._data_source is not None else kontakt_store.laden()
+        if self._server_source:
+            from ui.server_customer_contacts_binding import records
+            return records(self)
+        return kontakt_store.laden()
 
     def _properties(self, target):
         if self._data_source is not None:
@@ -983,7 +1037,8 @@ class KundenTab(QWidget):
 
     def archivieren_umschalten(self):
         if self._server_source:
-            return False  # no local operation in a remote view
+            callback=getattr(self.app,"_shared_archive_customer",None)
+            return callback() if callable(callback) else False
         if not self._original_nr:
             return
         kunde, _fingerprint = self.kunden_service.repository.hole(self._original_nr)
@@ -1081,7 +1136,8 @@ class KundenTab(QWidget):
 
     def kontakt_neu_ribbon(self):
         if self._server_source:
-            return False  # no local operation in a remote view
+            from ui.server_customer_contacts_binding import available,context
+            if not available(self,True) or context(self) is None:return False
         if self.typ_combo.currentText() != "Geschäft":
             QMessageBox.information(self, "Ansprechpartner",
                 "Dieser Bereich ist für Geschäftskunden vorgesehen.")
@@ -1107,7 +1163,8 @@ class KundenTab(QWidget):
 
     def kontakt_speichern(self):
         if self._server_source:
-            return False  # no local operation in a remote view
+            from ui.server_customer_contacts_binding import write
+            return write(self)
         if not self._original_nr and not self.e_kundennr.text().strip():
             QMessageBox.information(self, "Kontakt", "Bitte zuerst den Kunden speichern.")
             return
@@ -1137,7 +1194,8 @@ class KundenTab(QWidget):
 
     def kontakt_loeschen(self):
         if self._server_source:
-            return False  # no local operation in a remote view
+            from ui.server_customer_contacts_binding import write
+            return write(self,delete=True)
         if self._kontakt_id is None:
             return
         if QMessageBox.question(self, "Kontakt löschen",
@@ -1183,9 +1241,14 @@ class KundenTab(QWidget):
         self._kunden_adressform.setRowVisible(
             self.e_adresszusatz, sichtbar_wenn(zusatz_cfg.get('sichtbar_wenn'), values))
         if self._server_source:
+            from ui.server_customer_history_binding import available
+            from ui.server_customer_contacts_binding import available as contacts_available
             for i in range(1, self.detail_tabs.count()):
-                self.detail_tabs.setTabVisible(i, False)
-                self.tab_selector.setTabVisible(i, False)
+                supported=(i==getattr(self,'vorgaenge_tab_index',-1) and available(self) or
+                           i==getattr(self,'ansprechpartner_tab_index',-1) and t=="Geschäft" and contacts_available(self) or
+                           i==getattr(self,'firmen_tab_index',-1) and t=="Geschäft" and bool(self._properties("firmen")["felder"]))
+                self.detail_tabs.setTabVisible(i, supported)
+                self.tab_selector.setTabVisible(i, supported)
 
     def _adresse_zeilen(self):
         return self._postzeilen(self.e_name2.text(), self.e_strasse.text(),
@@ -1239,6 +1302,7 @@ class KundenTab(QWidget):
                 "dateien": [self.datei_liste.item(i).data(Qt.UserRole)
                             for i in range(self.datei_liste.count())],
                 "kauf_auf_rechnung": self.cb_rechnung.isChecked(),
+                "kann_als_lieferant": self.cb_lieferant.isChecked(),
                 "sepa_mandat": self.cb_sepa.isChecked(),
                 "mandat_datei": self._mandat_datei,
                 "kundennr": self.e_kundennr.text().strip(),
@@ -1274,6 +1338,9 @@ class KundenTab(QWidget):
 
 
     def _vorgaenge_anzeigen(self):
+        if self._server_source:
+            from ui.server_customer_history_binding import refreshed
+            return refreshed(self)
         self.vorgaenge_tabelle.clear()
         kundennr = self.e_kundennr.text().strip()
         if not kundennr:
@@ -1293,6 +1360,9 @@ class KundenTab(QWidget):
 
     def _vorgang_vorschau(self, item, _spalte):
         """Doppelklick im Kunden-Reiter Vorgänge öffnet den Originalbeleg."""
+        if self._server_source:
+            from ui.server_customer_history_binding import preview
+            return preview(self,item)
         rid = item.data(0, Qt.UserRole)
         rec = next((r for r in getattr(self.app, 'belege_records', [])
                     if r.get('id') == rid), None)
@@ -1301,6 +1371,13 @@ class KundenTab(QWidget):
             return
         from ui.vorschau_dialog import VorschauDialog
         VorschauDialog(self.app, rec, self).exec()
+
+    def _server_history_tab_changed(self,index):
+        if self._server_source and index==self.vorgaenge_tab_index:
+            self._vorgaenge_anzeigen()
+        if self._server_source and index==getattr(self,"ansprechpartner_tab_index",-1):
+            from ui.server_customer_contacts_binding import load
+            load(self)
 
     def _notizen_anzeigen(self):
         self.notiz_historie.clear()
@@ -1333,6 +1410,11 @@ class KundenTab(QWidget):
     def neu(self):
         if self._source_read_only:
             return False  # no local operation in a remote view
+        if self._server_source:
+            from ui.server_customer_history_binding import clear
+            clear(self)
+            from ui.server_customer_contacts_binding import clear as clear_contacts
+            clear_contacts(self)
         self._original_nr = None
         self._original_name = None
         self._loaded_version = None
@@ -1367,6 +1449,7 @@ class KundenTab(QWidget):
         self._logo_pfad = ""
         self._logo_anzeigen()
         self.cb_rechnung.setChecked(False)
+        self.cb_lieferant.setChecked(False)
         self.cb_sepa.setChecked(False)
         self.lbl_mandat.setText("(keine Datei)")
         # Neuer Kunde darf keine Eigenschaften des vorherigen erhalten.
@@ -1393,12 +1476,16 @@ class KundenTab(QWidget):
         if self._server_source:
             if not self.app._shared_can_save():return False
             values=self._form_kunde()
+            try:properties=self._server_property_changes()
+            except (ValueError,KeyError) as exc:
+                QMessageBox.warning(self,"Eigenschaften",str(exc));return False
             if self._original_nr:
                 if self._server_form_baseline is None:return False
                 # The API is a full replacement: unused UI defaults must not
                 # silently overwrite absent or unchanged server fields.
                 values={k:v for k,v in values.items() if self._server_form_baseline.get(k)!=v or k=="kundennr"}
-                if len(values)==1:return False
+                if len(values)==1 and not properties:return False
+            values.update(properties)
             return self.app._save_shared_customer(values, self._original_nr, self._loaded_version)
         try:
             eigene_werte = self.eigenschaften.werte()
@@ -1477,13 +1564,15 @@ class KundenTab(QWidget):
 
     def kontaktieren(self):
         if self._server_source:
-            return False  # no local operation in a remote view
+            from ui.server_contact_binding import contact
+            return contact(self,"customers")
         from ui.stammdaten_kontakt import kontaktieren
         return kontaktieren(self,self.app,self._kontakt_datensatz(),"kunden")
 
     def kontaktierbar(self):
         if self._server_source:
-            return False
+            from ui.server_contact_binding import can_contact
+            return can_contact(self,"customers")
         from ui.stammdaten_kontakt import kontakt_scope
         rec=self._kontakt_datensatz()
         return bool(rec and kontakt_scope(self.app,rec,"kunden"))
@@ -1571,6 +1660,7 @@ class KundenTab(QWidget):
             it.setData(Qt.UserRole, pfad)
             self.datei_liste.addItem(it)
         self.cb_rechnung.setChecked(bool(kunde.get("kauf_auf_rechnung")))
+        self.cb_lieferant.setChecked(kunde.get("kann_als_lieferant") is True)
         self.cb_sepa.setChecked(bool(kunde.get("sepa_mandat")))
         self.lbl_mandat.setText(
             os.path.basename(self._mandat_datei)
@@ -1579,7 +1669,11 @@ class KundenTab(QWidget):
         self._vorgaenge_anzeigen()
 
         self.detail_edit_mode.reset(bearbeitbar=not self._source_read_only)
-        if self._server_source:self._server_form_baseline=self._form_kunde()
+        if self._server_source:
+            self._server_form_baseline=self._form_kunde()
+            self._server_properties_baseline=self._server_property_raw()
+            from ui.server_customer_contacts_binding import refreshed,controls
+            refreshed(self);controls(self)
         self._aktualisiere_bearbeitungsaktionen()
 
     # ====================================================== USt-ID / Historie
@@ -1617,14 +1711,20 @@ class KundenTab(QWidget):
                                 f"Prüfung nicht möglich (offline?):\n{exc}")
 
     def _historie(self):
-        if self._server_source:
-            return False  # no local operation in a remote view
         name = self.e_name.text().strip() or self._original_name
         nr = self.e_kundennr.text().strip()
         if not name and not nr:
             return QMessageBox.information(self, "Historie",
                                            "Bitte Kunden auswählen.")
-        recs = [r for r in self.app.belege_records
+        if self._server_source:
+            from ui.server_customer_history_binding import records,context,displayed,preview,navigate
+            if context(self) is None:return False
+            if self._history_context!=context(self):
+                self._vorgaenge_anzeigen()
+                return False
+            recs=records(self)
+        else:
+            recs = [r for r in self.app.belege_records
                 if (nr and (r.get("empfaenger") or {}).get("kundennr") == nr)
                 or (not nr and name and (r.get("empfaenger") or {}).get("name")
                     == name)]
@@ -1632,10 +1732,15 @@ class KundenTab(QWidget):
         dlg.setWindowTitle(f"Historie – {name or nr}")
         fit_to_screen(dlg, 860, 520, min_w=620, min_h=400)
         v = QVBoxLayout(dlg)
-        umsatz = sum(r.get("bezahlter_betrag", 0) for r in recs
-                     if r.get("typ") not in ("Storno", "Bestellung"))
-        v.addWidget(QLabel(f"{len(recs)} Vorgänge – "
-                           f"Umsatz (bezahlt): {umsatz:.2f} EUR"))
+        if self._server_source:
+            self._history_dialog=dlg
+            count='Neueste '+str(len(recs)) if self._history_truncated else str(len(recs))
+            v.addWidget(QLabel(f"{count} zentrale Vorgänge - Zahlungsdaten nicht verfügbar"))
+        else:
+            umsatz = sum(r.get("bezahlter_betrag", 0) for r in recs
+                         if r.get("typ") not in ("Storno", "Bestellung"))
+            v.addWidget(QLabel(f"{len(recs)} Vorgänge - "
+                               f"Umsatz (bezahlt): {umsatz:.2f} EUR"))
         tree = QTreeWidget()
         tree.setColumnCount(6)
         tree.setHeaderLabels(["Nummer", "Typ", "Datum", "Betrag",
@@ -1643,9 +1748,12 @@ class KundenTab(QWidget):
         tree.setAlternatingRowColors(True)
         tree.setSortingEnabled(True)
         tree.setRootIsDecorated(False)
-        editable_columns(tree)
+        if not self._server_source:editable_columns(tree)
         for r in recs:
-            it = QTreeWidgetItem([
+            if self._server_source:
+                number,typ,datum,betrag,status=displayed(r)
+                it=QTreeWidgetItem([number,typ,datum,betrag,'—',status])
+            else:it = QTreeWidgetItem([
                 r.get("rechnungsnummer", ""), r.get("typ", ""),
                 r.get("datum", ""), f"{r.get('gesamtbetrag', 0):.2f} EUR",
                 f"{r.get('bezahlter_betrag', 0):.2f} EUR",
@@ -1662,6 +1770,7 @@ class KundenTab(QWidget):
                          if r["id"] == rid), None)
 
         def _hist_oeffnen(item, _col):
+            if self._server_source:return preview(self,item)
             rec = _hist_beleg(item)
             if not rec:
                 return QMessageBox.information(
@@ -1672,6 +1781,7 @@ class KundenTab(QWidget):
             VorschauDialog(self.app, rec, dlg).exec()
 
         def _hist_in_uebersicht(item):
+            if self._server_source:return navigate(self,item,dlg)
             rec = _hist_beleg(item)
             if not rec:
                 return QMessageBox.information(
@@ -1702,7 +1812,12 @@ class KundenTab(QWidget):
         b = QPushButton("Schließen")
         b.clicked.connect(dlg.accept)
         v.addWidget(b, alignment=Qt.AlignRight)
-        dlg.exec()
+        try:dlg.exec()
+        finally:
+            if self._server_source:
+                self._history_dialog=None
+                tree.clear()
+                dlg.deleteLater()
 
     # ====================================================== Dateien
     def _logo_anzeigen(self):
@@ -1901,4 +2016,13 @@ class KundenTab(QWidget):
         ersetze_baumzeilen(self.tree, items,
                            auswahl=keep_nr or keep_name or None,
                            auswahl_spalte=0 if keep_nr else 1)
+        if self._server_source:
+            from ui.server_customer_history_binding import clear,context
+            current=context(self)
+            loaded=getattr(self,'_history_context',None)
+            pending=getattr(self,'_history_pending_context',None)
+            if (current is None and (loaded is not None or pending is not None)) or (current is not None and current not in (loaded,pending)):
+                clear(self)
+            from ui.server_customer_contacts_binding import refreshed as contacts_refreshed
+            contacts_refreshed(self)
         self._aktualisiere_bearbeitungsaktionen()

@@ -5,12 +5,13 @@ import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 if __package__:
-    from . import update_sicherung as sicherung, update_retirement as retirement
+    from . import update_sicherung as sicherung, update_retirement as retirement, update_paths
     from .profilsperre import profilsperre
     from .update_signatur import manifest_verifizieren
 else:
     import update_sicherung as sicherung
     import update_retirement as retirement
+    import update_paths
     from profilsperre import profilsperre
     from update_signatur import manifest_verifizieren
 
@@ -123,7 +124,8 @@ def main(work, report=lambda *a: None):
             or list(manifest["files"]) != plan["files"] or manifest.get("notes", "") != plan.get("notes", "")
             or manifest.get("retired", {}) != plan.get("retired", {})):
         raise ValueError("Installationsplan stimmt nicht mit dem signierten Manifest überein.")
-    retirement.validate(manifest.get("retired", {}), manifest["files"])
+    retirement.validate(manifest.get("retired", {}), manifest["files"], allowed=update_paths.allowed)
+    update_paths.validate(manifest, lambda name: sicherung.sichere_datei(work / "payload", name).read_bytes())
     root = Path(plan["root"]).resolve()
     with installationssperre(root):
         pending = _unterbrechung(root)
@@ -156,6 +158,7 @@ def _umstellen(work, plan, root, pending, report):
     files = plan["files"]
     total = len(files)
     for name in files:
+        update_paths.protect_destination(root, name, plan.get("data_dirs", ()))
         quellpfad = sicherung.sichere_datei(work / "payload", name)
         digest = plan.get("file_hashes", {}).get(name)
         if digest:
@@ -175,7 +178,7 @@ def _umstellen(work, plan, root, pending, report):
         for i, name in enumerate(files, 1):
             ziel = sicherung.sichere_datei(root, name)
             sicherung.atomar_kopieren(work / "payload" / name, ziel)
-            if os.name != "nt" and name in retirement.EXECUTABLES:
+            if os.name != "nt" and update_paths.executable(name):
                 ziel.chmod(ziel.stat().st_mode | 0o100)
             report("Programmdateien installieren", i, total, name)
         for name, digest in plan["retire_selected"].items():

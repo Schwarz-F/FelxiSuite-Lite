@@ -1738,4 +1738,6 @@ class FormularDesigner(QWidget):
         if self._typ_titel == "Rechnung":
             result["formular_rechnungsangaben_aktiv"] = any(
                 "rechnungsangaben" in tab["bereiche"] for tab in tabs)
+            from core.formular_bereiche import RECHNUNGSANGABEN_POSITION_V2
+            result[RECHNUNGSANGABEN_POSITION_V2] = True
         return result

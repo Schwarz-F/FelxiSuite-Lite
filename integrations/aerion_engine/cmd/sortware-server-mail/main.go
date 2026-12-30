@@ -19,22 +19,35 @@ import (
 const protocol = 1
 
 type Request struct {
-	Protocol  int    `json:"protocol"`
-	Op        string `json:"op"`
-	Host      string `json:"host,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Security  string `json:"security,omitempty"`
-	Username  string `json:"username,omitempty"`
-	Password  string `json:"password,omitempty"`
-	Sender    string `json:"sender,omitempty"`
-	Recipient string `json:"recipient,omitempty"`
-	Raw       string `json:"raw,omitempty"`
-	UID       uint32 `json:"uid,omitempty"`
-	Validity  uint32 `json:"validity,omitempty"`
-	Seen      *bool  `json:"seen,omitempty"`
+	BeforeUID           uint32                  `json:"before_uid,omitempty"`
+	Query               string                  `json:"query,omitempty"`
+	Destination         string                  `json:"destination,omitempty"`
+	DestinationValidity uint32                  `json:"destination_validity,omitempty"`
+	MoveMode            string                  `json:"move_mode,omitempty"`
+	Protocol            int                     `json:"protocol"`
+	Op                  string                  `json:"op"`
+	Host                string                  `json:"host,omitempty"`
+	Port                int                     `json:"port,omitempty"`
+	Security            string                  `json:"security,omitempty"`
+	Username            string                  `json:"username,omitempty"`
+	Password            string                  `json:"password,omitempty"`
+	Sender              string                  `json:"sender,omitempty"`
+	Recipient           string                  `json:"recipient,omitempty"`
+	To                  []string                `json:"to,omitempty"`
+	Cc                  []string                `json:"cc,omitempty"`
+	Bcc                 []string                `json:"bcc,omitempty"`
+	Raw                 string                  `json:"raw,omitempty"`
+	RawSHA256           string                  `json:"raw_sha256,omitempty"`
+	Attachments         []AttachmentDeclaration `json:"attachments,omitempty"`
+	UID                 uint32                  `json:"uid,omitempty"`
+	Validity            uint32                  `json:"validity,omitempty"`
+	Seen                *bool                   `json:"seen,omitempty"`
+	Folder              string                  `json:"folder,omitempty"`
 }
 
 type Response struct {
+	History    *HistoryPage  `json:"history,omitempty"`
+	MoveResult *MoveResult   `json:"move_result,omitempty"`
 	OK         bool          `json:"ok"`
 	Code       string        `json:"code,omitempty"`
 	Protocol   int           `json:"protocol,omitempty"`
@@ -43,6 +56,7 @@ type Response struct {
 	Inbox      *InboxResult  `json:"inbox,omitempty"`
 	Message    *InboxMessage `json:"message,omitempty"`
 	SeenResult *SeenResult   `json:"seen_result,omitempty"`
+	Folders    *FolderResult `json:"folders,omitempty"`
 }
 
 func safe(value string, limit int) bool {
@@ -58,7 +72,7 @@ func safe(value string, limit int) bool {
 }
 
 func validate(r Request) bool {
-	return r.Protocol == protocol && (r.Op == "smtp_probe" || r.Op == "smtp_send") &&
+	return r.Protocol == protocol && (r.Op == "smtp_probe" || r.Op == "smtp_send" || r.Op == "smtp_send_multi" || r.Op == "smtp_send_attachments") &&
 		safe(r.Host, 253) && !strings.ContainsAny(r.Host, " /\\@?#\t\r\n") &&
 		r.Port > 0 && r.Port <= 65535 && (r.Security == "tls" || r.Security == "starttls") &&
 		safe(r.Username, 512) && safe(r.Password, 8192)
@@ -92,7 +106,7 @@ func connect(r Request, tlsConfig *tls.Config) *as.Client {
 
 // Both successful and unsuccessful probes stop before MAIL FROM.
 func probe(r Request, tlsConfig *tls.Config) Response {
-	if !validate(r) || r.Op != "smtp_probe" || r.Raw != "" || r.Sender != "" || r.Recipient != "" {
+	if !validate(r) || r.Op != "smtp_probe" || r.Raw != "" || r.Sender != "" || r.Recipient != "" || r.To != nil || r.Cc != nil || r.Bcc != nil {
 		return Response{Code: "invalid_request"}
 	}
 	client := connect(r, tlsConfig)
@@ -145,7 +159,7 @@ func validatedMessage(r Request) ([]byte, bool) {
 }
 
 func send(r Request, tlsConfig *tls.Config) Response {
-	if !validate(r) || r.Op != "smtp_send" {
+	if !validate(r) || r.Op != "smtp_send" || r.To != nil || r.Cc != nil || r.Bcc != nil {
 		return Response{Code: "invalid_request"}
 	}
 	raw, valid := validatedMessage(r)
@@ -168,7 +182,19 @@ func handle(r Request) Response {
 	if r.Protocol != protocol {
 		return Response{Code: "protocol_mismatch"}
 	}
-	if r.Seen != nil && r.Op != "imap_seen" {
+	if r.Op != "smtp_send_multi" && r.Op != "smtp_send_attachments" && (r.To != nil || r.Cc != nil || r.Bcc != nil) {
+		return Response{Code: "invalid_request"}
+	}
+	if r.Op != "smtp_send_attachments" && (r.Attachments != nil || r.RawSHA256 != "") {
+		return Response{Code: "invalid_request"}
+	}
+	if r.Op != "imap_move" && r.Op != "imap_move_preflight" && (r.Destination != "" || r.DestinationValidity != 0 || r.MoveMode != "") {
+		return Response{Code: "invalid_request"}
+	}
+	if r.Op != "imap_history_page" && (r.BeforeUID != 0 || r.Query != "") {
+		return Response{Code: "invalid_request"}
+	}
+	if (r.Seen != nil && r.Op != "imap_seen") || (r.Folder != "" && r.Op != "imap_folder_list" && r.Op != "imap_folder_read" && r.Op != "imap_move" && r.Op != "imap_move_preflight" && r.Op != "imap_history_page") {
 		return Response{Code: "invalid_request"}
 	}
 	if r.Op == "hello" {
@@ -177,10 +203,28 @@ func handle(r Request) Response {
 	if r.Op == "imap_capability" {
 		return Response{OK: true, Code: "imap_readonly"}
 	}
+	if r.Op == "imap_folders_capability" {
+		return Response{OK: true, Code: "imap_folders_readonly"}
+	}
+	if r.Op == "imap_history_capability" {
+		if r.Host != "" || r.Port != 0 || r.Security != "" || r.Username != "" || r.Password != "" || r.Sender != "" || r.Recipient != "" || r.Raw != "" || r.UID != 0 || r.Validity != 0 {
+			return Response{Code: "invalid_request"}
+		}
+		return Response{OK: true, Code: "imap_history_uid_window_v1"}
+	}
+	if r.Op == "imap_history_page" {
+		return historyPage(r, nil)
+	}
+	if r.Op == "imap_folder_browse_capability" {
+		return Response{OK: true, Code: "imap_folder_readonly"}
+	}
+	if r.Op == "imap_folders" {
+		return discoverFolders(r, nil)
+	}
 	if r.Op == "imap_seen_capability" {
 		return Response{OK: true, Code: "imap_seen"}
 	}
-	if r.Op == "imap_list" || r.Op == "imap_read" || r.Op == "imap_seen" {
+	if r.Op == "imap_list" || r.Op == "imap_read" || r.Op == "imap_seen" || r.Op == "imap_folder_list" || r.Op == "imap_folder_read" {
 		return inbox(r, nil)
 	}
 	if r.Op == "smtp_probe" {
@@ -191,6 +235,30 @@ func handle(r Request) Response {
 	}
 	if r.Op == "smtp_send" {
 		return send(r, nil)
+	}
+	if r.Op == "send_multi_capability" {
+		return Response{OK: true, Code: "smtp_send_multi"}
+	}
+	if r.Op == "smtp_send_multi" {
+		return sendMulti(r, nil)
+	}
+	if r.Op == "send_attachments_capability" {
+		if r.Host != "" || r.Port != 0 || r.Security != "" || r.Username != "" || r.Password != "" || r.Sender != "" || r.Recipient != "" || r.Raw != "" || r.UID != 0 || r.Validity != 0 {
+			return Response{Code: "invalid_request"}
+		}
+		return Response{OK: true, Code: "smtp_send_attachments_v1"}
+	}
+	if r.Op == "smtp_send_attachments" {
+		return sendAttachments(r, nil)
+	}
+	if r.Op == "imap_move_capability" {
+		if r.Host != "" || r.Port != 0 || r.Security != "" || r.Username != "" || r.Password != "" || r.Sender != "" || r.Recipient != "" || r.Raw != "" || r.UID != 0 || r.Validity != 0 {
+			return Response{Code: "invalid_request"}
+		}
+		return Response{OK: true, Code: "imap_uid_move_tls_v1"}
+	}
+	if r.Op == "imap_move" || r.Op == "imap_move_preflight" {
+		return moveMessage(r, nil)
 	}
 	return Response{Code: "unsupported_operation"}
 }

@@ -54,10 +54,10 @@ class DatumEingabe(QLineEdit):
         super().setText(value)
 
 
-def datum_im_kalender_waehlen(parent, wert=""):
+def datum_im_kalender_waehlen(parent, wert="", *, min_date=None, max_date=None, titel=None):
     """Ein Datum im gemeinsamen nativen Sortware-Kalender auswählen."""
     dlg = QDialog(parent)
-    dlg.setWindowTitle("Datum auswählen")
+    dlg.setWindowTitle(titel or "Datum auswählen")
     dlg.setMinimumWidth(350)
     lay = QVBoxLayout(dlg)
     kalender = QCalendarWidget(dlg)
@@ -82,6 +82,10 @@ def datum_im_kalender_waehlen(parent, wert=""):
     current = QDate.fromString(wert.strip(), "dd.MM.yyyy")
     if not current.isValid():
         current = QDate.fromString(wert.strip(), "yyyy-MM-dd")
+    if min_date is not None:
+        kalender.setMinimumDate(min_date)
+    if max_date is not None:
+        kalender.setMaximumDate(max_date)
     kalender.setSelectedDate(current if current.isValid() else QDate.currentDate())
     lay.addWidget(kalender)
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

@@ -19,9 +19,25 @@ def main():
         if set(request)=={"data","resolved"}:
             from server.design_render import render_followup
             pdf=render_followup(request["data"],request["resolved"])
+        elif set(request)=={"data","resolved","linked_invoice_draft"} and request["linked_invoice_draft"] is True:
+            from server.design_render import render_followup
+            if request["data"].get("status")!="travel_contract_invoice_draft":raise ValueError
+            pdf=render_followup(request["data"],request["resolved"])
+        elif set(request)=={"data","resolved","creditor_draft"} and request["creditor_draft"] is True:
+            from server.creditor_preview_render import render_creditor_preview
+            pdf=render_creditor_preview(request["data"],request["resolved"])
+        elif set(request)=={"data","resolved","travel_draft"} and request["travel_draft"] is True:
+            from server.travel_preview_render import render_travel_preview
+            pdf=render_travel_preview(request["data"],request["resolved"])
+        elif set(request)=={"data","resolved","contract_draft"} and request["contract_draft"] is True:
+            from server.contract_preview_render import render_contract_preview
+            pdf=render_contract_preview(request["data"],request["resolved"])
         elif set(request)=={"data","resolved","confirmation_number"}:
             from server.design_render import render_confirmation_candidate
             pdf=render_confirmation_candidate(request["data"],request["resolved"],request["confirmation_number"])
+        elif set(request)=={"data","resolved","invoice_candidate_number"}:
+            from server.design_render import render_invoice_archive_candidate
+            pdf=render_invoice_archive_candidate(request["data"],request["resolved"],request["invoice_candidate_number"])
         else:raise ValueError
         sys.stdout.buffer.write(pdf)
     except Exception:

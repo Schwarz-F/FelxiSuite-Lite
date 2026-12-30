@@ -160,7 +160,9 @@ class FirmaTab(QWidget):
         form.addRow("Fußzeile:", app.t_footer)
         self.e_name = app.e_firma
         if self._server_source:
-            for field in (self.cb_lieferant, self.logo_aktionen, self.e_paypal_email, self.e_paypal_link):
+            supported=bool(getattr(self._data_source,"supplier_references",False))
+            self.cb_lieferant.setToolTip("Zentrale Lieferantenreferenz; Einkaufs- und Kreditorenverknuepfung folgt.")
+            for field in ((self.logo_aktionen,self.e_paypal_email,self.e_paypal_link) if supported else (self.cb_lieferant,self.logo_aktionen,self.e_paypal_email,self.e_paypal_link)):
                 form.setRowVisible(field, False)
                 field.setEnabled(False)
         self.detail_tabs.addTab(form_scroll(gb2, rahmen=False, detail=True), "Stammdaten")
@@ -213,6 +215,11 @@ class FirmaTab(QWidget):
         else:
             self.detail_tabs.setTabVisible(1, False)
             self.detail_tabs.widget(1).setEnabled(False)
+            from ui.firmen_mail_panel import ServerFirmenMailPanel
+            self.mail_panel = ServerFirmenMailPanel(app, self)
+            self.detail_tabs.addTab(self.mail_panel, "Mailkonten")
+            self.detail_tabs.setTabVisible(self.detail_tabs.indexOf(self.mail_panel), False)
+            self.detail_tabs.currentChanged.connect(lambda i: self.mail_panel.set_company(self._geladenes_profil) if self.detail_tabs.widget(i) is self.mail_panel else None)
 
         footer, self.b_save, self.b_delete = abschlussleiste(
             self.detail_host, speichern=self.save_current_as_profile,
@@ -409,6 +416,7 @@ class FirmaTab(QWidget):
             self.b_save.setVisible(writable)
             self.b_delete.hide()
             self.logo_aktionen.setEnabled(False)
+            self.cb_lieferant.setEnabled(writable and bool(getattr(self._data_source,"supplier_references",False)))
             self.konten_table.setEditTriggers(QTableWidget.NoEditTriggers)
             return
         self.e_paypal_email.setReadOnly(not editing)
@@ -594,11 +602,16 @@ class FirmaTab(QWidget):
 
     def _server_values(self):
         from application.company_data_source import FIELDS
-        return {k:v for k,v in self._form_daten().items() if k in FIELDS}
+        values={k:v for k,v in self._form_daten().items() if k in FIELDS}
+        if getattr(self._data_source,"supplier_references",False):values["kann_als_lieferant"]=self.cb_lieferant.isChecked()
+        return values
 
     def clear_server_company_view(self, *, clear_source=True):
         if not self._server_source:return
         if clear_source:self._data_source.clear()
+        if self.mail_panel is not None:
+            self.mail_panel.invalidate()
+            self.detail_tabs.setTabVisible(self.detail_tabs.indexOf(self.mail_panel),False)
         self.detail_edit_mode.set_editing(False)
         if self.detail_manager.dialog is not None:self.detail_manager.dialog.reject()
         self.detail_manager.set_detail_requested(False)
@@ -609,7 +622,7 @@ class FirmaTab(QWidget):
         self._aktiver_name=""
         self._aktive_firma=None
         self._server_baseline=None
-        self.e_profil.clear();self.apply_profile_to_form({})
+        self.e_profil.clear();self.apply_profile_to_form({});self.cb_lieferant.setChecked(False)
         self.detail_edit_mode.reset(bearbeitbar=False)
         self.setEnabled(False)
 
@@ -631,8 +644,14 @@ class FirmaTab(QWidget):
         self._profile=[{"profil_name":row["profile_name"],**row["data"]}]
         self.e_profil.setText(self._geladenes_profil)
         self.apply_profile_to_form(row["data"])
+        self.cb_lieferant.setChecked(row["data"].get("kann_als_lieferant") is True)
         self._server_baseline=self._server_values()
         self._liste_anzeigen()
         self.setEnabled(True)
         self.detail_edit_mode.reset(bearbeitbar=not self._data_source.read_only)
         self.detail_manager.set_detail_requested(True)
+        if self.mail_panel is not None:
+            visible=self.mail_panel._session() is not None
+            self.detail_tabs.setTabVisible(self.detail_tabs.indexOf(self.mail_panel),visible)
+            if visible and self.detail_tabs.currentWidget() is self.mail_panel:
+                self.mail_panel.set_company(self._geladenes_profil)

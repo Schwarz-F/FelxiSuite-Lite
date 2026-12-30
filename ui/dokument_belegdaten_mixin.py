@@ -172,6 +172,125 @@ class BelegdatenEditorMixin:
         self._pos_refresh()
 
 
+    def _anzahlungen_passend(self):
+        return (self.typ == "Rechnung" and not getattr(self, "_import_modus", False)
+                and not self._rechnung_ist_eingang() and not (self.cfg or {}).get("bon_only"))
+
+    def _anzahlungen_editierbar(self):
+        from core.entwurfsablage import ist_entwurf, hat_signatur
+        alt = self.rec or {}
+        session = getattr(self.app, "session", None)
+        return (self._anzahlungen_passend() and not hat_signatur(alt)
+                and (session is None or session.darf("akt_auftraege_status"))
+                and not getattr(self.app, "_gesperrt", False)
+                and not getattr(self.app, "_logged_out", False)
+                and (not alt or (ist_entwurf(alt) and
+                     (not alt.get("bezahlter_betrag") or bool(alt.get("anzahlungen"))))))
+
+    def _anzahlungen_ui(self):
+        button = getattr(self, "btn_anzahlungen", None)
+        if button is None:
+            return
+        rows = getattr(self, "_anzahlungen", [])
+        button.setVisible(self._anzahlungen_passend() or bool(rows))
+        button.setEnabled(self._anzahlungen_editierbar())
+        button.setToolTip("Anzahlung hinzufügen / ausgewählte Anzahlung bearbeiten" if self._anzahlungen_editierbar()
+                          else "Gespeicherte Anzahlungen anzeigen; ausgestellte Rechnungen in der Zahlungsverwaltung bearbeiten")
+        liste = getattr(self, "anzahlungen_liste", None)
+        if liste is not None:
+            liste.setVisible(self._anzahlungen_passend())
+            liste.set_rows(rows)
+
+    def _anzahlungen_brutto(self):
+        if not getattr(self, "_init_done", False):
+            return brutto_summe(self.items)
+        return self._brutto_fuer_editor(self.typ, self._items_final())
+
+    def _anzahlungen_uebernehmen(self, rows):
+        if not self._anzahlungen_editierbar():
+            self._anzahlungen_ui()
+            return
+        from core.beleg_regeln import anzahlungen_pruefen
+        from PySide6.QtWidgets import QMessageBox
+        try:
+            normal, _ = anzahlungen_pruefen(rows, self._anzahlungen_brutto())
+        except ValueError as exc:
+            self._anzahlungen_ui()
+            return QMessageBox.warning(self, "Anzahlungen", str(exc))
+        self._anzahlungen = normal
+        self._mark_dirty()
+        self._render()
+
+    def _positionsdatum_dialog(self, *_):
+        from ui.positions_dates import pick_position_date
+        rows = {i.row() for i in self.table.selectedIndexes()}
+        if len(rows) != 1:
+            return
+        row = next(iter(rows))
+        if row >= len(self.items):
+            index = self._anzahlung_position_index(row)
+            if index is not None and self._anzahlungen_editierbar():
+                self.anzahlungen_liste.change_date(index, dialog_parent=self)
+        else:
+            pick_position_date(self, row, self._pos_refresh, allow_common=True)
+
+    def _anzahlung_position_index(self, zeile):
+        table = self.table
+        start = getattr(table, "_deposit_start", len(self.items))
+        index = zeile - start
+        if (start != len(self.items) or getattr(table, "_deposit_rows", []) != self._anzahlungen
+                or not 0 <= index < len(self._anzahlungen)):
+            return None
+        return index
+
+    def _anzahlung_position_bearbeiten(self, zeile=None):
+        if not self._anzahlungen_editierbar():
+            return
+        if zeile is None:
+            rows = {i.row() for i in self.table.selectedIndexes()}
+            zeile = next(iter(rows)) if len(rows) == 1 else -1
+        index = self._anzahlung_position_index(zeile)
+        if zeile >= len(self.items) and index is None:
+            return
+        self.anzahlungen_liste._edit(index if index is not None else -1, dialog_parent=self)
+
+    def _anzahlung_position_entfernen(self, zeile):
+        if not self._anzahlungen_editierbar():
+            return
+        index = self._anzahlung_position_index(zeile)
+        if index is not None:
+            self.anzahlungen_liste.remove_index(index, dialog_parent=self)
+
+    def _anzahlung_doppelklick(self, item):
+        if item.row() >= len(self.items):
+            self._anzahlung_position_bearbeiten(item.row())
+
+    def _anzahlungen_anwenden(self, record, *, preview=False):
+        rows = getattr(self, "_anzahlungen", [])
+        if not rows and not (getattr(self, "rec", None) or {}).get("anzahlungen"):
+            return
+        if not self._anzahlungen_editierbar():
+            if rows and (not self.rec or (self.rec.get("entwurf") or self.rec.get("status") == "entwurf")):
+                if not preview:
+                    raise ValueError("Anzahlungen erfordern eine Ausgangsrechnung und die Berechtigung f\u00fcr Teilzahlungen.")
+            elif record.get("typ") == "Rechnung" and self.rec:
+                record["anzahlungen"] = deepcopy(rows)
+                record["bezahlter_betrag"] = self.rec.get("bezahlter_betrag", 0)
+            return
+        from core.beleg_regeln import anzahlungen_pruefen
+        try:
+            normal, paid = anzahlungen_pruefen(rows, record.get("gesamtbetrag", 0))
+        except ValueError:
+            if preview:
+                record["anzahlungen"] = []
+                record["bezahlter_betrag"] = 0.0
+                return
+            raise
+        record["anzahlungen"] = normal
+        record["bezahlter_betrag"] = paid
+        if paid and record.get("status") != "entwurf":
+            record["status"] = "bezahlt" if paid >= record["gesamtbetrag"] else "teilweise"
+
     def _pseudo_record(self):
         """Aktueller Editorzustand als Pseudo-Beleg, damit die Live-
         Vorschau die ECHTE Vorlagen-Weiche nutzt (Auftrag, Abonnement,
@@ -233,7 +352,7 @@ class BelegdatenEditorMixin:
             pseudo['buchungsart'] = ('betriebsausgabe' if pseudo['beleg_richtung'] == 'eingang'
                                     else 'umsatz')
             if pseudo['beleg_richtung'] == 'eingang':
-                pseudo['originalbelegnummer'] = self.rechnung_originalnr.text().strip()
+                angaben=self._kreditor_angaben();pseudo.update(angaben);pseudo["faellig"]=self._kreditor_faellig(angaben)
         # Dieselben Positionswerte wie in der endgültigen Belegausgabe.
         # Der Designer wurde zuvor mit leerer Gesamtsumme gestartet,
         # obwohl die Belegvorschau rechts bereits einen Betrag zeigte.
@@ -241,6 +360,7 @@ class BelegdatenEditorMixin:
             pseudo['gesamtbetrag'] = self._brutto_fuer_editor(self.typ, pseudo['items'])
         except ValueError:
             pseudo['gesamtbetrag'] = vorher.get('gesamtbetrag')
+        self._anzahlungen_anwenden(pseudo, preview=True)
         # WICHTIG: Historisches Logo und Firmenanschrift des gespeicherten
         # Belegs haben Vorrang vor dem aktuell ausgewählten Firmenprofil.
         # Die Bilddatei wird erst beim Starten des Editors in den Snapshot
@@ -269,7 +389,8 @@ class BelegdatenEditorMixin:
                 pseudo["umschlag"] = ausgabe.get("umschlag", "din-lang")
         session = getattr(self.app, "session", None)
         if session and not vorher:
-            pseudo["bearbeiter"] = session.name or session.login
+            from integrations.reportlab_designer.vendor.issuer import session_issuer
+            pseudo["ersteller"] = pseudo["bearbeiter"] = session_issuer(session)
         return pseudo
 
 
@@ -305,7 +426,7 @@ class BelegdatenEditorMixin:
 
     def _empfaenger(self):
         quelle = getattr(self, "_empfaenger_quelle", "kunden")
-        return {"name": self.name_combo.currentText().strip(),
+        result = {"name": self.name_combo.currentText().strip(),
                 "quelle": quelle,
                 "objekt_id": (getattr(self, "_empfaenger_auswahl_id", "")
                               or (self.e_kundennr.text().strip() if quelle == "unternehmen" else "")),
@@ -315,6 +436,27 @@ class BelegdatenEditorMixin:
                                    if l.strip()],
                 "email": self.e_email.text().strip(),
                 "telefon": self.e_telefon.text().strip()}
+        if quelle=="lieferanten":
+            result["lieferantennr"]=result["kundennr"]
+            ausgew=getattr(self,"_lieferant_auswahl",None) or {}
+            if (ausgew.get("name"),ausgew.get("lieferantennr"))==(result["name"],result["lieferantennr"]) and ausgew.get("objekt_id"):
+                for key in ("objekt_id","lieferant_quelle","lieferant_quelle_id","ustid"):
+                    if ausgew.get(key):result[key]=ausgew[key]
+            else:result["objekt_id"]=""
+        return result
+
+
+    def _kreditor_angaben(self):
+        if not self._rechnung_ist_eingang() or getattr(self,"_import_modus",False):return {}
+        return {"originalbelegnummer":self.rechnung_originalnr.text().strip(),"originalbelegdatum":self.rechnung_originaldatum.text(),
+                "eingangsdatum":self.rechnung_eingangsdatum.text(),"original_faellig":self.rechnung_faelligdatum.text(),
+                "kostenkategorie":self.rechnung_kostenkategorie.text().strip(),"zahlungsreferenz":self.rechnung_zahlungsreferenz.text().strip(),"erfassung_fremdrechnung":True}
+
+
+    def _kreditor_faellig(self,angaben):
+        if self.rec and not (self.rec.get("entwurf") or self.rec.get("status")=="entwurf"):
+            return self.rec.get("faellig")
+        return angaben.get("original_faellig") or (self._faelligkeitsdatum(self.cfg,angaben["originalbelegdatum"]) if angaben.get("originalbelegdatum") else None)
 
 
     def _zahlungsdetails_konten_laden(self):
@@ -439,7 +581,6 @@ class BelegdatenEditorMixin:
                 "anhaenge": list(getattr(self, "_gesicherte_anhaenge", (self.rec or {}).get("anhaenge", []))),
                 "typ": typ,
                 "beleg_richtung": typ_cfg.get("beleg_richtung", "ausgang"),
-                "tse_erforderlich": bool(typ_cfg.get("tse_erforderlich", False)),
                 "firma_snapshot": (deepcopy(vorher["firma_snapshot"])
                     if isinstance(vorher.get("firma_snapshot"),dict) and vorher["firma_snapshot"]
                     else company_data_to_storage(self.app.get_company_data())),
@@ -478,8 +619,12 @@ class BelegdatenEditorMixin:
             record['beleg_richtung'] = direction
             record['buchungsart'] = 'betriebsausgabe' if direction == 'eingang' else 'umsatz'
             if direction == 'eingang':
-                record['originalbelegnummer'] = self.rechnung_originalnr.text().strip()
-                record['erfassung_fremdrechnung'] = True
+                angaben=self._kreditor_angaben();record.update(angaben);record["faellig"]=self._kreditor_faellig(angaben)
+                alt=(vorher.get("empfaenger") or {})
+                if alt.get("quelle") not in (None,"lieferanten") and alt.get("kundennr"):
+                    record["empfaenger_legacy_referenz"]={k:str(alt.get(k) or "") for k in ("quelle","kundennr","objekt_id")}
+                elif vorher.get("empfaenger_legacy_referenz"):
+                    record["empfaenger_legacy_referenz"]=deepcopy(vorher["empfaenger_legacy_referenz"])
         # Ausgabe-Art (Digital/Brief+Umschlag) mitführen — steuert das
         # Brief-Layout beim Rendern UND den Nach-Erstellung-Dialog
         # (Druck-Option bei Brief-Optimierung).
@@ -522,6 +667,10 @@ class BelegdatenEditorMixin:
                 if bezahlt > 0 and record["gesamtbetrag"] > 0:
                     record["bezahlter_betrag"] = bezahlt
                     record["status"] = "bezahlt" if bezahlt >= record["gesamtbetrag"] else "teilweise"
+            if importdaten["beleg_richtung"]=="eingang":
+                record["erfassung_fremdrechnung"]=True
+                record["originalbelegdatum"]=importdaten.get("datum","")
+                record["original_faellig"]=importdaten.get("faellig","")
             if importdaten.get("datum"):
                 record["datum"] = importdaten["datum"]
                 if typ_cfg.get("faellig_tage") is not None:
@@ -530,16 +679,18 @@ class BelegdatenEditorMixin:
                 record["faellig"] = importdaten["faellig"]
         if typ == "Rechnung" and self.typ == "Rechnung":
             record.update(self._rechnungsangaben_daten(nummer))
+        self._anzahlungen_anwenden(record)
         from core.reisekosten_buchung import normalisiere_finanzbeleg
         session = getattr(self.app, 'session', None)
         if session:
             old = self.rec or {}
-            name = session.name or session.login
+            from integrations.reportlab_designer.vendor.issuer import session_issuer
+            name = session_issuer(session)
             record['ersteller'] = old.get('ersteller') or (name if not old else '')
             keys = ("betreff", "formular_werte", "formular_datensaetze", "empfaenger",
                     "items", "bemerkung", "zahlung", "rabatt", "ausgabe", "leistungsdatum",
                     "leistungszeitraum_von", "leistungszeitraum_bis", "rechnungsnummer",
-                    "typ", "faellig", "skonto", "beleg_richtung", "anhaenge",
+                    "typ", "faellig", "skonto", "beleg_richtung", "anhaenge", "anzahlungen",
                     "reportlab_dokument_spec", "pdf_titel_override")
             modified = not old or (getattr(self, "_dirty", True)
                                    and any(record.get(k) != old.get(k) for k in keys))
@@ -589,6 +740,17 @@ class BelegdatenEditorMixin:
                 f"{g['mwst']:.2f} EUR ({g['rate']:g}%)"
                 for g in reversed(steuergruppen))
             if steuergruppen else "MwSt: 0.00 EUR")
-        self.lbl_total.setText(f"Gesamt: {brutto:.2f} EUR")
+        total_text = f"Gesamt: {brutto:.2f} EUR"
+        if getattr(self, "_anzahlungen", []) and self._anzahlungen_editierbar():
+            from core.beleg_regeln import anzahlungen_pruefen
+            try:
+                _, bezahlt = anzahlungen_pruefen(self._anzahlungen, self._brutto_fuer_editor(self.typ, self._items_final()))
+                from core.beleg_regeln import zahlungssaldo
+                label, saldo = zahlungssaldo(brutto, bezahlt)
+                total_text += f"  |  {label}: {saldo:.2f} EUR"
+            except ValueError:
+                total_text += "  |  Anzahlungen pr\u00fcfen"
+        self.lbl_total.setText(total_text)
+        self._anzahlungen_ui()
         self._update_preview()
 

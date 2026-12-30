@@ -8,7 +8,7 @@ from PySide6.QtGui import QKeySequence
 
 NAV=frozenset({*(f'tab.{n}' for n in range(1,10)), 'tab.naechster','tab.vorheriger',
                'tab.blatt.naechster','tab.blatt.vorheriger','suche','seite.aktualisieren',
-               'einstellungen','app.logout','hilfe.uebersicht'})
+               'einstellungen','app.logout','hilfe.uebersicht','ansicht.wechseln'})
 COMMANDS=frozenset({'auftraege.neue_bestellung','auftraege.neues_dokument','auftraege.drucken',
                      'auftraege.pdf_export','auftraege.email','kunden.neu','kunden.speichern',
                      'artikel.neu','artikel.speichern'})
@@ -81,7 +81,13 @@ class ServerShortcutPreferences:
             if not raw or len(raw)>16384:return 0,{}
             val=json.loads(raw)
             if val.get('version')!=1 or type(val['revision']) is not int or val['revision']<1:return 0,{}
-            return val['revision'],self._checked(val['values'])
+            values=val['values']
+            # In earlier 0.3.3 keyboard scopes the Sidebar action was not
+            # yet registered. Preserve any explicit old Ctrl+Shift+V choice
+            # and leave the newly introduced default unbound on collision.
+            if isinstance(values,dict) and 'ansicht.wechseln' not in values and any(v=='Ctrl+Shift+V' for v in values.values()):
+                values=dict(values,**{'ansicht.wechseln':''})
+            return val['revision'],self._checked(values)
         except (ValueError,TypeError,KeyError,AttributeError,RecursionError):return 0,{}
 
     def load(self):

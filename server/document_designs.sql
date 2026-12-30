@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS document_design_versions(
  FOREIGN KEY(tenant_id,company_id) REFERENCES companies(tenant_id,id)
 );
 CREATE TABLE IF NOT EXISTS document_type_design_versions(
- tenant_id uuid NOT NULL,company_id uuid NOT NULL,code text NOT NULL CHECK(code IN ('confirmation','delivery','service','invoice')),
+ tenant_id uuid NOT NULL,company_id uuid NOT NULL,code text NOT NULL CHECK(code IN ('confirmation','delivery','service','invoice','contract_service','contract_custom','travel_planning','creditor_invoice')),
  revision bigint NOT NULL CHECK(revision>=1 AND revision<=1000),
  template_id uuid NOT NULL,template_revision bigint NOT NULL,output_id uuid NOT NULL,output_revision bigint NOT NULL,
  prefix text NOT NULL,width integer NOT NULL CHECK(width BETWEEN 3 AND 8),period text NOT NULL CHECK(period IN ('year','month')),
@@ -32,3 +32,7 @@ BEGIN
   EXECUTE format('CREATE TRIGGER immutable_document_design BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION reject_confirmed_order_mutation()',tab);
  END LOOP;
 END $$;
+
+-- Additive conversion for previous installations; rows and histories remain intact.
+ALTER TABLE document_type_design_versions DROP CONSTRAINT IF EXISTS document_type_design_versions_code_check;
+ALTER TABLE document_type_design_versions ADD CONSTRAINT document_type_design_versions_code_check CHECK(code IN ('confirmation','delivery','service','invoice','contract_service','contract_custom','travel_planning','creditor_invoice'));

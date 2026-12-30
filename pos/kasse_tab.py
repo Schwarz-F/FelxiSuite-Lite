@@ -229,19 +229,20 @@ class KasseTab(QWidget):
             splitter_ausrichtung_anpassen(self.splitter, self.width(),
                                          grenze=1020)
 
-    def __init__(self, app, *, initial_refresh=True):
+    def __init__(self, app, *, initial_refresh=True, server_preparation=False):
         super().__init__()
         self.app = app
+        self._server_preparation=bool(server_preparation)
         # Im Hauptfenster wird die Kasse zunächst nur aufgebaut;
         # Produktbilder/Kacheln folgen beim ersten tatsächlichen Öffnen.
         # Eigenständige Nutzung behält das bisherige Verhalten.
         self._artikel_ansicht_bereit = False
-        self.terminals = lade_terminals()   # echte SumUp-Reader + Simulation
+        self.terminals = [] if self._server_preparation else lade_terminals()   # echte SumUp-Reader + Simulation
         self.cart = []
         self._letzter_mailbeleg = None
         self._verzehrmodus = "inhaus"
         self.active_group_id = None
-        self.state = load_kasse_state()
+        self.state = None if self._server_preparation else load_kasse_state()
         # Kategorie-Leiste: Merker für Re-Entranzy-Schutz und
         # Change-Erkennung (kein Tab-Rebuild, wenn sich nichts ändert –
         # ein Rebuild DURCH den eigenen currentChanged-Klick frisst
@@ -254,7 +255,7 @@ class KasseTab(QWidget):
         if initial_refresh:
             self.refresh_produkte()
         # NEU: konfigurierbare Shortcuts (Profil aus der Kassenverwaltung)
-        self.shortcut_manager = ShortcutManager(self)
+        self.shortcut_manager = None if self._server_preparation else ShortcutManager(self)
 
     # ------------------------------------------------------------------ UI
     def _cat_minbreite_aktualisieren(self):
@@ -382,11 +383,11 @@ class KasseTab(QWidget):
         gg.addWidget(self.lbl_gruppe)
         brow = QHBoxLayout()
         brow.setSpacing(8)
-        b_gload = QPushButton("Gruppe laden...")
+        b_gload = self.b_gload = QPushButton("Gruppe laden...")
         b_gload.setToolTip("Sammelgruppe laden (offene Posten weiterverkaufen)")
         b_gload.setMinimumHeight(40)
         b_gload.clicked.connect(self._gruppe_laden)
-        b_belege = QPushButton("Belege...")
+        b_belege = self.b_belege = QPushButton("Belege...")
         b_belege.setProperty("class", "secondary")
         b_belege.setMinimumHeight(40)
         b_belege.clicked.connect(self._belege_oeffnen)
@@ -449,6 +450,7 @@ class KasseTab(QWidget):
         right.addLayout(summe)
 
         crow = QHBoxLayout()
+        self._cart_controls={}
         for text, slot, rolle in (("+", lambda: self._change_qty(1), "primary"),
                                   ("−", lambda: self._change_qty(-1), "secondary"),
                                   ("%", self._rabatt, "secondary"),
@@ -462,15 +464,16 @@ class KasseTab(QWidget):
             b.setProperty("class", rolle)
             b.setFixedHeight(52)
             b.clicked.connect(slot)
+            self._cart_controls[text]=b
             crow.addWidget(b)
         right.addLayout(crow)
 
         grow = QHBoxLayout()
-        b_gs_neu = QPushButton("GUTSCHEIN VERKAUFEN")
+        b_gs_neu = self.b_gs_neu = QPushButton("GUTSCHEIN VERKAUFEN")
         b_gs_neu.setProperty("class", "primary")
         b_gs_neu.setFixedHeight(52)
         b_gs_neu.clicked.connect(self._gutschein_verkaufen)
-        b_gs_ein = QPushButton("GUTSCHEIN EINLÖSEN")
+        b_gs_ein = self.b_gs_ein = QPushButton("GUTSCHEIN EINLÖSEN")
         b_gs_ein.setProperty("class", "secondary")
         b_gs_ein.setFixedHeight(52)
         b_gs_ein.clicked.connect(self._gutschein_einloesen)

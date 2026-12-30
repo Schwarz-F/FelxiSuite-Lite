@@ -57,7 +57,8 @@ def _checked_snapshot(conn,ctx,stored,ident):
         _,command=_command({"data":requested},False)
     except (KeyError,TypeError,AttributeError):
         raise HTTPException(409,"Stored draft failed integrity validation") from None
-    rebuilt=_snapshot(conn,ctx,command)
+    from server.document_issuer import preserve
+    rebuilt=preserve(stored,_snapshot(conn,ctx,command))
     if rebuilt!=stored:
         raise HTTPException(409,"Stored draft differs from authoritative master data; review before confirming")
     # Verify normalized product reference rows as well as JSON.
@@ -122,12 +123,12 @@ def confirm_order_draft(conn,ctx,request,*,draft_id,expected_revision,operation_
             raise HTTPException(409,"Stored draft customer reference failed integrity validation")
         profile=None
         if company_revision is not None:
-            from server.company_profiles import _get,CompanyData
+            from server.company_profiles import _get,document_company_data
             current=_get(conn,ctx)
             if current["revision"]!=company_revision:
                 raise HTTPException(412,"Company profile revision changed")
             try:
-                profile=CompanyData.model_validate(current["data"]).model_dump()
+                profile=document_company_data(current["data"])
                 if not profile["adresse_zeilen"]:raise ValueError("Missing address")
             except (ValueError,TypeError):raise HTTPException(409,"Valid company name and address required") from None
         data=_checked_snapshot(conn,ctx,row["data"],ident)
@@ -148,6 +149,10 @@ def confirm_order_draft(conn,ctx,request,*,draft_id,expected_revision,operation_
             # mutable profile. This is still only an internal order reference.
             snapshot.update(central_confirmation=True,company_profile_revision=company_revision,
                             company_profile_snapshot=profile)
+        from server.document_issuer import capture
+        if "issuer" in snapshot:
+            snapshot["draft_creator"]=snapshot["issuer"]
+        snapshot["issuer"]=capture(conn,ctx)
         final=conn.execute("""INSERT INTO confirmed_orders(tenant_id,company_id,id,draft_revision,operation_id,actor_id,number,snapshot)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id,draft_revision,operation_id,number,snapshot,confirmed_at""",

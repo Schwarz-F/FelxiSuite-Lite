@@ -59,7 +59,7 @@ class ServerTastaturManager:
         if permission=='write' and app._shared_sources[kind].read_only:return False
         if key=='kunden.neu':return 'customer_auto_number' in app.client.features
         if key=='auftraege.neue_bestellung':return {'customers','products','order-drafts'}<=set(app._shared_tickets) and s.allowed('customers','read') and s.allowed('products','read')
-        if key=='auftraege.neues_dokument':return app.client.followup_allowed(s,write=True)
+        if key=='auftraege.neues_dokument':return app.client.followup_allowed(s,write=True) or app.client.standalone_invoice_allowed(s,write=True)
         if key in ('auftraege.drucken','auftraege.pdf_export'):return app._shared_archive_output_available()
         if key=='auftraege.email':return app._shared_archive_mail_available()
         return True
@@ -92,6 +92,7 @@ class ServerTastaturManager:
             if app._busy or app._modal_depth or app._pending_write is not None:return False
             if key in NAV:
                 if key=='suche':_fokus_suche(app)
+                elif key=='ansicht.wechseln':return app.server_toggle_shell()
                 elif key=='einstellungen':
                     if not app._shared_navigation_allowed():return False
                     i=next((i for i in range(app.tabs.count()) if app.tabs.tabText(i)=='Einstellungen'),-1)
@@ -112,7 +113,8 @@ class ServerTastaturManager:
                     if key.split('.')[-1].isdigit():_tab_springen(app,int(key.split('.')[-1]))
                     else:_tab_relativ(app,-1 if key.endswith('vorheriger') else 1)
                 return True
-            if seite_fuer(key)!=_aktiver_titel(app.tabs):continue
+            title=_aktiver_titel(app.tabs)
+            if not (seite_fuer(key)==title or (seite_fuer(key)=='Aufträge' and title in ('Dokumente','Finanzen'))):continue
             kind,_,guard=_COMMANDS[key]
             # Never switch hidden editors in order to execute a write shortcut.
             if app._resource!=kind:continue

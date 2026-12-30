@@ -149,6 +149,7 @@ def store_full_profile(conn, archive, profile_id, expected, master):
     from server.full_mail_profile import project_mail_entries
     project_mail_entries(conn,profile_id,entries,plan["mail"])
     verify_full_profile(conn,profile_id,expected)
+    conn.execute("SELECT reserve_profile_customer_numbers(%s)",(profile_id,))
     return _hash(expected)
 
 

@@ -22,7 +22,7 @@ FIELD_GROUPS = [
         ("email", "E-Mail"), ("ust_id", "USt-IdNr."), ("iban", "IBAN"),
         ("bic", "BIC"), ("kontakt", "Kontakt") ]},
     {"key": "kunde", "label": "Kunde / Empfänger", "fields": [
-        ("name", "Name"), ("kundennr", "Kundennummer"),
+        ("name", "Name"), ("kundennr", "Kundennummer"), ("lieferantennr", "Lieferantennummer"),
         ("adresse", "Adresse"), ("strasse", "Straße"), ("plz", "PLZ"),
         ("ort", "Ort"), ("email", "E-Mail"), ("telefon", "Telefon") ]},
     {"key": "beleg", "label": "Beleg", "fields": [
@@ -31,8 +31,8 @@ FIELD_GROUPS = [
         ("typ", "Dokumenttyp"), ("bestellnr", "Bestellnummer"),
         ("gesamt", "Gesamtsumme"), ("bemerkung", "Bemerkung"),
         ("intro_text", "Einleitung"), ("footer_notes", "Fußnotizen"),
-        ("zahlung_info", "Zahlungsdetails"), ("versand_info", "Versanddetails"),
-        ("referenz", "Belegreferenzen") ]},
+        ("zahlung_info", "Zahlungsdetails"), ("anzahlung_aufstellung", "Anzahlungen (Aufstellung)"), ("versand_info", "Versanddetails"),
+        ("referenz", "Belegreferenzen"), ("originalbelegnummer", "Original-Rechnungsnummer"), ("originalbelegdatum", "Original-Rechnungsdatum"), ("eingangsdatum", "Eingangsdatum"), ("kostenkategorie", "Kostenkategorie"), ("zahlungsreferenz", "Zahlungsreferenz"), ("eingang_gesamt", "Kreditoren-Brutto"), ("eingang_netto", "Kreditoren-Netto"), ("eingang_mwst", "Kreditoren-MwSt."), ("eingang_offen", "Offene Verbindlichkeit"), ("leistungsinfo", "Lieferung / Leistung") ]},
     {"key": "position", "label": "Belegpositionen (Tabellenspalten)", "fields": [
         ("nr", "Positionsnummer"), ("name", "Bezeichnung"),
         ("leistungsdatum", "Leistungsdatum"), ("beschreibung", "Beschreibung"), ("artikelnr", "Artikelnummer"),
@@ -208,12 +208,29 @@ def sortware_context(firma, kunde, beleg, positionen):
     f, k, b = _adresse(_obj(firma)), _adresse(_obj(kunde)), _obj(beleg)
     f.setdefault("ust_id", f.get("ustid", ""))
     f.setdefault("kontakt", f.get("kontakt", ""))
+    try:
+        from .issuer import dokument_issuer
+    except ImportError:
+        from issuer import dokument_issuer
+    b["bearbeiter"] = dokument_issuer(b.get("_word_record") or b, b)
     b.setdefault("nummer_label", "Beleg-Nr.")
     b.setdefault("titel", b.get("typ", "Beleg"))
     b.setdefault("betreff", b.get("titel", "Beleg"))
     b.setdefault("referenz", str(b.get("bestellnr") or ""))
     b.setdefault("zahlung_info", "\n".join(str(v) for v in (b.get("zahlung_zeilen") or [])))
     b.setdefault("versand_info", "")
+    rec = b.get("_word_record") or b
+    if rec.get("anzahlungen"):
+        try:
+            from .word_bindings import anzahlungen_druckzeilen
+        except ImportError:
+            from word_bindings import anzahlungen_druckzeilen
+        payrows = anzahlungen_druckzeilen(rec, f"{_decimal(rec.get('bezahlter_betrag')):.2f} EUR")
+        b["anzahlung_aufstellung"] = "\n".join(
+            " | ".join(x for x in (r["anzahlung.datum"], r["anzahlung.beschreibung"], r["anzahlung.betrag"]) if x)
+            for r in payrows)
+    else:
+        b.setdefault("anzahlung_aufstellung", "")
     custom = b.get("formular_werte") or {}
     if not isinstance(custom, dict):
         custom = {}

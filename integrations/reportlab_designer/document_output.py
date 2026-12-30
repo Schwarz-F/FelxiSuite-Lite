@@ -12,19 +12,36 @@ from .vendor.sortware_library import Bibliothek, spec_pruefen, GESPERRTE_DOKUMEN
 from .vendor.sortware_bindings import sortware_context, bind_spec
 
 
-def quellvorlage(bibliothek, typ, unternehmen, record, layout):
+def quellvorlage(bibliothek, typ, unternehmen, record, layout, *, mit_herkunft=False):
     """Resolve the same editable source for the editor and the PDF dispatcher."""
+    def ergebnis(spec, stock=False):
+        return (spec, stock) if mit_herkunft else spec
+
+    from core.beleg_regeln import ist_eingang
+    if typ in ("Rechnung","Eingangsrechnung") and ist_eingang(record):
+        # Direction-specific visual source, not a second accounting type.
+        # Never mistake an outgoing invoice design for an internal creditor sheet.
+        lib=Bibliothek(bibliothek)
+        custom = lib.vorlage_fuer("Eingangsrechnung", unternehmen)
+        from .incoming_invoice_layout import eingangsrechnung_spec,_previous_default
+        if custom is not None and custom["spec"].get("_sortware_eingangsrechnung") and not _previous_default(custom):
+            return ergebnis(spec_pruefen(custom["spec"]))
+        item=next((m for m in lib.liste() if m.get("builtin_key")=="native_eingangsrechnung"),None)
+        if item is not None:
+            entry=lib.hole(item["id"]);spec=entry["spec"]
+            if spec.get("_sortware_eingangsrechnung") and not _previous_default(entry):return ergebnis(spec_pruefen(spec))
+        return ergebnis(eingangsrechnung_spec())
     doc = Bibliothek(bibliothek).vorlage_fuer(typ, unternehmen)
     if doc is not None:
         meta = doc['meta']
         counterpart = meta.get('word_counterpart')
         generated = counterpart and meta.get('revision', 1) <= meta.get('generated_revision', 1)
         if not generated:
-            return spec_pruefen(doc['spec'])
+            return ergebnis(spec_pruefen(doc['spec']))
         if typ not in ('Rechnung', 'Rechnungskorrektur') or counterpart not in ('standard', 'rechnung_kompakt'):
             layout = counterpart
     if layout is None and doc is None and not (record.get('ausgabe') or {}).get('format_spec'):
-        return None
+        return ergebnis(None)
     from documents.layouts import word_template_path
     from core.doktypen import docx_vorlage_pfad, doktyp
     from core.auftragstypen import auftrag_docx_vorlage_pfad, auftragsart_cfg
@@ -45,19 +62,27 @@ def quellvorlage(bibliothek, typ, unternehmen, record, layout):
     key = layout or 'standard'
     source = source or word_template_path(key)
     if not source:
-        return None
+        return ergebnis(None)
     builtin = ist_systemquelle(source, key)
     if key == 'reiseplanung' and str(typ).casefold() == 'reiseplanung' and ist_standard_reiseplanung(source):
         from pdfs.reisevergleich import reiseplanung_spec
-        return reiseplanung_spec(record)
+        return ergebnis(reiseplanung_spec(record), True)
     if not builtin and not (record.get('ausgabe') or {}).get('format_spec') and key != 'rechnung_kompakt':
-        return spec_pruefen(doc['spec']) if doc is not None else None
+        return ergebnis(spec_pruefen(doc['spec']) if doc is not None else None)
     spec = docx_als_spec(source)
     if builtin:
         spec = kompakter_systemstil(spec, key)
+        if typ == "Quittung" and record.get("quittung_zahlungsnachweis") and key == "quittung":
+            # A settlement receipt is not a second sale. Keep the existing
+            # standard title/header, amount and editable payment details;
+            # remove the stock sales and tax table/summary only.
+            spec["story"] = [node for node in spec["story"]
+                if node.get("type") != "table"
+                and not any(marker in str(node.get("props",{}).get("text","")) for marker in
+                            ("{{summe_netto}}", "{{mwst_zeilen}}", "{{global_footer}}", "{{spende_text}}"))]
         if typ == 'Rechnungskorrektur' and key == 'rechnung_kompakt':
             spec = korrektur_layout(spec)
-    return spec
+    return ergebnis(spec, builtin)
 
 
 def _girocode_im_layout(spec, qr_data):
@@ -241,9 +266,12 @@ def dokument_rendern(pdf_path, *, bibliothek, dokumenttyp, unternehmen,
             bound=bind_spec(bound,sortware_context(firma,empfaenger,beleg,positionen))
     else:
         record = beleg.get('_word_record', beleg)
-        safe_spec = quellvorlage(bibliothek, typ, unternehmen, record, layout)
+        safe_spec, stock = quellvorlage(bibliothek, typ, unternehmen, record, layout, mit_herkunft=True)
         if safe_spec is None:
             return None
+        from .standard_layout import stock_meta_fuer_layout
+        if stock:
+            beleg = stock_meta_fuer_layout(beleg, record, safe_spec.get('system_layout'))
         if app is not None:
             from .beleg_context import context_fuer_beleg
             ctx = context_fuer_beleg(app, record, meta=beleg, items=positionen, company=firma)
@@ -256,6 +284,9 @@ def dokument_rendern(pdf_path, *, bibliothek, dokumenttyp, unternehmen,
             ctx['word_values'] = _werte(record, firma, beleg, beleg.get('footer_notes', ''),
                                         beleg.get('global_footer', ''))
             ctx['word_rows'] = _item_werte(positionen)
+        if stock:
+            from .standard_layout import stock_context_fuer_layout
+            ctx = stock_context_fuer_layout(ctx, record, safe_spec.get('system_layout'))
         if typ == 'Reiseplanung' and not safe_spec.get('_sortware_reiseplanung'):
             from copy import deepcopy
             from pdfs.reisevertrag import zusatzleistungen_spec

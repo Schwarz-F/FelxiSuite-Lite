@@ -76,7 +76,12 @@ def _values(context, rec):
             "aenderung.aussteller": "Eigener Rechnungsaussteller",
             "aenderung.hinweis": "",
         })
-    values.setdefault("saldo",f"{money(beleg.get('gesamtbetrag',total))-paid:.2f} EUR")
+    saldo=money(beleg.get('gesamtbetrag',total))-paid
+    values.setdefault("saldo",f"{saldo:.2f} EUR")
+    incoming=beleg.get("beleg_richtung")=="eingang" or beleg.get("buchungsart")=="betriebsausgabe" or beleg.get("typ")=="Eingangsrechnung"
+    refund=beleg.get("typ")=="Rechnung" and not incoming and saldo<0
+    values.setdefault("saldo_bezeichnung","R\u00fcckzahlung f\u00e4llig" if refund else "Offene Verbindlichkeit" if incoming else "Offener Saldo")
+    values.setdefault("saldo_anzeige",f"{abs(saldo) if refund else saldo:.2f} EUR")
     values.setdefault("zahlung_zeilen",beleg.get("zahlung_info",""))
     values.setdefault("mwst_zeilen","\n".join(f"{rate:g}%: {gross-gross/(1+rate/100):.2f} EUR MwSt. auf {gross:.2f} EUR" for rate,gross in taxes.items() if rate))
     values.setdefault("firma.ustid",firma.get("ustid") or firma.get("ust_id", ""))
@@ -92,6 +97,119 @@ def _values(context, rec):
     return values,rows
 
 
+def anzahlungen_druckzeilen(rec, bezahlt):
+    """Printable settlement-only rows; never inject them into taxable positions."""
+    def money(value):
+        try:
+            # The rendered paid value includes the currency suffix.
+            number = Decimal(str(value or 0).strip().replace(" EUR", "").replace(",", "."))
+            if not number.is_finite() or number != number.quantize(Decimal("0.01")):
+                return None
+            return number
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+    paid = money(bezahlt)
+    def row(datum, desc, amount):
+        return {"anzahlung.datum": datum, "anzahlung.beschreibung": desc,
+                "anzahlung.betrag": f"{amount:.2f} EUR"}
+    fallback = [{"anzahlung.datum": "", "anzahlung.beschreibung": "Zahlungen / bereits bezahlt",
+                 "anzahlung.betrag": str(bezahlt or "0.00 EUR")}]
+    if (rec.get("typ") != "Rechnung" or rec.get("beleg_richtung") == "eingang"
+            or rec.get("buchungsart") == "betriebsausgabe" or paid is None or paid < 0):
+        return fallback
+    entries = rec.get("anzahlungen") or []
+    if not isinstance(entries, list) or not entries or len(entries) > 100:
+        return fallback
+    out = []
+    total = Decimal(0)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return fallback
+        value = money(entry.get("betrag"))
+        if value is None or value <= 0:
+            return fallback
+        datum = str(entry.get("datum") or "")
+        methode = str(entry.get("methode") or "").strip()[:40]
+        ref = str(entry.get("vermerk") or "").strip()[:160]
+        name = str(entry.get("bezeichnung") or "").strip()[:80] or "Anzahlung"
+        desc = name + (" - " + methode if methode else "")
+        if ref:
+            desc += "\nReferenz: " + ref
+        out.append(row(datum, desc, value))
+        total += value
+    if total > paid:
+        # Legacy/inconsistent aggregate must not be presented as a false breakdown.
+        return fallback
+    if paid > total:
+        out.append(row("", "Weitere Zahlungen (ohne Einzelangaben)", paid-total))
+    return out
+
+
+def _cell_word_text(cell, children):
+    if isinstance(cell, str):
+        return cell
+    if isinstance(cell, dict):
+        return "".join(str(children.get(ident, {}).get("props", {}).get("text", ""))
+                       for ident in cell.get("nodes", []))
+    return ""
+
+
+def zahlungszeile_vorbereiten(spec):
+    """Upgrade the exact old compact payment row, retaining designer styling.
+
+    The marker-based transformation also handles an old saved copy, without
+    modifying the saved template or treating other user-authored rows as payments.
+    """
+    for node in spec.get("story", []):
+        p = node.get("props", {})
+        if node.get("type") != "table" or not p.get("wordPositionTable"):
+            continue
+        children = {c.get("id"): c for c in node.get("children", [])}
+        for source in p.get("data", []):
+            if not isinstance(source, list) or len(source) != 4:
+                continue
+            plain = [re.sub(r"<[^>]*>", "", _cell_word_text(c, children)).strip()
+                     for c in source]
+            if plain in (["", "Offener Saldo", "{{saldo}}", ""], ["", "Offene Verbindlichkeit", "{{saldo}}", ""]):
+                for col, old, marker in ((1, plain[1], "{{saldo_bezeichnung}}"), (2, "{{saldo}}", "{{saldo_anzeige}}")):
+                    cell=source[col]
+                    if isinstance(cell,str):
+                        source[col]=cell.replace(old,marker)
+                    else:
+                        for ident in cell.get("nodes",[]):
+                            props=children.get(ident,{}).get("props",{})
+                            if old in props.get("text",""):
+                                props["text"]=props["text"].replace(old,marker)
+                continue
+            if plain != ["", "Zahlungen / bereits bezahlt", "", "{{summe_bezahlt}}"]:
+                continue
+            # Keep the existing description and amount paragraphs and their styles.
+            for col, old, marker in ((1, "Zahlungen / bereits bezahlt", "{{anzahlung.beschreibung}}"),
+                                     (3, "{{summe_bezahlt}}", "{{anzahlung.betrag}}")):
+                cell = source[col]
+                if isinstance(cell, str):
+                    source[col] = cell.replace(old, marker)
+                else:
+                    for ident in cell.get("nodes", []):
+                        child = children.get(ident, {})
+                        props = child.get("props", {})
+                        if old in props.get("text", ""):
+                            props["text"] = props["text"].replace(old, marker)
+            # Convert the blank date cell to an editable paragraph using the
+            # description style (left aligned). Use a string if no node exists.
+            blank = source[0]
+            textnode = next((children.get(i) for i in source[1].get("nodes", [])
+                             if children.get(i, {}).get("type") == "paragraph"), None) if isinstance(source[1], dict) else None
+            if (isinstance(blank, dict) and len(blank.get("nodes", [])) == 1
+                    and textnode is not None and children.get(blank["nodes"][0], {}).get("type") == "spacer"):
+                target = children[blank["nodes"][0]]
+                target.update(type="paragraph", children=[], props=copy.deepcopy(textnode["props"]))
+                target["props"]["text"] = target["props"]["text"].replace("{{anzahlung.beschreibung}}", "{{anzahlung.datum}}")
+            else:
+                source[0] = "{{anzahlung.datum}}"
+    return spec
+
+
 def binde_word_spec(spec, context):
     """Word-Platzhalter und wiederholte Tabellenzeilen ohne zweite Formularlogik."""
     try:
@@ -105,6 +223,10 @@ def binde_word_spec(spec, context):
     rec={**beleg.get("_word_record",beleg), "empfaenger":context.get("kunde",{}),
          "items":context.get("positionen",[]),"formular_werte":context.get("custom",{})}
     values, rows = _values(context, rec)
+    payment_rows = anzahlungen_druckzeilen(rec, values.get("summe_bezahlt", "0.00 EUR"))
+    # Old saved compact layouts can contain the exact previous payment summary.
+    if rec.get("typ") == "Rechnung" and rec.get("anzahlungen"):
+        zahlungszeile_vorbereiten(spec)
     # Hotel blocks use the same flat snapshot keys in the portable designer.
     values = dict(values)
     ids = druckbare_hotel_ids(values)
@@ -211,7 +333,8 @@ def binde_word_spec(spec, context):
                 data=[]; newchildren=[]; indexmap={}; heights=[]; discount_pairs=[]
                 for i,row in enumerate(source_rows):
                     start=len(data)
-                    repeats=rows if i in p["wordRepeatRows"] else [None]
+                    payment_row = any("{{anzahlung." in _cell_word_text(cell, children) for cell in row)
+                    repeats=payment_rows if payment_row else rows if i in p["wordRepeatRows"] else [None]
                     for repeat_index, item in enumerate(repeats):
                         # A compact position contains name, quantity/price and an
                         # optional multi-line description. The deduction must be

@@ -94,6 +94,8 @@ def _baum_aufnehmen(win, ziel, layout_pfad):
 
 
 def main():
+    # The outer loop owns Qt for its entire lifetime, including startup from --server.
+    app = QApplication.instance() or QApplication(sys.argv)
     transition=None
     while True:
         # A local profile lock is released before entering a server scope.
@@ -101,6 +103,23 @@ def main():
         with ExitStack() as laufzeit:
             transition=_main(laufzeit,transition)
         if transition is None:return
+
+
+def _legacy_update_start(root, profiles):
+    """Finish the signed compatibility update before permitting normal use."""
+    from core import update_legacy_payload as legacy, local_updates
+    if legacy.active(root) is None:
+        return False
+    try:
+        work=legacy.prepare_continuation(root,profiles)
+    except legacy.RetryRequired as exc:
+        if QMessageBox.question(None,"Update vervollstaendigen",str(exc)+"\nErneut versuchen?") != QMessageBox.StandardButton.Yes:
+            raise SystemExit(2)
+        work=legacy.prepare_continuation(root,profiles,allow_retry=True)
+    if work is not None:
+        local_updates.launch(work)
+        return True
+    return False
 
 
 def _main(laufzeit,transition=None):
@@ -117,7 +136,7 @@ def _main(laufzeit,transition=None):
         state = json.loads(pending.read_text(encoding="utf-8"))
         work = Path(state["work"])
         if not update_marker or Path(update_marker).resolve() != work / "started":
-            app = QApplication(sys.argv)
+            app = QApplication.instance() or QApplication(sys.argv)
             QMessageBox.critical(None, "Update unterbrochen",
                                  f"Die Installation benötigt eine Wiederherstellung. Sicherung: {work}")
             sys.exit(2)
@@ -135,6 +154,25 @@ def _main(laufzeit,transition=None):
     # Command-line profile selection applies only to initial startup. An
     # explicit subsequent mode choice is authoritative.
     aktivprofil = update_profil if update_marker else (profil if transition is None else None)
+    from core import update_legacy_payload as legacy
+    update_root=Path(__file__).resolve().parent
+    if legacy.active(update_root) is not None:
+        try:
+            if update_marker:
+                # Validate before the first worker marks its phase healthy;
+                # only after its transaction completes may the next worker run.
+                import tempfile
+                from core.github_updates import VERSION
+                with tempfile.TemporaryDirectory(prefix="felxi-legacy-check-") as temp:
+                    legacy.validate_bundle(update_root,legacy.active(update_root),Path(temp)/"signed.zip",VERSION)
+            else:
+                default=str(Path.home()/".beleg_generator")
+                chosen=aktivprofil or startprofil.gespeicherter_pfad() or default
+                profiles=list(dict.fromkeys([chosen,default]))
+                if _legacy_update_start(update_root,profiles): return
+        except (OSError,ValueError,RuntimeError) as exc:
+            QMessageBox.critical(None,"Update vervollstaendigen",str(exc))
+            raise SystemExit(2) from None
     # Isolated command-line profiles, update and layout probes retain the
     # explicitly requested local startup. Server mode branches before SQLite,
     # settings, local startup checks, preloads, authentication and timers.
@@ -337,6 +375,14 @@ def _main(laufzeit,transition=None):
                         pass
                 app.processEvents()
                 time.sleep(0.05)
+            try:
+                if legacy.active(update_root) is not None:
+                    dlg.hide()
+                    profiles=list(dict.fromkeys([str(profilpfad),str(storage.DEFAULT_DATA_DIR)]))
+                    if _legacy_update_start(update_root,profiles): return
+            except (OSError,ValueError,RuntimeError) as exc:
+                QMessageBox.critical(None,"Update vervollstaendigen",str(exc))
+                raise SystemExit(2) from None
             dlg.setEnabled(True)
             dlg.b_datenquelle.setEnabled(not (layout_pfad or baum_pfad or hauptfenster_test))
             update_marker = ""
@@ -464,9 +510,12 @@ def _server_start(url):
     transition=None
     def select_local():
         nonlocal transition
-        transition=startprofil.waehle_betriebsart("lokal")
-        # Do not depend on Qt last-window-close; the transition is explicit.
-        app.quit()
+        # Persist only after the previous scope is fully drained.
+        transition=("lokal",None)
+        # Let the current closeEvent finish before exiting the event loop.
+        # Synchronous quit can itself close the last window, leading to a
+        # second closeEvent when the original button handler calls close().
+        QTimer.singleShot(0, app.quit)
     win=ServerWorkspace(url,local_restart=select_local,
                         shared_ui=("--server-pilot-diagnostic" not in sys.argv),
                         shared_write_preview=("--server-shared-read-only" not in sys.argv))
@@ -475,13 +524,31 @@ def _server_start(url):
     if transition is not None:
         # closeEvent revokes the old server scope and clears all data widgets.
         # Drain jobs before disposing the window and opening the local profile.
-        from PySide6.QtCore import QThreadPool
-        from shiboken6 import delete,isValid
-        if not QThreadPool.globalInstance().waitForDone(60000):
-            QMessageBox.warning(None,"Betriebsart","Die bisherigen Serveranfragen sind noch nicht beendet. Der lokale Datenbestand wurde nicht geöffnet.")
-            return None
-        if isValid(win):delete(win)
+        from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
+        from shiboken6 import isValid
+        pool = QThreadPool.globalInstance()
+        deadline = time.monotonic() + 60
+        # A finished worker can have a queued completion that starts a
+        # revocation of a stale login token. Deliver those callbacks before
+        # destroying their receiver; waitForDone alone does not drain Qt.
+        while True:
+            app.processEvents()
+            if pool.waitForDone(25):
+                app.processEvents()
+                if not win._jobs and pool.activeThreadCount() == 0:
+                    break
+            if time.monotonic() >= deadline:
+                QMessageBox.warning(None,"Betriebsart","Die bisherigen Serveranfragen sind noch nicht beendet. Der lokale Datenbestand wurde nicht geöffnet.")
+                return None
+        if isValid(win):
+            win.deleteLater()
+            QCoreApplication.sendPostedEvents(win, QEvent.DeferredDelete)
         app.processEvents()
+        try:
+            transition=startprofil.waehle_betriebsart("lokal")
+        except (OSError,ValueError,RuntimeError) as exc:
+            QMessageBox.warning(None,"Betriebsart",str(exc))
+            return None
     return transition
 
 

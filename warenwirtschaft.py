@@ -556,10 +556,14 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self.b_bestandsauswahl.setPopupMode(QToolButton.InstantPopup)
         menu = QMenu(self.b_bestandsauswahl)
         self._bestandsaktionen = {}
-        for label, feld in (() if server else self._bestand_bulk_aktionen()):
+        for label, feld in self._bestand_bulk_aktionen():
             aktion = menu.addAction(label)
             aktion.triggered.connect(lambda _checked=False, key=feld: self._bestand_bulk_ausfuehren(key))
             self._bestandsaktionen[feld] = aktion
+        if server:
+            retry=menu.addAction("Offene Massenaktion erneut senden …")
+            retry.triggered.connect(lambda _checked=False:self._bestand_bulk_ausfuehren("retry"))
+            retry.setVisible(False);retry.setEnabled(False);self._bestandsaktionen["retry"]=retry
         self.b_bestandsauswahl.setMenu(menu)
         self.b_bestandsauswahl.setEnabled(False)
         self.b_bestandsauswahl.setVisible(not server)
@@ -638,6 +642,11 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self.b_umlag.setToolTip("Bestand zwischen Lagerorten umbuchen")
         self.b_umlag.clicked.connect(self._umlagerung_dialog)
         row3.addWidget(self.b_umlag)
+        if server:
+            self.b_inventur_preview=QPushButton("Inventur prüfen")
+            self.b_inventur_preview.setProperty("class","secondary")
+            self.b_inventur_preview.clicked.connect(self._inventur_dialog)
+            self.b_inventur_preview.hide();row3.addWidget(self.b_inventur_preview)
         self.b_eingang = QPushButton("Wareneingang …")
         self.b_eingang.setProperty("class", "secondary")
         self.b_eingang.setProperty("_dyn", True)
@@ -715,6 +724,9 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
                 on_open=self._bestand_artikel_laden,
                 on_delete=self._bestand_artikel_loeschen)
         else:
+            from wws.server_inventory_bulk_binding import sync,selection,permitted
+            self.t_bestand.itemSelectionChanged.connect(lambda:sync(self))
+            attach_standard_context_menu(self.t_bestand,actions=[(label,lambda key=feld:self._bestand_bulk_ausfuehren(key),lambda key=feld:bool(selection(self)) and permitted(self,key)) for label,feld in self._bestand_bulk_aktionen()])
             self.t_bestand.setHeaderLabels(["Artikel / Lagerort", "Bestand", "Reserviert", "Verfügbar", "", "", "", ""])
             for col in range(4,8): self.t_bestand.setColumnHidden(col, True)
             for button in (self.b_neu, self.b_bearbeiten, self.b_eti, self.b_min, self.b_foto, self.b_umlag, self.b_eingang, self.b_ausgang, self.b_lieferschein, self.b_ls_verwalten):
@@ -1069,6 +1081,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         self.ld_name = QLineEdit()
         self.ld_typ = QComboBox()
+        if server:self.ld_typ.addItem("")
         self.ld_typ.addItems(ORT_TYPEN)
         self.ld_adresse = QLineEdit()
         self.ld_adresse.setPlaceholderText("Straße und Hausnummer")
@@ -1129,7 +1142,10 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self.loc_suche.textChanged.connect(self._loc_filter_wechseln)
         if server:
             self.t_locs.setColumnHidden(1, True)
-            self.lagerort_detail_manager.can_edit = lambda: False
+            from wws.server_site_details_binding import context
+            self.lagerort_detail_manager.can_edit = lambda: context(self) is not None and getattr(self,"_server_site_record",None) is not None
+            self.t_locs.itemSelectionChanged.connect(self._loc_select)
+            self.ld_verkauf.setToolTip("Zentrale POS-Lagerortzuordnung noch nicht verfügbar")
             rechts.hide()
         if not server:
             attach_standard_context_menu(self.t_locs, actions=[
@@ -1149,6 +1165,10 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
 
     def _loc_filter_wechseln(self, text):
         if getattr(self, "_server_inventory_source", None) is not None:
+            if self.lagerort_edit_mode.is_dirty() or getattr(self.app,"_pending_write",None):
+                with QSignalBlocker(self.loc_suche):self.loc_suche.setText(self._loc_filter)
+                return
+            self._loc_filter=text
             return self._refresh_loc_list()
         if not self.lagerort_edit_mode.pruefe_verlassen(self):
             with QSignalBlocker(self.loc_suche):
@@ -1159,13 +1179,24 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
 
     def _loc_oeffnen(self):
         if getattr(self, "_server_inventory_source", None) is not None:
+            if getattr(self,"_server_site_record",None):return self.lagerort_detail_manager.oeffnen()
             return False
         if self.t_locs.selectedItems():
             return self.lagerort_detail_manager.oeffnen()
 
     def _loc_select(self):
         if getattr(self, "_server_inventory_source", None) is not None:
-            return
+            from wws.server_site_details_binding import load
+            if self.lagerort_edit_mode.is_dirty() or getattr(self.app,"_pending_write",None):
+                record=getattr(self,"_server_site_record",None)
+                if record:
+                    with QSignalBlocker(self.t_locs):
+                        for i in range(self.t_locs.topLevelItemCount()):
+                            item=self.t_locs.topLevelItem(i)
+                            if item.data(0,Qt.UserRole)==record["site_id"]:self.t_locs.setCurrentItem(item);break
+                if hasattr(self.app,"status"):self.app.status.setText("Lagerortdetails zuerst speichern oder per Aktualisieren verwerfen.")
+                return False
+            return load(self)
         self._loc_neu = False
         sel = self.t_locs.selectedItems()
         ort_id = sel[0].data(0, Qt.UserRole) if sel else None
@@ -1218,7 +1249,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
     def _loc_save_details(self):
         """Formular -> Lagerort speichern (inkl. Typ- und Verkauf-Fokus)."""
         if getattr(self, "_server_inventory_source", None) is not None:
-            return False  # Keine lokale Aktion aus dem Lagerpilot.
+            from wws.server_site_details_binding import save
+            return save(self)
         if not self._loc_erlaubt("wws.ort_neu" if self._loc_neu else "wws.ort_details"):
             return False
         sel = self.t_locs.selectedItems()
@@ -1330,7 +1362,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
     def _umlagerung_dialog(self):
         """Umlagerung als eigenes Fenster (statt Untertab)."""
         if getattr(self, "_server_inventory_source", None) is not None:
-            return False  # Keine lokale Aktion aus dem Lagerpilot.
+            from wws.server_transfer_binding import open_dialog
+            return open_dialog(self)
         dlg = UmlagerungDialog(self)
         dlg.exec()
         self.refresh()
@@ -1406,7 +1439,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
 
     def _inventur_dialog(self):
         if getattr(self, "_server_inventory_source", None) is not None:
-            return False  # Keine lokale Aktion aus dem Lagerpilot.
+            from wws.server_count_preview_binding import open_dialog
+            return open_dialog(self)
         from ww_ribbon_dialoge import InventurDialog
         InventurDialog(self).exec()
         self.refresh()
@@ -1428,7 +1462,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
 
     def _bestellung_dialog(self):
         if getattr(self, "_server_inventory_source", None) is not None:
-            return False  # Keine lokale Aktion aus dem Lagerpilot.
+            from wws.server_purchase_binding import open_dialog
+            return open_dialog(self)
         from ww_ribbon_dialoge import BestellungDialog
         BestellungDialog(self).exec()
         self.refresh()
@@ -1436,7 +1471,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
 
     def _bestell_uebersicht_dialog(self):
         if getattr(self, "_server_inventory_source", None) is not None:
-            return False  # Keine lokale Aktion aus dem Lagerpilot.
+            from wws.server_purchase_binding import open_dialog
+            return open_dialog(self,overview=True)
         from ww_ribbon_dialoge import BestelluebersichtDialog
         BestelluebersichtDialog(self).exec()
         self.refresh()
@@ -1935,6 +1971,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self.b_rep_loeschen.setEnabled(False)
         self.b_rep_loeschen.clicked.connect(self._rep_loeschen)
         row.addWidget(self.b_rep_loeschen)
+        if self._server_reports_source is not None:
+            self.b_rep_retry=QPushButton("Erneut senden");self.b_rep_retry.hide();self.b_rep_retry.clicked.connect(lambda:self._server_custom_reports.retry());row.addWidget(self.b_rep_retry)
         v.addLayout(row)
         kpi_row = _kpi_row([
             ("Lagerwert (EK)", "", "#217346"),
@@ -1968,6 +2006,8 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
                 button.setEnabled(False);button.hide()
             self._reports_timer=QTimer(self);self._reports_timer.setSingleShot(True)
             self._reports_timer.setInterval(300);self._reports_timer.timeout.connect(self._request_server_reports)
+            from wws.server_custom_reports_binding import Binding
+            self._server_custom_reports=Binding(self)
             self._reports_unavailable("Zentrale Berichte noch nicht geladen")
 
     def set_server_reports_source(self,source):
@@ -1979,22 +2019,43 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         if source is None:return
         if reset_scope:source.clear()
         self._reports_timer.stop()
+        self._server_custom_reports.clear()
         self.rep_periode.blockSignals(True);self.rep_periode.setCurrentIndex(0);self.rep_periode.blockSignals(False)
         source.set_period('all')
         self._reports_unavailable("Zentrale Berichte noch nicht geladen" if source.authorized else "Nicht freigegeben")
 
     def _reports_unavailable(self,text):
         for card in self.kpi:card.set_value('—');card.setToolTip(text)
+        self.kpi[0].lbl.setText("Lagerwert (EK)")
         self.kpi[1].lbl.setText("Unterbestände")
         for panel in (self.t_low,self.t_wert,self.t_top):
             panel.findChild(QTreeWidget).clear();panel.setToolTip(text)
         self.t_low.setTitle("Unterbestände (lagerortübergreifend)")
         self.t_wert.setTitle("Lagerwert nach Lagerort")
 
+    def sync_server_count_actions(self):
+        if getattr(self,"_server_inventory_source",None) is None or not hasattr(self,"b_inventur_preview"):return
+        from wws.server_count_preview_binding import can_open
+        from services.server_inventory_count_preview import allowed
+        app=self.app;covers=getattr(app,"server_ribbon_covers",None)
+        visible=bool(getattr(app,"_shared_ui",False) and allowed(app.client,app.session))
+        self.b_inventur_preview.setVisible(visible and not (callable(covers) and covers("Bestand","wws.inventur")))
+        self.b_inventur_preview.setEnabled(visible and can_open(self))
+
+    def sync_server_transfer_actions(self):
+        if getattr(self,"_server_inventory_source",None) is None or not hasattr(self,"b_umlag"):return
+        from wws.server_transfer_binding import can_open
+        from services.server_inventory_transfer import allowed
+        app=self.app;covers=getattr(app,"server_ribbon_covers",None)
+        visible=bool(getattr(app,"_shared_write_preview",False) and allowed(app.client,app.session))
+        self.b_umlag.setVisible(visible and not (callable(covers) and covers("Bestand","wws.transfer")))
+        self.b_umlag.setEnabled(visible and can_open(self))
+
     def sync_server_reports_actions(self):
         if getattr(self,"_server_reports_source",None) is None or not hasattr(self,"b_rep_refresh"):return
         covers=getattr(self.app,"server_ribbon_covers",None)
         self.b_rep_refresh.setVisible(not (callable(covers) and covers("WWS-Reports","wws.reports_refresh")))
+        self._server_custom_reports.sync()
 
     def _request_server_reports(self):
         if self._server_reports_source is not None and self._server_reports_source.authorized:
@@ -2006,6 +2067,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         source=self._server_reports_source
         if source is None or not source.authorized:return
         source.set_period(PERIODS[self.rep_periode.currentText()])
+        source.invalidate()
         self._reports_unavailable("Serverberichte werden geladen …")
         self._reports_timer.start()
 
@@ -2016,6 +2078,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         source=self._server_reports_source
         if not source or not source.authorized or not source.loaded:return
         snapshot=source.snapshot()
+        self._server_custom_reports.refresh()
         fmt_count=lambda value:format(value,',d').replace(',','.')
         def fmt_qty(q):
             text=format(q,'f')
@@ -2025,10 +2088,19 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         complete=snapshot['tracked_count']==snapshot['product_count']
         low_value=fmt_count(snapshot['low_count']) if snapshot['tracked_count'] or not snapshot['product_count'] else '—'
         self.kpi[1].lbl.setText("Unterbestände" if complete else "Unterbestände (erfasst)")
-        vals=['—',low_value,fmt_count(snapshot['movement_count']),'—','—','—']
+        valuation=snapshot.get('valuation')
+        def fmt_eur(amount):
+            return '—' if amount is None else format(Decimal(amount),',.2f').replace(',','_').replace('.',',').replace('_','.')+' EUR'
+        self.kpi[0].lbl.setText("Lagerwert aktuell (EK)" if complete else "Lagerwert aktuell (erfasst)")
+        vals=[fmt_eur(valuation['amount']) if valuation else '—',low_value,fmt_count(snapshot['movement_count']),'—','—','—']
         for card,value in zip(self.kpi,vals):card.set_value(value);card.setToolTip(missing if value=='—' else '')
         self.kpi[1].setToolTip(f"Aktueller physischer Bestand über alle Lagerorte; {snapshot['tracked_count']} von {snapshot['product_count']} Artikeln haben explizite Lagerbestände. Fehlende Bestände sind keine Nullwerte.")
         self.kpi[2].setToolTip("Exakte Zahl gespeicherter Ledger-Einträge im ausgewählten Zeitraum (auch Reservierung/Transfer).")
+        if valuation:
+            basis=f"Aktueller EK der Artikel x physisch erfasster Bestand, unabhängig vom Berichtszeitraum; {valuation['recorded']} von {snapshot['product_count']} Artikeln erfasst. Kein historischer oder buchhalterischer Wert."
+            if valuation['missing']:basis+=f" {valuation['missing']} Artikel mit positivem Bestand ohne gültigen EK; keine unvollständige Summe."
+            elif not valuation['recorded']:basis+=" Keine erfassten Bestände."
+            self.kpi[0].setToolTip(basis)
         tree=self.t_low.findChild(QTreeWidget);tree.setSortingEnabled(False);tree.clear()
         for r in snapshot['low']:
             qty=Decimal(r['on_hand']);node=QTreeWidgetItem([r['name'],fmt_qty(qty)])
@@ -2040,10 +2112,18 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self.t_low.setToolTip(f"{len(snapshot['low'])} von {snapshot['low_count']} tatsächlichen Unterbeständen"+(' · Anzeige begrenzt auf 500' if snapshot['low_count']>500 else ''))
         self.t_low.setTitle("Unterbestände (lagerortübergreifend)"+(' · erste 500 Treffer' if snapshot['low_count']>500 else ''))
         tree=self.t_wert.findChild(QTreeWidget);tree.clear()
+        price_rows={r['id']:r for r in valuation['sites']} if valuation else {}
         for r in snapshot['sites']:
-            node=QTreeWidgetItem([r['name'],'—']);node.setData(0,Qt.UserRole,r['id']);node.setToolTip(1,missing);tree.addTopLevelItem(node)
-        self.t_wert.setToolTip(missing+f" {len(snapshot['sites'])} von {snapshot['site_count']} Lagerorten angezeigt.")
-        self.t_wert.setTitle("Lagerwert nach Lagerort"+(' · Anzeige begrenzt' if snapshot['site_count']>500 else ''))
+            v=price_rows.get(r['id'])
+            node=QTreeWidgetItem([r['name'],fmt_eur(v['amount']) if v else '—']);node.setData(0,Qt.UserRole,r['id'])
+            tip=missing
+            if v:
+                tip=f"Aktueller EK x physischer Bestand; {v['recorded']} erfasste Artikel. Kein historischer Wert."
+                if v['missing']:tip+=f" {v['missing']} Artikel ohne gültigen EK."
+                elif not v['recorded']:tip+=" Keine erfassten Bestände."
+            node.setToolTip(1,tip);tree.addTopLevelItem(node)
+        self.t_wert.setToolTip((basis if valuation else missing)+f" {len(snapshot['sites'])} von {snapshot['site_count']} Lagerorten angezeigt.")
+        self.t_wert.setTitle("Lagerwert nach Lagerort (aktuell)"+(' · Anzeige begrenzt' if snapshot['site_count']>500 else ''))
         tree=self.t_top.findChild(QTreeWidget);tree.setSortingEnabled(False);tree.clear()
         class MovementItem(QTreeWidgetItem):
             def __lt__(self,other):
@@ -2052,7 +2132,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
                 return super().__lt__(other)
         from datetime import datetime
         for r in snapshot['latest']:
-            q=Decimal(r['quantity']);q=-q if r['action'] in ('issue','release','transfer_out') else q
+            q=Decimal(r['quantity']);q=-q if r['action'] in ('issue','release','transfer_out','count_out') else q
             node=MovementItem([r['local_time'],ACTIONS[r['action']],r['name'],('+' if q>0 else '')+fmt_qty(q)])
             node.setData(0,Qt.UserRole,datetime.fromisoformat(r['occurred_at']).timestamp())
             node.setData(0,Qt.UserRole+1,(r['operation_id'],r['entry_no']));node.setData(3,Qt.UserRole,float(q))
@@ -2107,7 +2187,9 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
     # ------------------------------------------------------- Custom Reports
     def _rep_buttons_aktualisieren(self):
         """Bearbeiten/Löschen/Anzeigen nur bei gewähltem Report aktiv."""
-        if getattr(self,"_server_reports_source",None) is not None:return
+        if getattr(self,"_server_reports_source",None) is not None:
+            if hasattr(self,"_server_custom_reports"):self._server_custom_reports.sync()
+            return
         hat = self.rep_combo.currentIndex() >= 0 \
             and self.rep_combo.currentData() is not None
         for b in (self.b_rep_ausfuehren, self.b_rep_edit,
@@ -2150,7 +2232,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
                      if r.get("id") == rid), None)
 
     def _rep_ausfuehren(self):
-        if getattr(self,"_server_inventory_source",None) is not None:return
+        if getattr(self,"_server_inventory_source",None) is not None:return self._server_custom_reports.execute()
         d = self._rep_gewaehlt()
         if not d:
             return
@@ -2158,7 +2240,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         dlg.show()          # nicht-modal: Ergebnis bleibt beim Blättern
 
     def _rep_neu(self):
-        if getattr(self,"_server_inventory_source",None) is not None:return
+        if getattr(self,"_server_inventory_source",None) is not None:return self._server_custom_reports.edit()
         dlg = ReportDialog(self)
         if dlg.exec() != QDialog.Accepted or not dlg.result_def:
             return
@@ -2170,7 +2252,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
             f"Report '{dlg.result_def['name']}' gespeichert.", 3000)
 
     def _rep_bearbeiten(self):
-        if getattr(self,"_server_inventory_source",None) is not None:return
+        if getattr(self,"_server_inventory_source",None) is not None:return self._server_custom_reports.edit(True)
         d = self._rep_gewaehlt()
         if not d:
             return
@@ -2184,7 +2266,7 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self._rep_combo_fuellen(d.get("id"))
 
     def _rep_loeschen(self):
-        if getattr(self,"_server_inventory_source",None) is not None:return
+        if getattr(self,"_server_inventory_source",None) is not None:return self._server_custom_reports.delete()
         d = self._rep_gewaehlt()
         if not d:
             return
@@ -2323,6 +2405,12 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         self.b_reset.setProperty("class", "ghost")
         self.b_reset.clicked.connect(self._journal_filter_reset)
         frow.addWidget(self.b_reset)
+        if self._server_journal_source is not None:
+            from wws.server_count_preview_binding import open_history
+            self.b_count_history=QPushButton("Inventurbelege");self.b_count_history.setEnabled(False)
+            self.b_count_history.setProperty("class","ghost")
+            self.b_count_history.clicked.connect(lambda:open_history(self))
+            frow.addWidget(self.b_count_history)
         frow.addStretch()
         v.addLayout(frow)
 
@@ -2387,6 +2475,12 @@ class WarenwirtschaftTab(BestandsMassenaktionen, QWidget):
         if getattr(self,"_server_journal_source",None) is None or not hasattr(self,"b_reset"):return
         covers=getattr(self.app,"server_ribbon_covers",None)
         self.b_reset.setVisible(not (callable(covers) and covers("Lagerjournal","wws.journal_filter")))
+        if hasattr(self,"b_count_history"):
+            from services.server_inventory_count_preview import history_allowed
+            enabled=self._server_journal_source.authorized and history_allowed(self.app.client,self.app.session)
+            self.b_count_history.setEnabled(bool(enabled))
+            self.b_count_history.setToolTip("Historische Inventurbelege (nur lesbar)" if enabled else "Inventurbelegarchiv in diesem Serverstand nicht freigegeben; Journalbewegungen bleiben sichtbar.")
+
 
     def render_server_journal(self):
         self.sync_server_journal_actions()

@@ -3,9 +3,9 @@
 Die zentrale Arbeitsumgebung für digitale Geschäftsprozesse.
 
 <!-- felxisuite:version:start -->
-![Version 0.3.3](https://img.shields.io/badge/FelxiSuite_Lite-0.3.3-green)
+![Version 0.3.4](https://img.shields.io/badge/FelxiSuite_Lite-0.3.4-green)
 
-**Version:** 0.3.3 · Stabile Version
+**Version:** 0.3.4 · Stabile Version
 <!-- felxisuite:version:end -->
 
 ## Funktionsbereiche

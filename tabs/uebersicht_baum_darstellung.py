@@ -11,13 +11,18 @@ from core.doktypen import ist_intern
 from core.firmen_snapshot import beleg_unternehmen
 from core.beleg_regeln import ist_eingang, anzeigebetrag
 from pos.beleg_uebersicht import uhrzeit_of
+from ui.belegbaum_auswahl import mahnungsidentitaet
 
 STATUS_LABELS = {"bezahlt": "Bezahlt", "teilweise": "Teilweise bezahlt",
                  "zu bezahlen": "Zu bezahlen", "ausstehend": "Ausstehend", "storniert": "Storniert",
-                 "entwurf": "ENTWURF", "abgebrochen": "Abgebrochen"}
+                 "entwurf": "ENTWURF", "abgebrochen": "Abgebrochen",
+                 "rueckzahlung_offen": "Rückzahlung offen", "rueckzahlung_teilweise": "Teilweise rückgezahlt",
+                 "rueckgezahlt": "Rückgezahlt", "rueckzahlung_pruefen": "Rückzahlung prüfen"}
 STATUS_COLORS = {"bezahlt": "#4caf7d", "teilweise": "#d9a441",
                  "zu bezahlen": "#d9a441", "ausstehend": "#e05c5c", "storniert": "#8a8a8a",
-                 "entwurf": "#6f9fd8", "abgebrochen": "#e05c5c"}
+                 "entwurf": "#6f9fd8", "abgebrochen": "#e05c5c",
+                 "rueckzahlung_offen": "#d9a441", "rueckzahlung_teilweise": "#d9a441",
+                 "rueckgezahlt": "#4caf7d", "rueckzahlung_pruefen": "#e05c5c"}
 
 # Angebots-Lebenszyklus (unabhängig vom Beleg-Status): offen = noch
 # nicht angenommen/abgelehnt; angenommen = Bestellung existiert
@@ -55,15 +60,20 @@ class UebersichtBaumDarstellung:
     def _make_node(self, rec):
         empf = rec.get("empfaenger") or {}
         rest = rec["gesamtbetrag"] - rec["bezahlter_betrag"]
+        status_anzeige = rec["status"]
+        faellig_anzeige = rec.get("faellig")
+        stand = getattr(self, "_rueckzahlung_anzeige", {}).get(rec.get("id"))
+        if stand is not None:
+            status_anzeige, offen, _, faellig_anzeige = stand
+            rest = -float(offen) if offen else 0.0
         zuordnung = self._beleg_profil(rec)
         firma = zuordnung or beleg_unternehmen(rec) or "-"
         if rec.get("unternehmen_profil") and not zuordnung:
             firma = f"{firma} (Profil fehlt)"
         tage_text, overdue = "-", False
-        if rec.get("faellig") and rec["status"] not in ("bezahlt",
-                                                        "storniert"):
+        if faellig_anzeige and status_anzeige not in ("bezahlt", "storniert", "rueckgezahlt"):
             try:
-                d = datetime.strptime(rec["faellig"], "%d.%m.%Y").date()
+                d = datetime.strptime(faellig_anzeige, "%d.%m.%Y").date()
                 delta = (d - datetime.now().date()).days
                 tage_text = (f"Noch {delta} Tage" if delta > 0 else
                              "Heute fällig!" if delta == 0 else
@@ -79,6 +89,11 @@ class UebersichtBaumDarstellung:
             info = f"Storno zu {rec['storno_fuer']}" \
                 + (f" – {info}" if info else "")
         typ_text = rec.get("typ", "")
+        kreditor = typ_text in ("Rechnung","Eingangsrechnung") and ist_eingang(rec)
+        if kreditor:
+            typ_text="Rückzahlung" if rec.get("rueckzahlung_fuer_id") else "Eingangsrechnung"
+            original=str(rec.get("originalbelegnummer") or "").strip()
+            if original:info += (" · " if info else "")+"Original: "+original
         if rec.get("typ") == "Bestellung":
             typ_text = rec.get("auftragsart", "Bestellung")
         # Interne Belege deutlich markieren – ausgenommen Bestellungen
@@ -102,10 +117,10 @@ class UebersichtBaumDarstellung:
         node = self._belegbaum_item(
             [rec.get("rechnungsnummer", ""), typ_text, info,
              firma, rec.get("datum", ""), uhrzeit_of(rec),
-             rec.get("faellig") or "-",
+             faellig_anzeige or "-",
              f"{anzeigebetrag(rec, rec['gesamtbetrag']):.2f} EUR",
              f"{anzeigebetrag(rec, rec['bezahlter_betrag']):.2f} EUR", f"{anzeigebetrag(rec, rest):.2f} EUR",
-             STATUS_LABELS.get(rec["status"], rec["status"]), tage_text], sortable=True)
+             STATUS_LABELS.get(status_anzeige, status_anzeige), tage_text], sortable=True)
         node.setData(0, Qt.UserRole, rec["id"])
         # Erstes Auftreten gewinnt wie bei der bisherigen Tiefensuche.
         if rec.get('id') is not None:
@@ -125,7 +140,10 @@ class UebersichtBaumDarstellung:
         for c in (7, 8, 9):
             node.setTextAlignment(c, Qt.AlignRight | Qt.AlignVCenter)
         node.setForeground(10, QColor(
-            STATUS_COLORS.get(rec["status"], "#d4d4d4")))
+            STATUS_COLORS.get(status_anzeige, "#d4d4d4")))
+        if kreditor:
+            node.setForeground(1,QColor("#d9a441"));f=node.font(1);f.setBold(True);node.setFont(1,f)
+            node.setData(1,Qt.ToolTipRole,"Rückzahlung (Verbindlichkeit)" if rec.get("rueckzahlung_fuer_id") else "Kreditoren · Eingangsrechnung (Verbindlichkeit)")
         if _ang_status:
             # Angebots-Lebenszyklus farblich hervorheben (Typ-Spalte)
             node.setForeground(1, QColor(ANGEBOTS_FARBEN[_ang_status]))
@@ -147,7 +165,7 @@ class UebersichtBaumDarstellung:
             node.setForeground(1, QColor("#6f9fd8"))
         for m in rec.get("mahnungen", []):
             child = self._belegbaum_item(
-                [f"M-{m['stufe']}{rec.get('rechnungsnummer', '')}",
+                [m.get("nummer") or f"M-{m['stufe']}{rec.get('rechnungsnummer', '')}",
                  f"{m['stufe']}. Mahnung" + (" (empfangen)" if ist_eingang(rec) else ""), "inkl. Mahngebühr", firma,
                  m["datum"], "", m["faellig"],
                  f"{anzeigebetrag(rec, m['gebuehr']):+.2f} EUR", "", "",
@@ -155,6 +173,7 @@ class UebersichtBaumDarstellung:
                  else "Ausstehend", "Frist bis " + m["faellig"]])
             child.setData(0, Qt.UserRole, rec["id"])
             child.setData(0, Qt.UserRole + 1, m["stufe"])
+            child.setData(0, Qt.UserRole + 25, mahnungsidentitaet(m))
             for c in range(12):
                 child.setForeground(c, QColor("#8a8a8a"))
             node.addChild(child)

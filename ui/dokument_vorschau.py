@@ -43,7 +43,7 @@ class DokumentVorschauMixin:
             self._update_bon_preview()
             return
         from services.pdf_service import _engine
-        engine_record = {"typ": self.typ}
+        engine_record = {"typ": self.typ, "beleg_richtung":"eingang" if self._rechnung_ist_eingang() else "ausgang"}
         if self.typ == "Bestellung" and getattr(self, "auftragsart", None) is not None:
             engine_record["auftragsart"] = self.auftragsart.currentText()
         if _engine(engine_record) == "reportlab":

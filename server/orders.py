@@ -101,6 +101,7 @@ class OrderDraftData(_StrictDTO):
     note: str
     totals: OrderTotals
     status: Literal["draft"]
+    issuer: str = None
 
 
 class OrderDraftRecord(_StrictDTO):
@@ -236,39 +237,9 @@ def _strmoney(n):
 
 
 def _calculate(lines):
-    # Local price semantics: vk_preis is GROSS. Group totals are reconciled to
-    # once-rounded order gross; VAT is derived and HALF_UP rounded by tax group.
-    by_rate=defaultdict(list)
-    for i,line in enumerate(lines):
-        by_rate[line["tax"]].append(i)
-    total_raw=sum((line["raw"] for line in lines),Decimal(0))
-    if total_raw>_MAX_TOTAL:
-        raise _bad("Draft total outside pilot limit")
-    total_gross=_cent(total_raw)
-    buckets={rate:sum((lines[i]["raw"] for i in ids),Decimal(0)) for rate,ids in by_rate.items()}
-    rounded={rate:_cent(gross) for rate,gross in buckets.items()}
-    rest=total_gross-sum(rounded.values(),Decimal(0))
-    if rest:
-        priority=sorted(buckets,key=lambda rate:(buckets[rate]-rounded[rate],rate),reverse=rest>0)
-        for rate in priority[:int(abs(rest)/_CENT)]:
-            rounded[rate]+=_CENT.copy_sign(rest)
-    total_tax=Decimal("0.00")
-    tax_groups=[]
-    for rate in sorted(by_rate,reverse=True):
-        ids=by_rate[rate]
-        gross=rounded[rate]
-        tax=_cent(gross*rate/(100+rate))
-        gross_parts=_allocate([lines[i]["raw"] for i in ids],gross)
-        # Distribute group VAT in proportion to already allocated gross cents,
-        # ensuring every line net>=0, including zero-rounded micro-lines.
-        tax_parts=_allocate([part*tax/gross for part in gross_parts],tax) if gross else [Decimal("0.00") for _ in ids]
-        for i,gg,tt in zip(ids,gross_parts,tax_parts):
-            lines[i]["dto"].update(gross=_strmoney(gg),vat=_strmoney(tt),net=_strmoney(gg-tt))
-        total_tax+=tax
-        tax_groups.append({"tax_rate":format(rate.normalize(),"f"),"gross":_strmoney(gross),
-                           "vat":_strmoney(tax),"net":_strmoney(gross-tax)})
-    return {"currency":"EUR","gross":_strmoney(total_gross),"vat":_strmoney(total_tax),
-            "net":_strmoney(total_gross-total_tax),"tax_groups":tax_groups}
+    from server.followup_details import calculate_order_amounts
+    try:return calculate_order_amounts(lines)
+    except ValueError as exc:raise _bad(str(exc)) from None
 
 
 def _snapshot(conn,ctx,data):
@@ -330,6 +301,8 @@ def _mutate(request,ctx,ident,data,key,revision):
             if create and UUID(ident).version!=4:raise HTTPException(422,"New order draft requires UUIDv4")
             if create and current:
                 raise HTTPException(409,"Draft already exists")
+            if create and request.app.state.db.config.followup_draft_pilot and conn.execute("SELECT 1 FROM invoice_drafts WHERE tenant_id=%s AND company_id=%s AND id=%s",(*_scope(ctx),ident)).fetchone():
+                raise HTTPException(409,"Document identity already exists")
             if not create:
                 if not current:
                     raise HTTPException(404,"Draft not found")
@@ -338,6 +311,11 @@ def _mutate(request,ctx,ident,data,key,revision):
                 if current["revision"]!=revision:
                     raise HTTPException(412,"Draft revision changed")
             snapshot=_snapshot(conn,ctx,data)
+            from server.document_issuer import capture,preserve
+            if create:
+                snapshot["issuer"]=capture(conn,ctx)
+            else:
+                preserve(current["data"],snapshot)
             if create:
                 row=conn.execute("""INSERT INTO order_drafts(tenant_id,company_id,id,customer_id,revision,data)
                    VALUES(%s,%s,%s,%s,1,%s) RETURNING id,revision,data""",
@@ -366,9 +344,15 @@ def events(request:Request,after:int=Query(0,ge=0,le=9223372036854775807),
            limit:int=Query(100,ge=1,le=250),ctx:AuthContext=Depends(require_context)):
     with request.app.state.db.connection() as conn:
         _authorize(conn,ctx,request,permission_prefix="order_draft")
-        rows=conn.execute("""SELECT cursor,COALESCE(followup_id,record_id) AS record_id,revision,action,occurred_at FROM order_draft_events
-            WHERE tenant_id=%s AND company_id=%s AND cursor>%s AND (%s OR action<>'followup') ORDER BY cursor LIMIT %s""",
-            (*_scope(ctx),after,request.app.state.db.config.followup_draft_pilot,limit+1)).fetchall()
+        pilot=request.app.state.db.config.followup_draft_pilot
+        sql="""SELECT cursor,COALESCE(followup_id,record_id) AS record_id,revision,action,occurred_at FROM order_draft_events
+            WHERE tenant_id=%s AND company_id=%s AND cursor>%s AND (%s OR action<>'followup')"""
+        args=(*_scope(ctx),after,pilot)
+        if pilot and ctx.permits("company_profile.read") and ctx.permits("confirmed_order.read"):
+            _authorize(conn,ctx,request,permission_prefix="company_profile");_authorize(conn,ctx,request,permission_prefix="confirmed_order")
+            sql+=" UNION ALL SELECT cursor,record_id,revision,action,occurred_at FROM invoice_draft_events WHERE tenant_id=%s AND company_id=%s AND cursor>%s"
+            args+=(*_scope(ctx),after)
+        rows=conn.execute(sql+" ORDER BY cursor LIMIT %s",(*args,limit+1)).fetchall()
         items=[{"cursor":r["cursor"],"resource":"order-drafts","id":str(r["record_id"]),
                 "revision":r["revision"],"action":r["action"],"occurred_at":r["occurred_at"].isoformat()} for r in rows[:limit]]
         return {"items":items,"next_cursor":items[-1]["cursor"] if items else after,"has_more":len(rows)>limit}
@@ -405,7 +389,7 @@ def get_draft(ident:UUID,request:Request,ctx:AuthContext=Depends(require_context
             description="Read-only nonbinding preview of exact current draft and configured company revisions. Never issues a document.")
 def preview_draft(ident:UUID,request:Request,company_revision:int=Query(...,ge=1,le=9223372036854775807),
                   if_match:str|None=Header(None),ctx:AuthContext=Depends(require_context)):
-    from server.company_profiles import CompanyData
+    from server.company_profiles import document_company_data
     from server.draft_preview import render_draft_preview,PreviewUnavailable
     revision = _etag(if_match)
     with request.app.state.db.connection() as conn:
@@ -424,7 +408,7 @@ def preview_draft(ident:UUID,request:Request,company_revision:int=Query(...,ge=1
         if not row["company_revision"]:raise HTTPException(409,"Company profile not configured")
         if row["company_revision"]!=company_revision:raise HTTPException(412,"Company profile revision changed")
         try:
-            profile=CompanyData.model_validate(row["profile_data"]).model_dump()
+            profile=document_company_data(row["profile_data"])
             if not profile["adresse_zeilen"]:raise ValueError("Missing address")
         except (ValueError,TypeError):raise HTTPException(409,"Valid company name and address required") from None
         try:
@@ -436,7 +420,8 @@ def preview_draft(ident:UUID,request:Request,company_revision:int=Query(...,ge=1
             # Never render an old price/customer address as current; verify
             # every master revision through the same authoritative calculator.
             _,raw=_command({"data":raw},False)
-            if _snapshot(conn,ctx,raw)!=saved:raise HTTPException(409,"Saved draft no longer matches master data")
+            from server.document_issuer import preserve
+            if preserve(saved,_snapshot(conn,ctx,raw))!=saved:raise HTTPException(409,"Saved draft no longer matches master data")
         except (KeyError,TypeError,ValueError):raise HTTPException(409,"Invalid stored draft snapshot") from None
     # Release the DB transaction before expensive, bounded ReportLab rendering.
     try:pdf=render_draft_preview(profile,saved,revision,company_revision)

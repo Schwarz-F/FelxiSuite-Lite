@@ -1,16 +1,56 @@
 """Native server INBOX read-only client, strict scope and cache identity."""
 from datetime import datetime
+from base64 import b64decode
+from hashlib import sha256
+import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from services.server_client import ServerError
 from services.server_sender_accounts import valid_id
 
 UINT=2**32-1
+MAX_ATTACHMENT=2*1024*1024
 
 
 def allowed(client,session):
     return bool(session and not session.expired and session.company_id and session.tenant_id
         and session.allowed("company-profile","read") and "central_mail_inbox" in client.features
         and ("*" in session.permissions or "mail_inbox.read" in session.permissions))
+
+
+def folders_allowed(client,session):
+    return allowed(client,session) and "central_mail_folders" in client.features
+
+
+def _folder_text(value):
+    return type(value) is str and all(c!="\ufffd" and unicodedata.category(c) not in ("Cc","Cf","Cs","Zl","Zp") for c in value)
+
+
+def _folder_rows(items):
+    attrs_allowed=set(r"\Noselect \NonExistent \Noinferiors \HasChildren \HasNoChildren \Marked \Unmarked \Subscribed \Remote \All \Archive \Drafts \Flagged \Junk \Sent \Trash \Important".split())
+    if type(items) is not list or len(items)>200:raise ValueError
+    seen=set()
+    for row in items:
+        if type(row) is not dict or set(row)!={"name","delimiter","selectable","attributes"}:raise ValueError
+        name=row["name"];delim=row["delimiter"];attrs=row["attributes"]
+        if not _folder_text(name) or not name.strip() or len(name.encode('utf-8'))>512 or name in seen or name.isascii() and name.lower()=="inbox" and name!="INBOX":raise ValueError
+        if delim is not None and (not _folder_text(delim) or len(delim)!=1):raise ValueError
+        if type(attrs) is not list or any(type(a) is not str or a not in attrs_allowed for a in attrs) or attrs!=sorted(set(attrs)):raise ValueError
+        if {r"\HasChildren",r"\HasNoChildren"}<=set(attrs) or {r"\Marked",r"\Unmarked"}<=set(attrs):raise ValueError
+        if type(row["selectable"]) is not bool or row["selectable"]!=(not bool({r"\Noselect",r"\NonExistent",r"\Remote"}&set(attrs))):raise ValueError
+        seen.add(name)
+    return items
+
+
+def attachment_allowed(client,session):
+    return allowed(client,session) and "central_mail_inbox_attachments" in client.features
+
+
+def _attachment_ref(ref,index):
+    return (type(ref) is dict and set(ref)=={"index","name","size","sha256","message_sha256"}
+            and type(ref["index"]) is int and ref["index"]==index and 0<=index<30
+            and _text(ref["name"],240) and type(ref["size"]) is int and 0<=ref["size"]<=MAX_ATTACHMENT
+            and all(type(ref[k]) is str and re.fullmatch(r"[0-9a-f]{64}",ref[k]) for k in ("sha256","message_sha256")))
 
 
 def seen_allowed(client,session,account):
@@ -123,16 +163,100 @@ class ServerInbox:
     def message(self,account,validity,uid):
         path=self._path(account)
         if not _uint(validity) or not _uint(uid):raise ServerError("Ungültige Nachrichtenreferenz.")
-        raw=self.client._request("GET",path+"/message/"+str(uid),session=self.session,params={"revision":account["revision"],"validity":validity},timeout_seconds=45.0)
+        want_refs=attachment_allowed(self.client,self.session)
+        params={"revision":account["revision"],"validity":validity}
+        if want_refs:params["include_attachment_refs"]=True
+        raw=self.client._request("GET",path+"/message/"+str(uid),session=self.session,params=params,timeout_seconds=45.0)
+        return self._checked_message(raw,account,validity,uid,want_refs)
+
+    def _checked_message(self,raw,account,validity,uid,want_refs):
         self._scope(raw,{"sender_id","revision","message"});self._identity(raw,account)
         row=raw["message"]
         try:
-            if (type(row) is not dict or set(row)!={"uid","validity","subject","from","to","date","body","attachments"}
+            if (type(row) is not dict or set(row)!={"uid","validity","subject","from","to","date","body","attachments"}|({"attachment_refs"} if want_refs else set())
                 or row["uid"]!=uid or row["validity"]!=validity or not _uint(row["uid"]) or not _uint(row["validity"])
                 or not _date(row["date"]) or any(not _text(row[k],limit) for k,limit in (("subject",500),("from",500),("to",500),("body",100000)))
                 or type(row["attachments"]) is not list or len(row["attachments"])>30 or any(not _text(x,240) for x in row["attachments"])):raise ValueError
+            if want_refs:
+                refs=row["attachment_refs"]
+                if type(refs) is not list or len(refs)!=len(row["attachments"]) or any(ref is not None and (not _attachment_ref(ref,i) or ref["name"]!=row["attachments"][i]) for i,ref in enumerate(refs)):raise ValueError
         except (ValueError,TypeError,KeyError):raise ServerError("Posteingangs-Nachricht nicht eindeutig verifiziert.") from None
         return row
+
+    def _directory(self,raw):
+        try:
+            if (type(raw) is not dict or set(raw)!={"sender_id","revision","items","checked_at"} or not valid_id(raw["sender_id"]) or type(raw["revision"]) is not int or not 1<=raw["revision"]<2**63):raise ValueError
+            _folder_rows(raw["items"])
+            if raw["checked_at"] is None:
+                if raw["items"]:raise ValueError
+            elif not _date(raw["checked_at"]):raise ValueError
+            return raw
+        except (ValueError,TypeError,KeyError,UnicodeError):raise ServerError("Ordnerliste nicht eindeutig verifiziert.") from None
+
+    def directories(self):
+        if not folders_allowed(self.client,self.session):return []
+        raw=self.client._request("GET","/mail-inbox/folders/cached-all",session=self.session)
+        self._scope(raw,{"items"});items=raw["items"]
+        if type(items) is not list or len(items)>50:raise ServerError("Ordnerliste nicht eindeutig verifiziert.")
+        checked=[self._directory(x) for x in items]
+        if len({x["sender_id"] for x in checked})!=len(checked):raise ServerError("Ordnerliste nicht eindeutig verifiziert.")
+        return checked
+
+    def refresh_directory(self,account):
+        if not folders_allowed(self.client,self.session):raise ServerError("Ordnerabruf nicht freigegeben.",403)
+        path=self._path(account)
+        raw=self.client._request("POST",path+"/folders/refresh",session=self.session,payload={"revision":account["revision"]},timeout_seconds=45.0)
+        self._scope(raw,{"sender_id","revision","items","checked_at"});self._identity(raw,account)
+        return self._directory({k:v for k,v in raw.items() if k not in ("tenant_id","company_id","actor_id")})
+
+    def _folder(self,folder):
+        if not folders_allowed(self.client,self.session) or not _folder_text(folder) or not folder.strip() or len(folder.encode('utf-8'))>512 or folder.upper()=="INBOX":raise ServerError("Ordner nicht eindeutig freigegeben.")
+        return folder
+
+    @staticmethod
+    def _folder_result(raw,folder):
+        if type(raw) is not dict or raw.get("folder")!=folder:raise ServerError("Ordnerantwort nicht eindeutig.")
+        return {k:v for k,v in raw.items() if k!="folder"}
+
+    def folder_headers(self,account,folder,refresh=False):
+        path=self._path(account);folder=self._folder(folder)
+        args={"revision":account["revision"],"folder":folder}
+        raw=self.client._request("POST",path+"/folder/refresh",session=self.session,payload=args,timeout_seconds=45.0) if refresh else self.client._request("GET",path+"/folder/cached",session=self.session,params=args)
+        return self._headers(self._folder_result(raw,folder),account)
+
+    def folder_message(self,account,folder,validity,uid):
+        path=self._path(account);folder=self._folder(folder)
+        if not _uint(validity) or not _uint(uid):raise ServerError("Nachrichtenreferenz nicht eindeutig.")
+        want_refs=attachment_allowed(self.client,self.session)
+        params={"revision":account["revision"],"folder":folder,"validity":validity}
+        if want_refs:params["include_attachment_refs"]=True
+        raw=self.client._request("GET",path+"/folder/message/"+str(uid),session=self.session,params=params,timeout_seconds=45.0)
+        return self._checked_message(self._folder_result(raw,folder),account,validity,uid,want_refs)
+
+    def attachment(self,account,validity,uid,ref):
+        path=self._path(account)
+        if not attachment_allowed(self.client,self.session):raise ServerError("Anhangabruf nicht freigegeben.",403)
+        if not _uint(validity) or not _uint(uid) or type(ref) is not dict or not _attachment_ref(ref,ref.get("index",-1)):
+            raise ServerError("Anhangreferenz nicht eindeutig.")
+        raw=self.client._request("GET",path+"/message/"+str(uid)+"/attachment/"+str(ref["index"]),session=self.session,params={"revision":account["revision"],"validity":validity,"digest":ref["sha256"],"message_digest":ref["message_sha256"]},timeout_seconds=45.0)
+        return self._attachment_response(raw,account,validity,uid,ref)
+
+    def folder_attachment(self,account,folder,validity,uid,ref):
+        path=self._path(account);folder=self._folder(folder)
+        if not attachment_allowed(self.client,self.session):raise ServerError("Anhangabruf nicht freigegeben.",403)
+        if not _uint(validity) or not _uint(uid) or type(ref) is not dict or not _attachment_ref(ref,ref.get("index",-1)):
+            raise ServerError("Anhangreferenz nicht eindeutig.")
+        raw=self.client._request("GET",path+"/folder/message/"+str(uid)+"/attachment/"+str(ref["index"]),session=self.session,params={"revision":account["revision"],"folder":folder,"validity":validity,"digest":ref["sha256"],"message_digest":ref["message_sha256"]},timeout_seconds=45.0)
+        return self._attachment_response(self._folder_result(raw,folder),account,validity,uid,ref)
+
+    def _attachment_response(self,raw,account,validity,uid,ref):
+        self._scope(raw,{"sender_id","revision","uid","validity","attachment","content"});self._identity(raw,account)
+        try:
+            if not _uint(raw["uid"]) or not _uint(raw["validity"]) or (raw["uid"],raw["validity"])!=(uid,validity) or not _attachment_ref(raw["attachment"],ref["index"]) or raw["attachment"]!=ref or not _text(raw["content"],4*((MAX_ATTACHMENT+2)//3)):raise ValueError
+            data=b64decode(raw["content"],validate=True)
+            if len(data)!=ref["size"] or sha256(data).hexdigest()!=ref["sha256"]:raise ValueError
+        except (ValueError,TypeError,KeyError):raise ServerError("Anhanginhalt nicht eindeutig verifiziert.") from None
+        return data
 
     def mark_seen(self,account,validity,uid,seen):
         path=self._path(account)

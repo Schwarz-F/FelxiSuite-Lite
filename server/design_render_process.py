@@ -18,9 +18,26 @@ class RenderUnavailable(ValueError):pass
 def render_bound_preview(data,resolved):
     return _render_request({"data":data,"resolved":resolved})
 
+def render_bound_linked_invoice_preview(data,resolved):
+    return _render_request({"data":data,"resolved":resolved,"linked_invoice_draft":True})
+
+
+def render_bound_creditor_preview(data,resolved):
+    return _render_request({"data":data,"resolved":resolved,"creditor_draft":True})
+
+
+def render_bound_travel_preview(data,resolved):
+    return _render_request({"data":data,"resolved":resolved,"travel_draft":True})
+
+def render_bound_contract_preview(data,resolved):
+    return _render_request({"data":data,"resolved":resolved,"contract_draft":True})
+
 def render_bound_confirmation_candidate(data,resolved,number):
     """Internal candidate; no HTTP route exposes it."""
     return _render_request({"data":data,"resolved":resolved,"confirmation_number":number})
+
+def render_bound_invoice_archive_candidate(data,resolved,number):
+    return _render_request({"data":data,"resolved":resolved,"invoice_candidate_number":number})
 
 def _render_request(request):
     payload=json.dumps(request,ensure_ascii=False,allow_nan=False).encode("utf-8")

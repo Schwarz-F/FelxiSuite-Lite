@@ -10,13 +10,22 @@ from io import BytesIO
 import base64,json,math,re,unicodedata
 
 MAX_BYTES=512*1024
-STORY_TYPES=frozenset({"paragraph","spacer","table","page_break","image"})
+STORY_TYPES=frozenset({"paragraph","heading","signature_block","spacer","table","page_break","image"})
 DECORATION_TYPES=frozenset({"document_header","text","line","rect","image","page_number"})
 FONTS=frozenset({"Helvetica","Helvetica-Bold","Helvetica-Oblique","Helvetica-BoldOblique",
                  "Times-Roman","Times-Bold","Times-Italic","Times-BoldItalic",
                  "Courier","Courier-Bold","Courier-Oblique","Courier-BoldOblique"})
 NAME=re.compile(r"[A-Za-z_][A-Za-z0-9_ -]{0,79}\Z")
 TYPE_CODES={"confirmation":"Bestellbestätigung","delivery":"Lieferschein","service":"Leistungsnachweis","invoice":"Rechnung"}
+BASE_TYPE_CODES=dict(TYPE_CODES)
+CONTRACT_TYPE_CODES={"contract_service":"Dienstleistungsvertrag","contract_custom":"Eigener Vertrag"}
+TYPE_CODES.update(CONTRACT_TYPE_CODES)
+TRAVEL_TYPE_CODES={"travel_planning":"Reiseplanung"}
+TYPE_CODES.update(TRAVEL_TYPE_CODES)
+CREDITOR_TYPE_CODES={"creditor_invoice":"Rechnung (Eingang)"}
+TYPE_CODES.update(CREDITOR_TYPE_CODES)
+def type_codes(contract=False,travel=False,creditor=False):
+    return {**BASE_TYPE_CODES,**(CONTRACT_TYPE_CODES if contract else {}),**(TRAVEL_TYPE_CODES if travel else {}),**(CREDITOR_TYPE_CODES if creditor else {})}
 COLOR=re.compile(r"#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?\Z")
 LENGTH=re.compile(r"[0-9]{1,4}(?:[.,][0-9]{1,3})?(?:mm|cm|in|pt|px)?\Z")
 PAGE_COORD=re.compile(r"\{page_[wh]\}\s*[-+]\s*[0-9]{1,3}(?:[.]\d{1,2})?\s*(?:mm|cm|pt|px)\Z")
@@ -95,6 +104,8 @@ def _props(node,kind):
     common={"spaceBefore","spaceAfter"}
     keys={
       "paragraph":common|{"text","style","align","fontName","fontSize","leading","textColor","keepWithNext","outlineLevel"},
+      "heading":common|{"text","style","align","fontName","fontSize","leading","textColor","keepWithNext","level","toc","vertragAbschnitt","vertragUnterschrift"},
+      "signature_block":{"title","fieldCount","layout","label1","label2","label3","label4","style","cellStyle","fieldHeight","gap","showDate","dateLabel"},
       "spacer":{"height","width"},
       "page_break":set(),
       "table":common|{"data","cellStyle","colWidths","rowHeights","headerRow","headerColor","headerTextColor","borders","borderColor","borderWidth","altRow","altColor","repeatRows","hAlign","splitInRow","commands","sortwareRows","sortwareColumns"},
@@ -111,6 +122,18 @@ def _props(node,kind):
         elif k in ("sortwareImageId",):
             if v not in ("","firma.logo"):_bad("Nur ausdrücklich eingebettete Logos in zentralen Layouts.")
         elif k in ("text","company_text","recipient_text","details_text","sender_text","caption"):_markup(v)
+        elif k in ("title","label1","label2","label3","label4","dateLabel"):
+            _text(v,160)
+            if "{{" in v:_bad("Signature labels must be literal.")
+        elif k=="fieldCount":
+            if type(v) is not int or not 1<=v<=4:_bad()
+        elif k=="layout":
+            if v not in ("rows","columns"):_bad()
+        elif k=="fieldHeight":_number(v,15,85)
+        elif k=="gap":_number(v,0,36)
+        elif k=="level":
+            if type(v) is not int or not 0<=v<=5:_bad()
+        elif k in ("toc","vertragAbschnitt","vertragUnterschrift","showDate"):_bool(v)
         elif k in ("style","cellStyle"):
             if type(v) is not str or not NAME.fullmatch(v):_bad()
         elif k in ("font","fontName"):_font(v)
@@ -130,7 +153,13 @@ def _props(node,kind):
         elif k=="borders":
             if v not in ("all","horizontal","vertical","outer","none"):_bad()
         elif k=="commands":
-            if v!=[]:_bad("Freie Tabellenbefehle nicht im portablen Pilot.")
+            if type(v) is not list or len(v)>5:_bad()
+            for item in v:
+                _dict(item,{"command","start","end","values"})
+                if set(item)!={"command","start","end","values"} or item["start"]!=[0,0] or item["end"]!=[-1,-1] or any(type(i) is not int for i in item["start"]+item["end"]) or type(item["values"]) is not list or len(item["values"])!=1:_bad()
+                if item["command"]=="BACKGROUND":_color(item["values"][0])
+                elif item["command"] in ("LEFTPADDING","RIGHTPADDING","TOPPADDING","BOTTOMPADDING"):_number(item["values"][0],0,18)
+                else:_bad("Unsupported portable table command.")
         elif k=="mask":
             if v not in ("auto","",None):_bad()
         elif k=="dash":
@@ -155,6 +184,14 @@ def _props(node,kind):
 
 
 def validate_design(spec,kind):
+    if type(spec) is dict and "_sortware_creditor_invoice_template" in spec:
+        if kind!="template":_bad()
+        from server.creditor_design import validate_creditor_design
+        return validate_creditor_design(spec)
+    if type(spec) is dict and "_sortware_reiseplanung_template" in spec:
+        if kind!="template":_bad()
+        from server.travel_design import validate_travel_design
+        return validate_travel_design(spec)
     if kind not in ("template","output"):_bad()
     root=_dict(spec,{"version","name","meta","page","build","fonts","styles","decorations","story","output_format"})
     if root.get("version")!="1.0":_bad()
@@ -243,12 +280,26 @@ def starter(kind,name,code="confirmation"):
             "recipient_text":"{{kunde.name}}<br/>{{kunde.adresse}}","sender_text":"{{firma.name}} | {{firma.adresse}}",
             "sortwareImageId":"firma.logo","file":"","show_logo":True})]
     else:
+        if code in CREDITOR_TYPE_CODES:
+            from server.creditor_design import creditor_variant
+            return creditor_variant(starter("template",name,"invoice"))
+        if code in TRAVEL_TYPE_CODES:
+            from server.travel_design import baseline
+            native=baseline();native["name"]=name;native["meta"]["title"]=name
+            return validate_design(native,kind)
+        if code in CONTRACT_TYPE_CODES:
+            from integrations.reportlab_designer.vendor.vertrags_demo import modernes_layout
+            native=modernes_layout()
+            if code=="contract_custom":native["story"][0]["props"]["text"]="{{custom.vertrag.titel}}"
+            root.update(native)
+            return validate_design(root,kind)
         financial=code in ("confirmation","invoice")
         cols="name:Artikel;menge:Menge;einheit:Einheit"+(";preis_fmt:Einzelpreis;gesamt_fmt:Gesamt" if financial else "")
-        root["story"]=[node("title","paragraph",{"text":"{{beleg.titel}}","style":"Title"}),
+        if code=="invoice":cols="artikelnr:Nr;"+cols
+        root["story"]=[node("title","paragraph",{"text":"{{beleg.titel}}","style":"Normal","fontName":"Helvetica-Bold","fontSize":12,"leading":15,"spaceAfter":"2mm","textColor":"#222222"}),
                       node("number","paragraph",{"text":"{{beleg.nummer_label}}: {{beleg.nummer}}<br/>Datum: {{beleg.datum}}<br/>Issuer: {{beleg.bearbeiter}}","style":"Normal"}),
-                      node("positions","table",{"sortwareRows":"positionen","sortwareColumns":cols,"data":[["Artikel","Menge","Einheit"]],
-                           "headerRow":True,"headerColor":"#217346","headerTextColor":"#ffffff","repeatRows":1,"cellStyle":"Normal"}),
+                      node("positions","table",{"sortwareRows":"positionen","sortwareColumns":cols,"data":[[c.split(":",1)[1] for c in cols.split(";")]],
+                           "headerRow":True,"headerColor":"#ffffff","headerTextColor":"#222222","borders":"horizontal","borderColor":"#9a9a9a","borderWidth":0.45,"altRow":False,"repeatRows":1,"cellStyle":"Normal"}),
                       node("details","paragraph",{"text":"{{beleg.intro_text}}","style":"Normal"}),
                       node("footer","paragraph",{"text":"{{beleg.bemerkung}}","style":"Normal"})]
         if financial:root["story"].insert(3,node("total","paragraph",{"text":"Gesamt: {{beleg.gesamt}}","style":"Normal"}))

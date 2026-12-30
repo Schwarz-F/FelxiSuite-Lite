@@ -20,20 +20,24 @@ def _button(text,secondary=False):
 
 class ServerAttachmentsDialog(QDialog):
     """Only explicit attach/download, with generation-fenced server operations."""
-    def __init__(self,workspace,order_id,*,confirmed_revision=None,read_only=False):
+    def __init__(self,workspace,order_id,*,confirmed_revision=None,read_only=False,creditor_selection=None):
         super().__init__(workspace)
         self.workspace=workspace;self.client=workspace.client
         self.session=workspace.session;self.generation=workspace._generation
         self.order_id=order_id
+        self.creditor_original=creditor_selection is not None
+        if self.creditor_original:
+            from services.server_creditor_originals import CreditorOriginalsClient
+            self.client=CreditorOriginalsClient(self.client,self.session,creditor_selection)
         self.confirmed_revision=confirmed_revision;self.read_only=bool(read_only or confirmed_revision is not None)
         self.revision=None;self.items=[]
         self._busy=False;self._closing=False;self._pending=None
         self.changed=False;self.unconfirmed=False;self._needs_reload=False
-        self.setWindowTitle("Anlagen – interner Auftrag" if confirmed_revision is not None else "Anlagen – Auftragsentwurf")
+        self.setWindowTitle("Originalbelege - Eingangsrechnung" if self.creditor_original else "Anlagen – interner Auftrag" if confirmed_revision is not None else "Anlagen – Auftragsentwurf")
         layout=QVBoxLayout(self)
-        heading=QLabel("Anlagen zum internen Auftrag" if confirmed_revision is not None else "Anlagen zum Auftragsentwurf")
+        heading=QLabel("Originalbelege der Eingangsrechnung" if self.creditor_original else "Anlagen zum internen Auftrag" if confirmed_revision is not None else "Anlagen zum Auftragsentwurf")
         heading.setProperty("class","title");layout.addWidget(heading)
-        note=QLabel("Eingefrorene, unveränderliche Anlagen. Dateien können gespeichert, aber nicht hinzugefügt oder entfernt werden." if confirmed_revision is not None else "Anlagen können in dieser Sitzung nur gelesen und gespeichert werden." if self.read_only else "Dateien bis 4 MiB werden dem Entwurf zugeordnet. Keine Ausgabe in Rechnungen oder Dokumenten. Dateien werden nicht geöffnet, ausgeführt oder auf Schadsoftware geprüft.")
+        note=QLabel("Ausgewählte passive PDF-Originale bis 4 MiB. Nachweise bleiben an der gespeicherten Entwurfsrevision; keine Buchung, kein Öffnen, keine Übernahme in die Entwurfs-PDF." if self.creditor_original else "Eingefrorene, unveränderliche Anlagen. Dateien können gespeichert, aber nicht hinzugefügt oder entfernt werden." if confirmed_revision is not None else "Anlagen können in dieser Sitzung nur gelesen und gespeichert werden." if self.read_only else "Dateien bis 4 MiB werden dem Entwurf zugeordnet. Keine Ausgabe in Rechnungen oder Dokumenten. Dateien werden nicht geöffnet, ausgeführt oder auf Schadsoftware geprüft.")
         note.setWordWrap(True);layout.addWidget(note)
         self.revision_label=QLabel("Entwurfsrevision: –");layout.addWidget(self.revision_label)
         row=QHBoxLayout()
@@ -45,12 +49,13 @@ class ServerAttachmentsDialog(QDialog):
         self.attach.setVisible(not self.read_only)
         for button in (self.reload,self.attach,self.download):row.addWidget(button)
         row.addStretch();layout.addLayout(row)
-        self.table=QTableWidget(0,3);self.table.setHorizontalHeaderLabels(["Dateiname","Größe","Hinzugefügt"])
+        self.table=QTableWidget(0,4 if self.creditor_original else 3);self.table.setHorizontalHeaderLabels(["Dateiname","Größe","Hinzugefügt","Quellrevision"] if self.creditor_original else ["Dateiname","Größe","Hinzugefügt"])
         self.table.setSelectionMode(QTableWidget.SingleSelection);self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers);self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeToContents)
+        if self.creditor_original:self.table.horizontalHeader().setSectionResizeMode(3,QHeaderView.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._controls)
         layout.addWidget(self.table,1)
         self.status=QLabel("Anlagen werden geladen …");self.status.setWordWrap(True);self.status.setTextFormat(Qt.PlainText);layout.addWidget(self.status)
@@ -110,6 +115,7 @@ class ServerAttachmentsDialog(QDialog):
                 stamp=dt.strftime("%d.%m.%Y %H:%M")
             except ValueError:stamp="–"
             values=(meta["filename"],f'{meta["size"]:,}'.replace(",",".")+" Byte",stamp)
+            if self.creditor_original:values+=(str(meta["draft_revision"])+(" (historisch)" if meta["draft_revision"]!=self.revision else ""),)
             for col,value in enumerate(values):
                 item=QTableWidgetItem(value)
                 if col==0:item.setData(Qt.UserRole,meta["id"]);item.setToolTip(meta["filename"]+"\nSHA-256: "+meta["sha256"])
@@ -118,7 +124,7 @@ class ServerAttachmentsDialog(QDialog):
         if self._pending:
             original=self._pending[1]
             found=next((x for x in self.items if x["id"]==original.id and x["sha256"]==original.digest
-                        and x["size"]==original.size and x["filename"]==original.filename),None)
+                        and x["size"]==original.size and x["filename"]==original.filename and (not self.creditor_original or x["draft_revision"]==self._pending[0])),None)
             if found:
                 # Readback of exact UUID/hash is definitive evidence even if
                 # the original response was lost. No further POST necessary.
@@ -129,7 +135,7 @@ class ServerAttachmentsDialog(QDialog):
 
     def choose_upload(self):
         if self.read_only or not self.attach.isEnabled():return
-        path,_=QFileDialog.getOpenFileName(self,"Datei zum Entwurf hinzufügen","","Alle Dateien (*)")
+        path,_=QFileDialog.getOpenFileName(self,"PDF-Original auswählen" if self.creditor_original else "Datei zum Entwurf hinzufügen","","PDF-Dateien (*.pdf)" if self.creditor_original else "Alle Dateien (*)")
         if not path or not self._active() or self._busy:return
         revision=self.revision
         self.status.setText("Gewählte Datei wird geprüft …")
@@ -173,7 +179,7 @@ class ServerAttachmentsDialog(QDialog):
         meta=next((x for x in self.items if x["id"]==item.data(Qt.UserRole)),None)
         if meta is None:return
         path,_=QFileDialog.getSaveFileName(self,"Anlage unter … speichern",str(Path.home()/"Downloads"/meta["filename"]),
-                                          "Alle Dateien (*)",options=QFileDialog.DontConfirmOverwrite)
+                                          "PDF-Dateien (*.pdf)" if self.creditor_original else "Alle Dateien (*)",options=QFileDialog.DontConfirmOverwrite)
         if not path or not self._active() or self._busy:return
         try:expected=download_target(path)
         except ServerError as exc:self.status.setText(str(exc));return

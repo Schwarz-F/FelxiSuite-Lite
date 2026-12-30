@@ -93,7 +93,7 @@ class ReisezusatzleistungenPanel(QWidget):
             if field['key'].endswith('.art') and isinstance(widget, QComboBox):
                 # Preserve user-defined category names even when the configured
                 # category options are later changed in the document type editor.
-                widget.setEditable(True)
+                widget.setEditable(not getattr(self.editor,"_is_server_travel",False))
                 widget.currentTextChanged.connect(self.refresh_titles)
             elif field['key'].endswith('.titel'):
                 signal = getattr(widget, 'textChanged', None) or getattr(widget, 'changed', None)

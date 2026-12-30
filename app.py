@@ -3152,7 +3152,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                      "vollständigen Zahlungseingang feststellen. Bitte "
                      "begleichen Sie den offenen Betrag bis zum "
                      "{faellig}. Sollten Sie bereits gezahlt haben, "
-                     "bitte wir diese Mahnung als gegenstandslos."),
+                     "betrachten Sie diese Mahnung bitte als gegenstandslos."),
         },
         2: {
             "titel": "2. Mahnung",
@@ -3264,6 +3264,9 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
         mahn_rec = mahndokument(rec, nummer=mahn_nummer, stufe=stufe,
             gebuehr=gebuehr, faellig=neues_faellig,
             titel=stufe_cfg['titel'], intro=intro)
+        from integrations.reportlab_designer.vendor.issuer import session_issuer
+        issuer = session_issuer(getattr(self, 'session', None))
+        mahn_rec['ersteller'] = mahn_rec['bearbeiter'] = issuer
         ablage = Path(data_dir()) / 'mahnungen'
         try:
             ablage.mkdir(parents=True, exist_ok=True)
@@ -3291,8 +3294,10 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             'faellig': neues_faellig,
             'status': 'ausstehend',
             'pdf_pfad': str(pfad),
+            'ersteller': issuer, 'bearbeiter': issuer,
             'mailstand': {feld: mahn_rec[feld] for feld in
-                          ('gesamtbetrag', 'bezahlter_betrag', 'zahlung', 'firma_snapshot', 'empfaenger')
+                          ('gesamtbetrag', 'bezahlter_betrag', 'zahlung', 'firma_snapshot', 'empfaenger',
+                           'ersteller', 'bearbeiter')
                           if feld in mahn_rec},
         })
         rec['mahnstufe'] = stufe
@@ -3347,6 +3352,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             ".pdf", "PDF (*.pdf)")
         if not path:
             return
+        from integrations.reportlab_designer.vendor.issuer import session_issuer
+        issuer = session_issuer(getattr(self, "session", None))
         # Vorrangig über die DOCX-Kette (Design & Vorlagen wirken mit);
         # ohne Word/LibreOffice fällt das ReportLab-PDF zurück.
         try:
@@ -3356,7 +3363,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             fd, docx = tempfile.mkstemp(suffix=".docx")
             os.close(fd)
             try:
-                build_sepa_mandat_docx(docx, self.get_company_data(), kunde)
+                build_sepa_mandat_docx(docx, self.get_company_data(), kunde, issuer=issuer)
                 if konvertiere(docx, path):
                     pdf_ok = True
                 else:
@@ -3373,7 +3380,7 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
                 # Der ReportLab-Fallback wird erst bei SEPA-Nutzung geladen.
                 # Ein normaler Programmstart benoetigt diesen Import nicht.
                 from pdfs.sepa import build_sepa_mandat_pdf
-                build_sepa_mandat_pdf(path, self.get_company_data(), kunde)
+                build_sepa_mandat_pdf(path, self.get_company_data(), kunde, issuer=issuer)
             except Exception as exc:
                 return self.error("Fehler", str(exc))
         if kunde.get("email") and self.ask(

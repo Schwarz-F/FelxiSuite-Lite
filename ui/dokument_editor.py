@@ -13,6 +13,7 @@ import os
 import time
 import uuid
 from datetime import datetime
+from copy import deepcopy
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QPalette
@@ -72,7 +73,50 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
                  vorlage_record=None, rechnung_fuer=None, *, vertragsanlage=False,
                  vorgabe_auftragsart=None, reiseplanung_vorlage=None,
                  vertragsakte=None, vertragsprofil=None, vertrags_folge=None,
-                 data_context="local", server_draft=None, server_confirmed=None, server_followup=None):
+                 data_context="local", server_draft=None, server_confirmed=None, server_followup=None, server_invoice=None, server_contract=None, server_travel=None, server_creditor=None):
+        if server_creditor is not None:
+            from ui.server_creditor_invoice import CreditorContext
+            if (data_context!="server" or typ!="Rechnung" or not isinstance(server_creditor,CreditorContext) or not server_creditor.valid_host(app)
+                    or any(v is not None for v in (server_draft,server_confirmed,server_followup,server_invoice,server_contract,server_travel,bestellnr,rec,vorlage_record,rechnung_fuer,vorgabe_auftragsart,reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge)) or vertragsanlage):
+                raise PermissionError("Nicht freigegebener Eingangsrechnungsentwurf.")
+            super().__init__(parent,Qt.Dialog)
+            self.app=app;self._is_server_draft=True;self._is_server_invoice=True;self._is_server_creditor=True
+            self._is_server_confirmed=not server_creditor.editable
+            self._baue_server_entwurf(server_creditor)
+            if not server_creditor.editable:
+                self.gb_e.setEnabled(False);self.gb_p.setEnabled(False);self._invoice_tabs.setEnabled(False)
+                self.btn_ok.hide();self._invoice_check_button.hide();self.btn_cancel.setText("Schließen")
+            return
+        if server_travel is not None:
+            from ui.server_travel_draft import TravelContext,build
+            if (data_context!='server' or typ!='Bestellung' or not isinstance(server_travel,TravelContext) or not server_travel.valid_host(app)
+                    or any(v is not None for v in (server_draft,server_confirmed,server_followup,server_invoice,server_contract,bestellnr,rec,vorlage_record,rechnung_fuer,vorgabe_auftragsart,reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge)) or vertragsanlage):
+                raise PermissionError('Nicht freigegebener Reiseplanungsentwurf.')
+            super().__init__(parent,Qt.Dialog)
+            self.app=app;self._is_server_draft=True;self._is_server_travel=True
+            build(self,server_travel);return
+        if server_contract is not None:
+            from ui.server_contract_draft import ContractContext,build
+            if (data_context!="server" or typ!="Bestellung" or not isinstance(server_contract,ContractContext) or not server_contract.valid_host(app)
+                    or any(v is not None for v in (server_draft,server_confirmed,server_followup,server_invoice,bestellnr,rec,vorlage_record,rechnung_fuer,vorgabe_auftragsart,reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge)) or vertragsanlage):
+                raise PermissionError("Nicht freigegebener zentraler Vertragsentwurf.")
+            super().__init__(parent,Qt.Dialog)
+            self.app=app;self._is_server_draft=True;self._is_server_contract=True
+            build(self,server_contract);return
+        if server_invoice is not None:
+            from application.order_draft_data_source import ServerInvoiceEditorContext,ServerInvoiceReadContext
+            if (server_draft is not None or server_confirmed is not None or server_followup is not None or data_context!="server"
+                    or not isinstance(server_invoice,(ServerInvoiceEditorContext,ServerInvoiceReadContext))
+                    or not server_invoice.valid_host(app) or typ!="Rechnung"
+                    or any(v is not None for v in (bestellnr,rec,vorlage_record,rechnung_fuer,vorgabe_auftragsart,
+                                                  reiseplanung_vorlage,vertragsakte,vertragsprofil,vertrags_folge)) or vertragsanlage):
+                raise PermissionError("Nicht freigegebener eigenständiger Rechnungsentwurf.")
+            super().__init__(parent,Qt.Dialog)
+            self.app=app;self._is_server_draft=True;self._is_server_invoice=True
+            self._is_server_confirmed=isinstance(server_invoice,ServerInvoiceReadContext)
+            if self._is_server_confirmed:self._baue_server_eigenrechnung_lesen(server_invoice)
+            else:self._baue_server_entwurf(server_invoice)
+            return
         if server_followup is not None:
             from application.order_draft_data_source import ServerFollowupContext,FOLLOWUP_KINDS
             if (server_draft is not None or server_confirmed is not None or data_context!="server"
@@ -175,6 +219,7 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
             self._angebot_fuer = vorlage_record.get("rechnungsnummer", "")
         self.created_record = None
         self.items = []
+        self._anzahlungen = deepcopy((rec or {}).get("anzahlungen") or [])
         # Einmal bestätigte OCR-Kostenarten auch nach Entfernen eines
         # Anhangs neu berechnen, damit keine alten Kosten stehen bleiben.
         self._ocr_gesteuerte_kategorien = set()
@@ -384,14 +429,14 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         Aktuell eingegebene Zeichen nicht verwerfen; QCompleter benutzt
         dasselbe Modell und wird dadurch automatisch aktualisiert.
         """
-        if self._kunden_namen_geladen or self._empfaenger_quelle != "kunden":
+        if self._kunden_namen_geladen or self._empfaenger_quelle not in ("kunden","lieferanten"):
             return
         self._kunden_namen_geladen = True
         eingabe = self.name_combo.currentText()
         from PySide6.QtCore import QSignalBlocker
         with QSignalBlocker(self.name_combo):
-            self.name_combo.addItems([k.get("name", "") for k in self._sichtbare_kunden()
-                                      if k.get("name")])
+            quelle=self._sichtbare_lieferanten() if self._empfaenger_quelle=="lieferanten" else self._sichtbare_kunden()
+            self.name_combo.addItems([k.get("name", "") for k in quelle if k.get("name")])
             self.name_combo.setEditText(eingabe)
 
     # ------------------------------------------------ Konfigurierbare Formulare
@@ -615,7 +660,8 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
             return False
         try:
             nummer = self.e_nummer.text().strip() or self._neue_nummer()
-            nummer = nummer if nummer.endswith('-ENTWURF') else nummer + '-ENTWURF'
+            from core.entwurfsablage import entwurfsnummer
+            nummer = entwurfsnummer(nummer)
             record = self._build_record(self.typ, nummer, self._zahlung(),
                                          status_override='entwurf')
             record.update(entwurf=True, status='entwurf',
@@ -701,6 +747,12 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         return dlg.clickedButton() is verwerfen
 
     def accept(self):
+        if getattr(self,"_is_server_travel",False):
+            from ui.server_travel_draft import accept
+            return accept(self)
+        if getattr(self,"_is_server_contract",False):
+            from ui.server_contract_draft import accept
+            return accept(self)
         if getattr(self,"_is_server_followup_create",False) or getattr(self,"_is_server_followup_edit",False):
             context=self._server_draft_context
             if context is None or not context.valid_host(self.app):self.force_close_server_draft();return
@@ -894,16 +946,50 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         visible = self.typ == "Rechnung" and not getattr(self, '_import_modus', False)
         self.rechnung_richtung.setVisible(visible)
         self.rechnung_richtung_label.setVisible(visible)
-        incoming = visible and self.rechnung_richtung.currentData() == "eingang"
-        self.rechnung_originalnr.setVisible(incoming)
-        self.rechnung_originalnr_label.setVisible(incoming)
+        incoming = self._rechnung_ist_eingang()
+        self._anzahlungen_ui()
+        if self.typ=="Rechnung":
+            if incoming:
+                if not hasattr(self,"_kreditor_ausgang_bon"):
+                    self._kreditor_ausgang_bon={k:self.cfg.get(k) for k in ("bon_only","bon_druck")}
+                self.cfg={**self.cfg,"bon_only":False,"bon_druck":False}
+            elif hasattr(self,"_kreditor_ausgang_bon"):
+                self.cfg={**self.cfg,**self._kreditor_ausgang_bon};del self._kreditor_ausgang_bon
+        elif hasattr(self,"_kreditor_ausgang_bon"):
+            del self._kreditor_ausgang_bon
+        if hasattr(self,"gb_z"):
+            self.gb_z.setVisible(not incoming and self.cfg.get("zahlung")!="keine")
+        if getattr(self,"_init_done",False) and self.rec is None and self.typ=="Rechnung":
+            richtung="eingang" if incoming else "ausgang"
+            alt=getattr(self,"_rechnung_layout_richtung","ausgang")
+            if alt!=richtung:
+                # Preserve independent unsaved designer revisions; never render
+                # an edited debtor layout as a creditor form or lose it on switch.
+                layouts=getattr(self,"_rechnung_layouts",{})
+                namen=("_reportlab_dokument_spec","_reportlab_dokument_quellvorlage","_reportlab_dokument_letzter_bind","_reportlab_original_pdf")
+                layouts[alt]={name:getattr(self,name,None) for name in namen}
+                for name in namen:setattr(self,name,layouts.get(richtung,{}).get(name))
+                self._rechnung_layouts=layouts
+            self._rechnung_layout_richtung=richtung
+        self.rechnung_originalnr.setVisible(incoming and visible)
+        self.rechnung_originalnr_label.setVisible(incoming and visible)
+        for label,field in getattr(self,"_kreditor_felder",[]):
+            label.setVisible(incoming and visible);field.setVisible(incoming and visible)
+        if incoming and visible and self.rec is None and not self.rechnung_eingangsdatum.text():
+            from datetime import date
+            with QSignalBlocker(self.rechnung_eingangsdatum):self.rechnung_eingangsdatum.setText(date.today().strftime("%d.%m.%Y"))
+        if hasattr(self,"e_kundennr"):
+            self._empfaenger_quelle_aktualisieren(wechsel=bool(getattr(self,"_init_done",False) and self.rec is None))
         if getattr(self, "gb_e", None) is not None:
             self.gb_e.setTitle("Lieferant (Eingangsrechnung)" if incoming else "Empfänger")
         if getattr(self, "_init_done", False):
             if getattr(self, 'btn_ok', None) is not None and self.rec is None:
+                if self.typ=="Rechnung":self.setWindowTitle("Eingangsrechnung erfassen" if incoming else "Rechnung erstellen")
                 self.btn_ok.setText('Eingangsrechnung erfassen' if incoming else
                                     f'{self.typ} erstellen')
             self._kaeuferreferenz_aktualisieren()
+            if getattr(self,"pdf_preview_host",None) is not None:self._bon_only_ui_aktualisieren()
+            elif getattr(self,"b_reportlab_dokument",None) is not None:self._word_button_aktualisieren()
             self._update_preview()
 
     # ------------------------------------------------- Dokumenttypwechsel
@@ -927,6 +1013,7 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
         rabatt_ok = (bool(cfg.get("rabatt_erlaubt")) and not ist_gs
                      and zeigt_pos)
         self.btn_rabatt.setVisible(rabatt_ok)
+        self._anzahlungen_ui()
         if not rabatt_ok and self.cb_rabatt.isChecked():
             self.cb_rabatt.setChecked(False)
             self._rabatt_items_entfernen()
@@ -1015,6 +1102,13 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
                 self.rechnung_richtung.setCurrentIndex(max(0, self.rechnung_richtung.findData(
                     rec.get('beleg_richtung') or 'ausgang')))
             self.rechnung_originalnr.setText(str(rec.get('originalbelegnummer') or ''))
+            if self._rechnung_ist_eingang():
+                self.rechnung_originaldatum.setText(rec.get("originalbelegdatum") or "")
+                self.rechnung_eingangsdatum.setText(rec.get("eingangsdatum") or "")
+                self.rechnung_faelligdatum.setText(rec.get("original_faellig") or rec.get("faellig") or "")
+                if not (rec.get("entwurf") or rec.get("status")=="entwurf"):self.rechnung_faelligdatum.setEnabled(False)
+                self.rechnung_kostenkategorie.setText(str(rec.get("kostenkategorie") or ""))
+                self.rechnung_zahlungsreferenz.setText(str(rec.get("zahlungsreferenz") or ""))
             with QSignalBlocker(self.rechnungsangaben):
                 self.rechnungsangaben.laden(rec)
             self._rechnung_richtung_geaendert()
@@ -1022,14 +1116,18 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
                              rec.get("formular_datensaetze") or {})
         empf = rec.get("empfaenger") or {}
         self.name_combo.setEditText(empf.get("name", ""))
-        self.e_kundennr.setText(
-            empf.get("objekt_id", "") if empf.get("quelle") == "unternehmen"
-            else empf.get("kundennr", ""))
+        if self._rechnung_ist_eingang() and empf.get("quelle")!="lieferanten":
+            # Older versions recorded customer references in the creditor form.
+            # Never reinterpret a legacy customer number as a supplier number.
+            self.e_kundennr.clear()
+        else:
+            self.e_kundennr.setText(empf.get("objekt_id", "") if empf.get("quelle") == "unternehmen" else empf.get("lieferantennr") or empf.get("kundennr", ""))
         self.t_adresse.setPlainText("\n".join(
             empf.get("adresse_zeilen", [])))
         self.e_email.setText(empf.get("email", ""))
         self.e_telefon.setText(empf.get("telefon", ""))
         self._empfaenger_auswahl_id = str(empf.get("objekt_id") or "")
+        if self._rechnung_ist_eingang() and empf.get("quelle")=="lieferanten":self._lieferant_auswahl={**empf,"lieferantennr":empf.get("lieferantennr") or empf.get("kundennr") or ""}
         self.items = [dict(it) for it in rec.get("items", [])]
         if rec.get("freitext") and not any(i.get("text") == "Freitext" for i in self.items):
             self.items.append({"name": "", "text": "Freitext",
@@ -1131,14 +1229,25 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
 
     # ------------------------------------------------------ Positionen
     def _positions_editor(self):
-        dlg = PositionenEditor(self.items, self)
+        original = deepcopy(self._anzahlungen)
+        show_payments = self._anzahlungen_passend() or bool(original)
+        dlg = PositionenEditor(self.items, self, anzahlungen=original if show_payments else None,
+                               anzahlungen_darf=self._anzahlungen_editierbar)
         if dlg.exec() == QDialog.Accepted:
+            if original != self._anzahlungen:
+                return QMessageBox.warning(self, "Positionen", "Anzahlungen wurden zwischenzeitlich geändert.")
+            rows = dlg.anzahlungen
+            if rows is not None and rows != original and not self._anzahlungen_editierbar():
+                return QMessageBox.warning(self, "Positionen", "Anzahlungen sind nicht mehr bearbeitbar.")
             vorher = list(self.items)
             self.items = dlg.items
             self._rabatt_positionen_geaendert(vorher)
-            if vorher != self.items:
-                self._mark_dirty()
-            self._render()
+            if rows is not None and rows != original:
+                self._anzahlungen_uebernehmen(rows)
+            else:
+                if vorher != self.items:
+                    self._mark_dirty()
+                self._render()
 
     # Mixin-Anbindung (ui.positions_table): nach Zell-/Toolbar-Änderungen
     # neu rendern; Rabatt-Dialog einarbeiten.

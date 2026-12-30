@@ -78,7 +78,7 @@ class SupportTicketDialog(QDialog):
         self.setWindowTitle('Support-Ticket / Fehler melden')
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.resize(730, 665)
-        self._draft = reports.draft(VERSION, qVersion())
+        self._draft = reports.draft(VERSION, qVersion(), include_build=True)
         self._mode = 'bug'
         self._drafts = {'bug': self._draft, 'feature': reports.feature_draft(VERSION, area=self._draft['area'])}
         self._descriptions = {}

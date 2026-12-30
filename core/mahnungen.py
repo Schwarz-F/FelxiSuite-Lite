@@ -76,6 +76,10 @@ def mahndokument(rechnung, *, nummer, stufe, gebuehr, faellig, titel, intro):
     nur auf dem Mahndokument, nicht auf dem zugrunde liegenden Rechnungs-PDF.
     """
     rec = deepcopy(rechnung)
+    # Der Issuer der neuen Mahnung ist nicht der Aussteller der Rechnung.
+    # Der Erstellungsablauf setzt den angemeldeten tatsächlichen Bearbeiter.
+    rec.pop('bearbeiter', None)
+    rec.pop('ersteller', None)
     rec['id'] = uuid.uuid4().hex
     rec['typ'] = 'Mahnung'
     rec['rechnungsnummer'] = nummer
@@ -83,7 +87,15 @@ def mahndokument(rechnung, *, nummer, stufe, gebuehr, faellig, titel, intro):
     rec['uhrzeit'] = datetime.now().strftime('%H:%M:%S')
     rec['mahnstufe'] = stufe
     rec['rechnung_fuer'] = rechnung.get('rechnungsnummer', '')
-    rec['pdf_titel_override'] = f'{stufe}. Mahnung – {titel}'
+    basis = f'{stufe}. Mahnung'
+    bezeichnung = str(titel or '').strip()
+    if not bezeichnung or bezeichnung.casefold() == basis.casefold():
+        rec['pdf_titel_override'] = basis
+    elif any(bezeichnung.casefold().startswith(basis.casefold() + trenn)
+             for trenn in (' - ', ' – ', ' — ', ':')):
+        rec['pdf_titel_override'] = bezeichnung
+    else:
+        rec['pdf_titel_override'] = f'{basis} – {bezeichnung}'
     # Betreff der ursprünglichen Rechnung darf nicht nochmals an den
     # Mahnungstitel angehängt werden.
     rec['betreff'] = ''
@@ -94,7 +106,10 @@ def mahndokument(rechnung, *, nummer, stufe, gebuehr, faellig, titel, intro):
     # Dokumentinstanz enthalten. Diese darf die Mahnung nicht übernehmen,
     # sonst würde das Originalrechnungs-PDF unverändert erneut erscheinen.
     for key in list(rec):
-        if key.startswith(('reportlab_', 'original_pdf', 'native_pdf')):
+        # Mahnung ist kein neuer Kassenvorgang. Die TSE-Daten gehören
+        # ausschließlich zur unveränderten Ursprungsrechnung.
+        if (key in {'tse', 'kasse', 'bon_only'}
+                or key.startswith(('reportlab_', 'original_pdf', 'native_pdf', 'tse_'))):
             rec.pop(key)
     rec['mahnungen'] = []  # verhindert rekursive Anzeige alter Mahndatensätze
     # Alte Gebührenpositionen nicht nochmals in das Mahndokument kopieren.

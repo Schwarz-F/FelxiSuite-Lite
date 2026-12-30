@@ -304,11 +304,11 @@ def angebot_pdf_bytes(angebot):
     return base64.b64decode(angebot['pdf'], validate=True)
 
 
-def vorschau_aus_planung(record):
-    return bereitstellen(record, speichern=False)
+def vorschau_aus_planung(record, *, issuer=""):
+    return bereitstellen(record, speichern=False, issuer=issuer)
 
 
-def bereitstellen(record, *, speichern=True, vorschau=None):
+def bereitstellen(record, *, speichern=True, vorschau=None, issuer=""):
     """Gleiche Konditionen immer mit demselben Code und exakt derselben PDF ausgeben."""
     profile = storage.load_profiles()
     name = beleg_profilname(record, firmenprofil_index(profile))
@@ -316,6 +316,10 @@ def bereitstellen(record, *, speichern=True, vorschau=None):
     with storage.transaction():
         adresse = postfach(profil).get('adresse') if profil is not None else None
         basis = _bedingungen(record, profil, adresse)
+        # New offer author is not the author of the underlying itinerary.
+        if isinstance(issuer, str) and issuer.strip():
+            basis['issuer'] = issuer.strip()
+
         daten = _daten(profil)
         jetzt = datetime.now(timezone.utc)
         bisher = daten.setdefault('angebote', [])

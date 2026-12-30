@@ -2,10 +2,11 @@
 from copy import deepcopy
 from uuid import UUID, uuid4
 
-FIELDS=frozenset(("name","adresse_zeilen","kontakt","email","telefon","ustid","steuernummer","footer"))
+FIELDS=frozenset(("name","adresse_zeilen","kontakt","email","telefon","ustid","steuernummer","footer","kann_als_lieferant"))
 
 class ServerCompanyDataSource:
-    def __init__(self):
+    def __init__(self, *, supplier_references=False):
+        self.supplier_references=bool(supplier_references)
         self._generation=0
         self.clear()
 
@@ -38,7 +39,9 @@ class ServerCompanyDataSource:
             if data:raise ValueError("Ungueltiges unkonfiguriertes Firmenprofil.")
             return {}
         for field,value in data.items():
-            if field=="adresse_zeilen":
+            if field=="kann_als_lieferant":
+                if type(value) is not bool:raise ValueError("Invalid supplier flag")
+            elif field=="adresse_zeilen":
                 if type(value) is not list or len(value)>20 or any(type(v) is not str or len(v)>500 or "\x00" in v or "\n" in v or "\r" in v for v in value):
                     raise ValueError("Ungueltige Adresszeilen.")
             elif type(value) is not str or len(value)>(8000 if field=="footer" else 500) or "\x00" in value:

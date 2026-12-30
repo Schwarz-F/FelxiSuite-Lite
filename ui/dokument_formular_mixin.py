@@ -35,6 +35,9 @@ def _formular_feldtitel(typ, tab, *, reise=False):
 class FormularEditorMixin:
 
     def _aktive_formular_cfg(self):
+        if getattr(self,"_is_server_travel",False):
+            context=getattr(self,"_server_draft_context",None)
+            return context.provider_cfg if context is not None else {}
         if self.typ == "Bestellung" and self.auftragsart is not None:
             from core.auftragstypen import auftragsart_cfg
             return auftragsart_cfg(self.auftragsart.currentText())
@@ -179,35 +182,7 @@ class FormularEditorMixin:
         self._formular_element_regeln = list(cfg.get("formular_element_regeln") or [])
         self._bedingte_form_rows = {}
         self._autofill_snapshot = {}
-        self._empfaenger_quelle = cfg.get("formular_empfaenger_quelle", "kunden")
-        if self._empfaenger_quelle not in ("kunden", "mitarbeiter", "lieferanten", "unternehmen"):
-            self._empfaenger_quelle = "kunden"
-        if self._empfaenger_quelle != "kunden":
-            self._kunden_stamm_basis = None
-        with QSignalBlocker(self.name_combo):
-            self.name_combo.clear()
-            self.name_combo.addItem("")
-            # Empfängerliste für neue Formulararten bei Bedarf neu laden.
-            self._kunden_namen_geladen = False
-        if self.gb_e.layout() is not None:
-            self.gb_e.layout().setRowVisible(
-                self.b_kundendaten_speichern, self._empfaenger_quelle == "kunden")
-            # Firmen haben keine Kundennummer. Die interne Firmenprofil-ID
-            # bleibt im gespeicherten Beleg, wird aber nicht als Kundennr angezeigt.
-            self.gb_e.layout().setRowVisible(
-                self._empfaenger_nummern_row,
-                self._empfaenger_quelle != "unternehmen"
-                and self.typ != "Reisekostenabrechnung")
-            label = self.gb_e.layout().labelForField(self._empfaenger_nummern_row)
-            if label is not None:
-                label.setText({"kunden": "Kundennr:", "mitarbeiter": "Personalnr:",
-                               "lieferanten": "Lieferantennr:",
-                               "unternehmen": "Firmenprofil:"}[self._empfaenger_quelle])
-        self.e_kundennr.setPlaceholderText(
-            "Firmenprofil eingeben und EINGABE drücken, um zu suchen"
-            if self._empfaenger_quelle == "unternehmen" else
-            "Nummer eingeben und EINGABE drücken, um zu suchen")
-        self.name_combo.setToolTip("Empfänger über »auswählen …« suchen")
+        self._empfaenger_quelle_aktualisieren()
         for zeile, feld in enumerate(angebotsfelder, start=betreffzeile + 1):
             key = feld["key"]
             field = self._formular_feld_widget(feld)
@@ -621,6 +596,9 @@ class FormularEditorMixin:
 
 
     def _formular_geaendert(self, *_):
+        if getattr(self,"_is_server_travel",False):
+            from ui.server_travel_draft import changed
+            return changed(self)
         self._reise_angebotsbedingungen_aktualisieren()
         self._formular_sichtbarkeit_aktualisieren()
         self._formular_summe_aktualisieren()
@@ -802,12 +780,20 @@ class FormularEditorMixin:
                 return False
         from core.formular_eingaben import fehlende_standardfelder
         z = self._zahlung() or {}
+        zahlungsinhalt = False
+        if getattr(self, "_anzahlungen", []) and self._anzahlungen_editierbar():
+            from core.beleg_regeln import anzahlungen_pruefen
+            try:
+                _, paid = anzahlungen_pruefen(self._anzahlungen, self._anzahlungen_brutto())
+                zahlungsinhalt = paid > 0
+            except ValueError:
+                pass
         werte_standard = {
             "empfaenger.name": self.name_combo.currentText().strip(),
             "empfaenger.adresse": self.t_adresse.toPlainText().strip(),
             "empfaenger.email": self.e_email.text().strip(),
             "beleg.betreff": self.e_betreff.text().strip(),
-            "beleg.positionen": any(str(i.get("name") or i.get("beschreibung") or "").strip()
+            "beleg.positionen": zahlungsinhalt or any(str(i.get("name") or i.get("beschreibung") or "").strip()
                                       for i in self._items_final()),
             "beleg.leistungsdatum": (self.rechnungsangaben.felder['leistungsdatum'].text()
                                     or (self.rechnungsangaben.felder['leistungszeitraum_von'].text()

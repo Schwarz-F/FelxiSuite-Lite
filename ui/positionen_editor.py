@@ -45,20 +45,30 @@ class PositionenWidget(QWidget):
     werden live in die Tabelle gerendert und die Summen aktualisiert.
     """
 
-    def __init__(self, items=None, parent=None):
+    def __init__(self, items=None, parent=None, *, anzahlungen=None, anzahlungen_darf=None, datumsspalte=False):
         super().__init__(parent)
-        self.items = [dict(it) for it in (items or [])]
+        self._positions_date_mode = "always" if datumsspalte else "auto"
+        self.items = deepcopy(items or [])
+        self._deposit_controller = None
+        if anzahlungen is not None:
+            from ui.anzahlungen import AnzahlungenListe
+            self._deposit_controller = AnzahlungenListe(self, lambda: brutto_summe(self.items), anzahlungen_darf or (lambda: False))
+            self._deposit_controller.hide()
+            self._deposit_controller.set_rows(anzahlungen)
+            self._deposit_controller.changed.connect(lambda *_: self._render())
         self._updating = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
 
         # ---------------- Artikelsuche + Schnellerfassung ----------------
         srow = QHBoxLayout()
-        srow.addWidget(QLabel("Artikel (Name oder Artikelnr):"))
+        
         self.such_combo = QComboBox()
         self.such_combo.setEditable(True)
         self.such_combo.setInsertPolicy(QComboBox.NoInsert)
-        self.such_combo.setMinimumWidth(320)
+        self.such_combo.setMinimumWidth(180)
+        self.such_combo.lineEdit().setPlaceholderText("Artikel suchen (Name oder Artikelnr)")
         self._fill_suche()
         comp = QCompleter(self.such_combo.model(), self)
         comp.setCaseSensitivity(Qt.CaseInsensitive)
@@ -72,14 +82,6 @@ class PositionenWidget(QWidget):
             lambda: self._artikel_hinzufuegen(
                 self.such_combo.currentText()))
         srow.addWidget(self.such_combo, 1)
-        b_leer = QPushButton("Leere Zeile")
-        b_leer.setProperty("class", "secondary")
-        b_leer.clicked.connect(self._leere_zeile)
-        srow.addWidget(b_leer)
-        b_rabatt = QPushButton("Rabatt...")
-        b_rabatt.setProperty("class", "secondary")
-        b_rabatt.clicked.connect(self._rabatt)
-        srow.addWidget(b_rabatt)
         outer.addLayout(srow)
 
         # ---------------- Tabelle ----------------
@@ -94,38 +96,44 @@ class PositionenWidget(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.itemChanged.connect(self._cell_changed)
+        self.table.itemDoubleClicked.connect(self._position_double_clicked)
         outer.addWidget(self.table, 1)
 
-        # ---------------- Zeilen-Werkzeuge ----------------
+        # Full-width search above, all commands together below the table.
+        from ui.aerion_layout import mail_icon_button
         trow = QHBoxLayout()
-        for text, slot in (("▲", lambda: self._move(-1)),
-                           ("▼", lambda: self._move(1)),
-                           ("Duplizieren", self._duplizieren),
-                           ("Entfernen", self._entfernen),
-                           ("Alle leeren", self._alle_leeren)):
-            b = QPushButton(text)
-            b.setProperty("class",
-                          "danger" if text == "Alle leeren" else "secondary")
-            b.clicked.connect(slot)
-            trow.addWidget(b)
-        trow.addSpacing(20)
-        b_imp = QPushButton("Import (Excel/CSV)")
-        b_imp.clicked.connect(self._import)
-        b_exp = QPushButton("Export (Excel/CSV)")
-        b_exp.clicked.connect(self._export)
-        trow.addWidget(b_imp)
-        trow.addWidget(b_exp)
+        trow.setContentsMargins(0, 0, 0, 0)
+        trow.setSpacing(6)
+        self._positions_toolbar = trow
+        def bottom_command(icon, label, slot):
+            button = mail_icon_button(icon, label, self, slot)
+            button.setFixedSize(28, 28)
+            trow.addWidget(button, 0, Qt.AlignVCenter)
+            return button
+        bottom_command("plus", "Leere Position hinzufügen", self._leere_zeile)
+        bottom_command("up", "Position nach oben", lambda: self._move(-1))
+        bottom_command("down", "Position nach unten", lambda: self._move(1))
+        bottom_command("copy", "Position duplizieren", self._duplizieren)
+        bottom_command("trash", "Auswahl entfernen", self._entfernen)
+        bottom_command("minus", "Alle Artikelpositionen entfernen", self._alle_leeren)
+        self.btn_position_datum = bottom_command("calendar", "Datum der markierten Position", self._date_selected)
+        bottom_command("percent", "Rabatt", self._rabatt)
+        if self._deposit_controller is not None:
+            self.btn_anzahlungen = bottom_command("euro", "Anzahlung hinzufügen / bearbeiten", lambda *_: self._deposit_edit())
+            self.btn_anzahlungen.setObjectName("positions_anzahlung")
+            self.btn_anzahlungen.setStyleSheet(self.btn_anzahlungen.styleSheet().replace("mailInlineAction","positions_anzahlung"))
+        bottom_command("upload", "Positionen importieren (Excel/CSV)", self._import)
+        bottom_command("download", "Positionen exportieren (Excel/CSV)", self._export)
         trow.addStretch()
         outer.addLayout(trow)
 
-        # ---------------- Summenleiste ----------------
-        sumrow = QHBoxLayout()
+        # Separate slim totals, so the toolbar never collides on narrow windows.
         self.lbl_summen = QLabel("")
-        f = QFont(); f.setPointSize(13); f.setBold(True)
+        f = QFont(); f.setPointSize(11); f.setBold(True)
         self.lbl_summen.setFont(f)
-        sumrow.addStretch()
-        sumrow.addWidget(self.lbl_summen)
-        outer.addLayout(sumrow)
+        self.lbl_summen.setWordWrap(True)
+        self.lbl_summen.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        outer.addWidget(self.lbl_summen)
         self._render()
 
     # ------------------------------------------------------ Artikelstamm
@@ -199,6 +207,7 @@ class PositionenWidget(QWidget):
         try:
             total=brutto_summe(self.items)
             rows=self._sel_rows();index=rows[0] if len(rows)==1 else None
+            if any(r >= len(self.items) for r in rows): return
             position=None
             if index is not None and 0<=index<len(self.items) and rabattfaehig(self.items[index]):
                 available=brutto_summe([self.items[index]])
@@ -225,13 +234,14 @@ class PositionenWidget(QWidget):
         if len(rows) != 1:
             return
         r = rows[0]
-        if not 0 <= r + delta < len(self.items):
+        if not (0 <= r < len(self.items) and 0 <= r + delta < len(self.items)):
             return
         n=verschieben(self.items,r,delta)
         self._render()
         self.table.selectRow(n)
 
     def _duplizieren(self):
+        if any(r >= len(self.items) for r in self._sel_rows()): return
         for r in reversed(self._sel_rows()):
             kopie=dict(self.items[r])
             if kopie.get("doc_rabatt_ziel") or kopie.get("pos_rabatt_ziel") or kopie.get("doc_belegrabatt_id"):continue
@@ -240,13 +250,64 @@ class PositionenWidget(QWidget):
             self.items.insert(r + 1,kopie)
         self._render()
 
+    def _position_double_clicked(self, cell):
+        if cell.row() >= len(self.items):
+            if cell.column() == 7:
+                self._date_selected(row=cell.row())
+            else:
+                self._deposit_edit(cell.row())
+
+    def _date_selected(self, *_args, row=None):
+        rows = self._sel_rows() if row is None else [row]
+        if len(rows) != 1:
+            return
+        row = rows[0]
+        if row >= len(self.items):
+            index = self._deposit_index(row)
+            if index is not None:
+                self._deposit_controller.change_date(index, dialog_parent=self)
+        else:
+            from ui.positions_dates import pick_position_date
+            pick_position_date(self, row, self._render)
+
+    def _deposit_index(self, row):
+        if self._deposit_controller is None:
+            return None
+        rows = self._deposit_controller.rows()
+        start = getattr(self.table, "_deposit_start", len(self.items))
+        index = row - start
+        return index if (start == len(self.items) and self.table._deposit_rows == rows and 0 <= index < len(rows)) else None
+
+    def _deposit_edit(self, row=None):
+        controller = self._deposit_controller
+        if controller is None or not controller._darf():
+            return
+        if row is None:
+            rows = self._sel_rows()
+            row = rows[0] if len(rows) == 1 else -1
+        index = self._deposit_index(row)
+        if row >= len(self.items) and index is None:
+            return
+        controller._edit(index if index is not None else -1, dialog_parent=self)
+
+    @property
+    def anzahlungen(self):
+        return self._deposit_controller.rows() if self._deposit_controller is not None else None
+
     def _entfernen(self):
-        auswahl_entfernen(self.items,self._sel_rows())
+        rows = self._sel_rows()
+        if any(r >= len(self.items) for r in rows):
+            if len(rows) == 1:
+                index = self._deposit_index(rows[0])
+                if index is not None:
+                    self._deposit_controller.remove_index(index, dialog_parent=self)
+            return
+        auswahl_entfernen(self.items,rows)
         self._render()
 
     def _alle_leeren(self):
         if self.items and QMessageBox.question(
-                self, "Leeren", "Alle Positionen entfernen?") \
+                self, "Leeren", "Alle Artikelpositionen entfernen? Anzahlungen bleiben erhalten.") \
                 == QMessageBox.Yes:
             self.items.clear()
             self._render()
@@ -283,7 +344,7 @@ class PositionenWidget(QWidget):
         belegrabatte_sync(self.items)
         self._updating = True
         try:
-            fuelle_positionstabelle(self.table, self.items, mit_artikelnr=True)
+            fuelle_positionstabelle(self.table, self.items, mit_artikelnr=True, anzahlungen=self.anzahlungen or ())
             from ui.positions_dates import render_dates
             render_dates(self, 7)
         finally:
@@ -299,6 +360,15 @@ class PositionenWidget(QWidget):
         self.lbl_summen.setText(
             f"Netto: {netto:.2f} EUR   MwSt: {mwst:.2f} EUR   "
             f"GESAMT: {brutto:.2f} EUR")
+        if self._deposit_controller is not None:
+            from core.beleg_regeln import anzahlungen_pruefen, zahlungssaldo
+            self.btn_anzahlungen.setEnabled(bool(self._deposit_controller._darf()))
+            try:
+                _, paid = anzahlungen_pruefen(self.anzahlungen, float(brutto))
+                label, saldo = zahlungssaldo(float(brutto), paid)
+                self.lbl_summen.setText(self.lbl_summen.text() + f"   |   Anzahlungen: {paid:.2f} EUR   |   {label}: {saldo:.2f} EUR")
+            except ValueError as exc:
+                self.lbl_summen.setText(str(exc))
 
     # ------------------------------------------------------ Import/Export
     def _export(self):
@@ -392,13 +462,15 @@ class PositionenEditor(QDialog):
     self.items übernommen (wie bisher).
     """
 
-    def __init__(self, items, parent=None):
+    def __init__(self, items, parent=None, *, anzahlungen=None, anzahlungen_darf=None):
         super().__init__(parent)
         self.setWindowTitle("Positionen bearbeiten")
         self.setModal(True)
         fit_to_screen(self, 1200, 760, min_w=900, min_h=560)
         outer = QVBoxLayout(self)
-        self.widget = PositionenWidget(items, self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+        self.widget = PositionenWidget(items, self, anzahlungen=anzahlungen, anzahlungen_darf=anzahlungen_darf, datumsspalte=True)
         outer.addWidget(self.widget, 1)
 
         # ---------------- OK/Abbrechen ----------------
@@ -407,12 +479,19 @@ class PositionenEditor(QDialog):
         b_cancel.setProperty("class", "secondary")
         b_cancel.clicked.connect(self.reject)
         b_ok = QPushButton("Übernehmen")
-        b_ok.setMinimumHeight(40)
+        for button in (b_cancel, b_ok):
+            button.setFixedSize(120, 34)
+        self.btn_cancel, self.btn_ok = b_cancel, b_ok
         b_ok.clicked.connect(self.accept)
-        brow.addWidget(b_cancel)
+        brow.setSpacing(8)
         brow.addStretch()
+        brow.addWidget(b_cancel)
         brow.addWidget(b_ok)
         outer.addLayout(brow)
+
+    @property
+    def anzahlungen(self):
+        return self.widget.anzahlungen
 
     @property
     def items(self):

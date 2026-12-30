@@ -59,6 +59,26 @@ def _aktiv(value):
     return bool(value)
 
 
+LIEFERANTEN_EIGENSCHAFTEN = frozenset((
+    'web','zahlungsziel_tage','skonto_prozent','skonto_tage','lieferkonditionen','notizen','status'))
+
+
+def firmen_lieferadresse(rec):
+    """Native Adressaufteilung mit verlustfreier Bearbeitbarkeitspruefung."""
+    from core.kunden_adresse import adressfelder, adresszeilen
+    zeilen = rec.get('adresse_zeilen') or []
+    if not isinstance(zeilen, list) or not all(isinstance(z, str) for z in zeilen):
+        return {}, False
+    original = [z.strip() for z in zeilen if z.strip()]
+    felder = adressfelder(original, rec)
+    feldwerte = {k: felder.get(k, '') for k in ('name2','strasse','adresszusatz','plz','ort','land')}
+    rueck = adresszeilen(feldwerte['name2'], feldwerte['strasse'], feldwerte['plz'], feldwerte['ort'],
+                         feldwerte['land'], adresszusatz=feldwerte['adresszusatz'])
+    if original and original[-1] == 'Deutschland' and feldwerte['land'] == 'Deutschland':
+        rueck.append('Deutschland')
+    return feldwerte, rueck == original
+
+
 def virtuelle_datensaetze(ziel, *, vorhanden=()):
     """Gültige referenzierte Datensätze für einen Zielbereich.
 
@@ -78,26 +98,55 @@ def virtuelle_datensaetze(ziel, *, vorhanden=()):
                         and f['freigabe'].get('ziel') == ziel]
         if not regel_felder:
             continue
-        for rec in _quelle_laden(quellbereich):
+        quellen = _quelle_laden(quellbereich)
+        kunden_ids = {}
+        if quellbereich in ('kunden','firmen') and ziel == 'lieferanten':
+            from collections import Counter
+            kunden_ids = Counter(_ursprung_id(quellbereich, r) for r in quellen if isinstance(r, dict))
+        for rec in quellen:
             if not isinstance(rec, dict):
                 continue
             ursprung = _ursprung_id(quellbereich, rec)
             if not ursprung:
                 continue
+            if quellbereich in ('kunden','firmen') and ziel == 'lieferanten':
+                # Archivierte oder nicht eindeutig identifizierbare Quellen
+                # sind keine aktuell auswählbaren Lieferanten.
+                if rec.get('archiviert') or kunden_ids.get(ursprung) != 1:
+                    continue
             ident = ('firma:' if quellbereich == 'firmen' else quellbereich + ':') + ursprung
             if ident in belegte_ids:
                 continue
             for key, regel in regel_felder:
                 if not _aktiv(_wert(rec, key)):
                     continue
+                if quellbereich == 'kunden' and key == 'kann_als_lieferant' and rec.get(key) is not True:
+                    continue
                 mapping = pruefe_mapping(regel.get('zuordnungen', {}))
                 mapped = {dst: _wert(rec, src) for src, dst in mapping.items()}
+                if quellbereich == 'kunden' and ziel == 'lieferanten':
+                    # Die kundenseitige alte Adresszeilenform wird beim Lesen
+                    # wie im Kundeneditor aufgeteilt. Es werden nur die
+                    # bewusst gemappten Werte weitergegeben.
+                    from core.kunden_adresse import adressfelder
+                    source = rec
+                    zeilen = rec.get('adresse_zeilen')
+                    if (isinstance(zeilen, list) and all(isinstance(z, str) for z in zeilen)
+                            and zeilen and not any(rec.get(k) for k in ('name2','strasse','plz','ort'))):
+                        source = {**rec, **adressfelder(zeilen, rec)}
+                    mapped = {dst: _wert(source, src) for src, dst in mapping.items()}
+                    mapped = {dst: '' if val is None else val for dst, val in mapped.items()}
                 titel = str(rec.get('name') or rec.get('profil_name') or
                     (rec.get('formular_werte') or {}).get('name') or ursprung)
                 result = {'id': ident, 'name': titel, 'status': 'Aktiv',
                           'quelle_bereich': quellbereich, 'quelle_id': ursprung,
                           'formular_werte': dict(mapped)}
                 result.update(mapped)
+                if quellbereich == 'kunden' and ziel == 'lieferanten':
+                    # Nur Auswahlbereich/Referenz-Metadaten, keine Kopie
+                    # von kundenbezogenen Konditionen/Bankdaten.
+                    result.update(unternehmen_profil=rec.get('unternehmen_profil') or '',
+                                  unternehmensuebergreifend=bool(rec.get('unternehmensuebergreifend')))
                 if quellbereich == 'firmen':
                     anschrift=rec.get('adresse_zeilen') or []
                     result.update(quelle_firma=ursprung,
@@ -106,6 +155,19 @@ def virtuelle_datensaetze(ziel, *, vorhanden=()):
                         strasse=(anschrift[0] if isinstance(anschrift, list) and anschrift else ''),
                         telefon=mapped.get('telefon', rec.get('telefon','')),
                         email=mapped.get('email',rec.get('email','')))
+                    if ziel == 'lieferanten':
+                        adresse, _ = firmen_lieferadresse(rec)
+                        for feld, wert in adresse.items():
+                            if feld not in mapped:result[feld] = wert
+                        for feld, wert in mapped.items():
+                            if feld in adresse:result[feld] = wert
+                if ziel == 'lieferanten' and quellbereich in ('kunden','firmen') and key == 'kann_als_lieferant':
+                    # ECC/Kreditoren-Konditionen gehoeren zum selben
+                    # Ursprungsdatensatz, aber niemals zu Kunden-Verkaufskonditionen.
+                    extra = rec.get('lieferanten_eigenschaften')
+                    if isinstance(extra,dict):
+                        for feld in LIEFERANTEN_EIGENSCHAFTEN & set(extra) - set(mapped):
+                            result[feld] = extra[feld]
                 if ziel == 'lieferanten' and not result.get('lieferantennr'):
                     # Stabile Auswahl auch ohne explizites Nummern-Mapping.
                     import hashlib

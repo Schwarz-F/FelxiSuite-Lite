@@ -421,12 +421,13 @@ class KorrekturDialog(_DialogBasis):
 class InventurDialog(_DialogBasis):
     """Inventur: Ist-Mengen erfassen, Differenzen als Buchung."""
 
-    def __init__(self, host):
-        super().__init__(host, "Inventur durchführen", 860, 620)
+    def __init__(self, host, *, server_binding=None):
+        super().__init__(host, "Inventur prüfen – keine Buchung" if server_binding is not None else "Inventur durchführen", 860, 620)
+        self._server_count=server_binding
         row = QHBoxLayout()
         row.addWidget(QLabel("Lagerort:"))
         self.c_ort = QComboBox()
-        for o in load_lagerorte():
+        for o in ([] if server_binding is not None else load_lagerorte()):
             self.c_ort.addItem(o["name"], o["id"])
         self.c_ort.currentIndexChanged.connect(self._fuellen)
         row.addWidget(self.c_ort)
@@ -449,6 +450,12 @@ class InventurDialog(_DialogBasis):
         self.v.addWidget(self.tree, 1)
 
         row2 = QHBoxLayout()
+        if server_binding is not None:
+            self.b_count_refresh=QPushButton("Bestand aktualisieren");self.b_count_refresh.setProperty("class","secondary");row2.addWidget(self.b_count_refresh)
+            row2.addStretch()
+            self.b_count_preview=QPushButton("Differenzen prüfen");self.b_count_preview.clicked.connect(self._buchen);row2.addWidget(self.b_count_preview)
+            self.v.addLayout(row2);self.preview_status=QLabel("Inventurvorschau – keine Lagerbuchung.");self.v.addWidget(self.preview_status)
+            self.unten();server_binding.attach(self);return
         b_alle = QPushButton("Alle Ist = Soll (Differenz 0)")
         b_alle.setProperty("class", "secondary")
         b_alle.clicked.connect(self._alle_gleich)
@@ -464,6 +471,7 @@ class InventurDialog(_DialogBasis):
         self._fuellen()
 
     def _soll(self, a):
+        if getattr(self,"_server_count",None) is not None:return None
         if not _ist_beschafft(a):
             return None
         ort = self.c_ort.currentData()
@@ -471,6 +479,7 @@ class InventurDialog(_DialogBasis):
             else (a.get("bestand") or 0)
 
     def _fuellen(self, *_):
+        if getattr(self,"_server_count",None) is not None:return self._server_count.load()
         self.tree.blockSignals(True)
         self.tree.setSortingEnabled(False)
         self.tree.clear()
@@ -497,6 +506,7 @@ class InventurDialog(_DialogBasis):
                          and q not in it.text(1).lower())
 
     def _zelle(self, item, col):
+        if getattr(self,"_server_count",None) is not None:return self._server_count.edited(item,col)
         if col != 3:
             return
         try:
@@ -509,6 +519,7 @@ class InventurDialog(_DialogBasis):
                                      else "#8a8a8a"))
 
     def _alle_gleich(self):
+        if getattr(self,"_server_count",None) is not None:return False
         self.tree.blockSignals(True)
         for i in range(self.tree.topLevelItemCount()):
             it = self.tree.topLevelItem(i)
@@ -517,6 +528,7 @@ class InventurDialog(_DialogBasis):
         self.tree.blockSignals(False)
 
     def _buchen(self):
+        if getattr(self,"_server_count",None) is not None:return self._server_count.preview()
         ort = self.c_ort.currentData()
         grund = self.e_grund.text().strip() or "Inventur"
         n = 0
@@ -538,6 +550,25 @@ class InventurDialog(_DialogBasis):
         self.extern_refresh()
         self._fuellen()
         QMessageBox.information(self, "Inventur", f"{n} Differenzbuchungen verbucht (Audit-Trail im Journal).")
+
+
+    def accept(self):
+        if getattr(self,"_server_count",None) is not None:return getattr(self._server_count,"reject",self._server_count.force_close)()
+        return super().accept()
+
+    def reject(self):
+        if getattr(self,"_server_count",None) is not None:return getattr(self._server_count,"reject",self._server_count.force_close)()
+        return super().reject()
+
+    def force_close(self):
+        if getattr(self,"_server_count",None) is not None:return self._server_count.force_close()
+        return super().reject()
+
+    def closeEvent(self,event):
+        if getattr(self,"_server_count",None) is None:return super().closeEvent(event)
+        getattr(self._server_count,"reject",self._server_count.force_close)()
+        if not self.isVisible():event.accept()
+        else:event.ignore()
 
 
 # --------------------------------------------------------- 5. Charge/MHD
@@ -700,8 +731,9 @@ class BestellungDialog(_DialogBasis):
     """Neue EK-Bestellung: Lieferant + Positionen, optional direkt als
     Wareneingang buchen."""
 
-    def __init__(self, host):
-        super().__init__(host, "Bestellung anlegen", 860, 640)
+    def __init__(self, host, *, server=None, existing=None):
+        super().__init__(host, "Einkaufsentwurf" if server else "Bestellung anlegen", 860, 640)
+        self._server_purchase=server;self._server_existing=existing;self._server_command=None;self._server_running=False;self._server_forced=False
         gb = QGroupBox("Bestellung")
         f = QFormLayout(gb)
         krow = QHBoxLayout()
@@ -716,7 +748,8 @@ class BestellungDialog(_DialogBasis):
         self._lieferant = None
         f.addRow("Lieferant:", krow)
         self.e_nr = QLineEdit(
-            next_ek_bestellnr_in(load_bestellungen()))
+            "Entwurf – keine Bestellnummer" if server else next_ek_bestellnr_in(load_bestellungen()))
+        if server:self.e_nr.setReadOnly(True)
         f.addRow("Bestell-Nr.:", self.e_nr)
         self.e_notiz = QLineEdit()
         f.addRow("Notiz:", self.e_notiz)
@@ -726,17 +759,24 @@ class BestellungDialog(_DialogBasis):
         v2 = QVBoxLayout(gb2)
         prow = QHBoxLayout()
         prow.addWidget(QLabel("Artikel:"))
-        self.c_art = _artikel_combo(self)
+        if server:
+            self.c_art=QComboBox();self.c_art.addItem("Artikel wählen …",None)
+            for ident,a in server.catalog["products"].items():self.c_art.addItem(f"{a['artikelnr']} – {a['name']}",ident)
+        else:self.c_art = _artikel_combo(self)
         prow.addWidget(self.c_art, 1)
         prow.addWidget(QLabel("Menge:"))
         self.d_menge = QDoubleSpinBox()
-        self.d_menge.setRange(0.01, 1e6)
+        self.d_menge.setRange(0.001 if server else 0.01, 1e6)
+        if server:self.d_menge.setDecimals(3)
         self.d_menge.setValue(1.0)
         prow.addWidget(self.d_menge)
         prow.addWidget(QLabel("EK (€):"))
         self.d_ek = QDoubleSpinBox()
         self.d_ek.setRange(0, 1e7)
         self.d_ek.setDecimals(2)
+        if server:
+            def price(index):self.d_ek.setValue(float(server.catalog["products"].get(self.c_art.currentData(),{}).get("ek_preis") or 0))
+            self.c_art.currentIndexChanged.connect(price)
         prow.addWidget(self.d_ek)
         b_add = QPushButton("Hinzufügen")
         b_add.setProperty("class", "secondary")
@@ -761,7 +801,8 @@ class BestellungDialog(_DialogBasis):
         self.v.addWidget(gb2, 1)
 
         row = QHBoxLayout()
-        b_speichern = QPushButton("Bestellung speichern (offen)")
+        b_speichern = QPushButton("Entwurf speichern" if server else "Bestellung speichern (offen)")
+        self._server_save_button=b_speichern
         b_speichern.setProperty("class", "secondary")
         b_speichern.clicked.connect(lambda: self._speichern(False))
         row.addWidget(b_speichern)
@@ -771,17 +812,60 @@ class BestellungDialog(_DialogBasis):
         row.addStretch()
         self.v.addLayout(row)
         self.unten()
+        if server:
+            b_liefern.hide();b_liefern.setEnabled(False)
+            self._server_edit_widgets=(b_waehl,self.e_notiz,self.c_art,self.d_menge,self.d_ek,b_add,b_del,self.tree)
+            can_edit=server.write()
+            if existing:
+                confirmation=existing.get("confirmation")
+                if confirmation:
+                    self.e_nr.setText(confirmation["reference"]);self.e_nr.setToolTip("Interne Referenz – keine Bestellnummer")
+                    self.v.addWidget(QLabel(f"Intern bestätigt: {confirmation['issuer']} | {confirmation['confirmed_at']}"))
+                    can_edit=False
+                else:self.e_nr.setText(f"Entwurf {existing['id'][:8]} – keine Bestellnummer");self.e_nr.setToolTip(existing["id"])
+                data=existing["data"];self.e_notiz.setText(data["note"])
+                source=data.get("supplier_source")
+                if source:
+                    key=source["source_id"] if source["source_kind"]=="suppliers" else source["source_kind"]+":"+source["source_id"]
+                    self._lieferant=server.catalog.get("supplier_sources",{}).get(key)
+                    if self._lieferant and any(self._lieferant.get(k)!=source[k] for k in ("source_kind","source_id","source_revision")):self._lieferant=None
+                    expected=source["source_revision"]
+                else:
+                    self._lieferant=server.catalog["suppliers"].get(data["supplier_id"])
+                    expected=data["supplier_revision"]
+                snapshot=data["supplier_snapshot"]
+                label=snapshot.get("lieferantennr",("Kundenreferenz" if source and source["source_kind"]=="customers" else "Firmenreferenz"))
+                self.e_lieferant.setText(f"{label} - {snapshot['name']}")
+                from services.server_purchase_drafts import snapshot_address_text
+                self.e_lieferant.setToolTip(snapshot_address_text(data))
+                can_edit=can_edit and bool(self._lieferant) and self._lieferant["revision"]==expected
+                for item in data["lines"]:
+                    p=server.catalog["products"].get(item["product_id"])
+                    can_edit=can_edit and bool(p) and p["revision"]==item["product_revision"]
+                    node=QTreeWidgetItem([item["product_snapshot"]["name"],item["quantity"],item["unit_ek"],item["total"]]);node.setData(0,Qt.UserRole,{k:item[k] for k in ("product_id","product_revision","quantity","unit_ek")});self.tree.addTopLevelItem(node)
+            self._server_editable=bool(can_edit)
+            if not can_edit:
+                for widget in self._server_edit_widgets:widget.setEnabled(False)
+                b_speichern.setEnabled(False);b_speichern.setToolTip("Nur gespeicherter Stand; Stammdatenrevision oder Schreibfreigabe fehlt.")
 
     def _lieferant_waehlen(self):
-        from ww_lieferanten import LieferantAuswahlDialog
-        dlg = LieferantAuswahlDialog(self)
-        if dlg.exec() == QDialog.Accepted and dlg.gewaehlt:
+        from ww_lieferanten import LieferantAuswahlDialog, lieferanten_profil_von_app
+        dlg = LieferantAuswahlDialog(self,server_records=self._server_purchase.catalog.get("supplier_sources",self._server_purchase.catalog["suppliers"])) if self._server_purchase else LieferantAuswahlDialog(self,profil=lieferanten_profil_von_app(getattr(self.host,"app",None)))
+        if dlg.exec() == QDialog.Accepted and dlg.gewaehlt and (not self._server_purchase or self._server_purchase.current()):
             self._lieferant = dlg.gewaehlt
+            self.e_lieferant.setToolTip("")
             self.e_lieferant.setText(
                 f"{self._lieferant.get('lieferantennr', '')} · "
                 f"{self._lieferant.get('name', '')}")
 
     def _add_pos(self):
+        if self._server_purchase:
+            if not self._server_editable or self._server_command:return
+            p=self._server_purchase.catalog["products"].get(self.c_art.currentData())
+            if not p:return QMessageBox.warning(self,"Bestellung","Artikel wählen.")
+            from decimal import Decimal,ROUND_HALF_UP
+            q=f"{self.d_menge.value():.3f}";ek=f"{self.d_ek.value():.2f}";value=(Decimal(q)*Decimal(ek)).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)
+            node=QTreeWidgetItem([p["name"],q,ek,format(value,".2f")]);node.setData(0,Qt.UserRole,{"product_id":p["id"],"product_revision":p["revision"],"quantity":q,"unit_ek":ek});self.tree.addTopLevelItem(node);self.d_menge.setValue(1.0);return
         a = _finde_artikel(self.c_art.currentText())
         if not a:
             return QMessageBox.warning(self, "Bestellung",
@@ -811,6 +895,25 @@ class BestellungDialog(_DialogBasis):
         return pos
 
     def _speichern(self, gleich_liefern):
+        if self._server_purchase:
+            if gleich_liefern or not self._server_editable or self._server_running or not self._server_purchase.write():return False
+            if self._server_command is None:
+                if not self._lieferant or not self.tree.topLevelItemCount():return QMessageBox.warning(self,"Einkaufsentwurf","Lieferant und mindestens eine Position erforderlich.")
+                from uuid import uuid4
+                ident=self._server_existing["id"] if self._server_existing else str(uuid4());rev=self._server_existing["revision"] if self._server_existing else 0
+                typed=(self._lieferant.get("source_kind") not in (None,"suppliers")
+                       or bool(self._server_existing and "supplier_source" in self._server_existing["data"])
+                       or (self._server_existing is None and self._server_purchase.receipt_initialization_available()))
+                if typed:
+                    kind=self._lieferant.get("source_kind","suppliers")
+                    source={"source_kind":kind,"source_id":self._lieferant.get("source_id",self._lieferant["id"]),
+                            "source_revision":self._lieferant.get("source_revision",self._lieferant["revision"])}
+                    identity={"supplier_source":source}
+                else:identity={"supplier_id":self._lieferant["id"],"supplier_revision":self._lieferant["revision"]}
+                self._server_command=(ident,rev,{**identity,"note":self.e_notiz.text().strip(),"lines":[self.tree.topLevelItem(i).data(0,Qt.UserRole) for i in range(self.tree.topLevelItemCount())]},str(uuid4()))
+            self._server_running=True;self._server_save_button.setEnabled(False)
+            for widget in self._server_edit_widgets:widget.setEnabled(False)
+            self._server_purchase.save(self,self._server_command);return False
         if not self._lieferant:
             return QMessageBox.warning(self, "Bestellung",
                                        "Bitte einen Lieferanten wählen.")
@@ -855,6 +958,33 @@ class BestellungDialog(_DialogBasis):
                else " (Status: offen)."))
         self.accept()
 
+    def server_saved(self,result):
+        if not self._server_purchase or self._server_forced:return
+        self._server_running=False;self._server_command=None;self.accept()
+
+    def server_failed(self,error):
+        if self._server_forced:return
+        self._server_running=False
+        if not getattr(error,"uncertain",True):
+            self._server_command=None
+            for widget in self._server_edit_widgets:widget.setEnabled(True)
+        self._server_save_button.setText("Denselben Entwurf erneut übertragen" if self._server_command else "Entwurf speichern")
+        self._server_save_button.setEnabled(True)
+        QMessageBox.warning(self,"Einkaufsentwurf",str(error))
+
+    def force_close(self):
+        self._server_forced=True
+        for child in self.findChildren(QDialog):child.reject()
+        super().reject()
+
+    def accept(self):
+        if self._server_purchase and self._server_command and not self._server_forced:return
+        super().accept()
+
+    def reject(self):
+        if self._server_purchase and self._server_command and not self._server_forced:return
+        super().reject()
+
     @staticmethod
     def _wareneingang_buchen(best, quiet=False):
         """Positionen einer Bestellung einbuchen (Hauptlager)."""
@@ -891,8 +1021,13 @@ class BestellungDialog(_DialogBasis):
 class BestelluebersichtDialog(_DialogBasis):
     """EK-Bestellungen verwalten: offen/geliefert, Wareneingang, löschen."""
 
-    def __init__(self, host):
+    def __init__(self, host, *, server=None):
         super().__init__(host, "Bestellübersicht (Einkauf)", 900, 600)
+        self._server_purchase=server;self._server_child=None
+        self._server_confirmation=None;self._server_confirm_running=False;self._server_confirm_forced=False
+        self._server_confirm_button=None
+        self._server_receipt_pending=None
+        self._server_receipt_button=None
         row = QHBoxLayout()
         self.cb_offen = QCheckBox("Nur offene")
         self.cb_offen.setChecked(True)
@@ -906,6 +1041,9 @@ class BestelluebersichtDialog(_DialogBasis):
         b_del.setProperty("class", "ghost")
         b_del.clicked.connect(self._loeschen)
         row.addWidget(b_del)
+        if server and server.can_confirm():
+            self._server_confirm_button=QPushButton("Intern bestätigen")
+            self._server_confirm_button.clicked.connect(self._confirm_internal);self._server_confirm_button.setEnabled(False);row.addWidget(self._server_confirm_button)
         self.v.addLayout(row)
 
         self.tree = QTreeWidget()
@@ -925,23 +1063,99 @@ class BestelluebersichtDialog(_DialogBasis):
         b_detail.clicked.connect(self._details)
         self.v.addWidget(b_detail)
         self.unten()
+        if server:
+            self._server_receipt_button=b_eingang
+            b_eingang.setText("Lieferabgleich öffnen" if server.receipt_initialization_available() else "Wareneingang prüfen")
+            b_eingang.setVisible(server.can_receipt_preview());b_eingang.setEnabled(False)
+            b_del.hide();b_del.setEnabled(False)
+            self.cb_offen.setText("Nur Entwürfe");self.cb_offen.setChecked(False);self.cb_offen.setEnabled(True);b_detail.setText("Entwurf ansehen / bearbeiten")
+            self.tree.setHeaderLabels(["Interne Referenz / Entwurf","Revision","Lieferant","Positionen","EK-Wert","Status"])
         self._fuellen()
+
+    def force_close(self):
+        self._server_confirm_forced=True
+        self._server_receipt_pending=None
+        if self._server_child:self._server_child.force_close()
+        super().reject()
+
+    def accept(self):
+        if self._server_confirmation and not self._server_confirm_forced:return
+        super().accept()
+
+    def reject(self):
+        if self._server_confirmation and not self._server_confirm_forced:return
+        super().reject()
+
+    def _confirm_internal(self):
+        if (not self._server_purchase or not self._server_purchase.can_confirm() or self._server_confirm_running):return False
+        if self._server_confirmation is None:
+            record=self._sel_bestellung()
+            if not record or record.get("confirmation") or not self._server_purchase.can_confirm(record):return False
+            from uuid import uuid4
+            if QMessageBox.question(self,"Interne Einkaufsbestätigung","Diesen Entwurf unveränderlich intern bestätigen? Es wird keine Bestellung versendet, keine Bestellnummer vergeben und kein Wareneingang gebucht.",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return False
+            if not self._server_purchase.can_confirm(record) or self._sel_bestellung()!=record:return False
+            initialize=False
+            if self._server_purchase.receipt_initialization_available(record):
+                statement=chr(10).join((
+                    "Nur wenn du geprüft hast, dass zu diesem Einkauf noch keinerlei Wareneingang erfasst oder anderweitig gebucht wurde, darf der Ledger ausdrücklich eröffnet werden.","",
+                    "Ja: Ich bestätige ausdrücklich, dass keine früheren Eingänge vorliegen.",
+                    "Nein: Interne Bestätigung ohne Ledger. Der Ledger kann später nicht rückwirkend eröffnet werden.",
+                    "Abbrechen: Keine Bestätigung."))
+                decision=QMessageBox.question(self,"Wareneingangsledger eröffnen",statement,
+                    QMessageBox.Yes|QMessageBox.No|QMessageBox.Cancel,QMessageBox.Cancel)
+                if decision==QMessageBox.Cancel:return False
+                initialize=decision==QMessageBox.Yes
+            if not self._server_purchase.can_confirm(record) or self._sel_bestellung()!=record:return False
+            self._server_confirmation=(record,str(uuid4()),initialize)
+        self._server_confirm_running=True;self.tree.setEnabled(False);self.cb_offen.setEnabled(False)
+        self._server_confirm_button.setEnabled(False)
+        self._server_purchase.confirm(self,*self._server_confirmation);return False
+
+    def server_confirmed(self,result):
+        self._server_confirmation=None;self._server_confirm_running=False
+        if self._server_confirm_forced:return
+        self.tree.setEnabled(True);self.cb_offen.setEnabled(True);self._server_confirm_button.setText("Intern bestätigen")
+        self.cb_offen.setChecked(False);self._fuellen()
+        for i in range(self.tree.topLevelItemCount()):
+            item=self.tree.topLevelItem(i)
+            if item.data(0,Qt.UserRole)==result["id"]:self.tree.setCurrentItem(item);break
+        self._sel()
+
+    def server_confirm_failed(self,error):
+        if self._server_confirm_forced:return
+        self._server_confirm_running=False
+        if not getattr(error,"uncertain",True):
+            self._server_confirmation=None;self.tree.setEnabled(True);self.cb_offen.setEnabled(True)
+        self._server_confirm_button.setText("Bestätigung erneut prüfen" if self._server_confirmation else "Intern bestätigen")
+        self._sel();QMessageBox.warning(self,"Interne Einkaufsbestätigung",str(error))
 
     def _sel_bestellung(self):
         sel = self.tree.selectedItems()
         if not sel:
             return None
+        if self._server_purchase:return next((b for b in self._server_purchase.drafts if b["id"]==sel[0].data(0,Qt.UserRole)),None)
         nr = sel[0].text(0)
         return next((b for b in load_bestellungen()
                      if b.get("bestellnr") == nr), None)
 
     def _sel(self):
-        pass
+        record=self._sel_bestellung() if self._server_purchase else None
+        if self._server_receipt_button is not None:
+            self._server_receipt_button.setEnabled(bool(record and not self._server_confirmation and self._server_child is None
+                and self._server_receipt_pending is None and self._server_purchase.can_receipt_preview(record)))
+        if self._server_confirm_button is None:return
+        self._server_confirm_button.setEnabled(bool(self._server_purchase.can_confirm() and not self._server_confirm_running and (self._server_confirmation or (record and not record.get("confirmation") and self._server_purchase.can_confirm(record)))))
 
     def _details(self):
+        if self._server_confirmation:return False
         best = self._sel_bestellung()
         if not best:
             return QMessageBox.information(self, "Bestellung", "Bitte eine Bestellung markieren.")
+        if self._server_purchase:
+            self._server_child=BestellungDialog(self,server=self._server_purchase,existing=best)
+            try:self._server_child.exec()
+            finally:self._server_child.deleteLater();self._server_child=None
+            self._fuellen();return
         BestellAbgleichDialog(self, best.get("id")).exec()
         self.extern_refresh()
         self._fuellen()
@@ -950,6 +1164,13 @@ class BestelluebersichtDialog(_DialogBasis):
         nur_offen = self.cb_offen.isChecked()
         self.tree.setSortingEnabled(False)
         self.tree.clear()
+        if self._server_purchase:
+            for b in self._server_purchase.drafts:
+                data=b["data"];confirmation=b.get("confirmation")
+                if confirmation and nur_offen:continue
+                label=confirmation["reference"] if confirmation else b["id"][:8]
+                item=QTreeWidgetItem([label,str(b["revision"]),data["supplier_snapshot"]["name"],str(len(data["lines"])),data["total"],"Intern bestätigt" if confirmation else "Entwurf"]);item.setToolTip(0,label if confirmation else b["id"]);item.setData(0,Qt.UserRole,b["id"]);self.tree.addTopLevelItem(item)
+            self.tree.setSortingEnabled(True);self._sel();return
         for b in load_bestellungen():
             if nur_offen and b.get("status") not in ("offen", "teilgeliefert"):
                 continue
@@ -966,6 +1187,12 @@ class BestelluebersichtDialog(_DialogBasis):
         self.tree.setSortingEnabled(True)
 
     def _eingang(self):
+        if self._server_purchase:
+            record=self._sel_bestellung()
+            if (not record or self._server_confirmation or self._server_child is not None or self._server_receipt_pending is not None
+                    or not self._server_purchase.can_receipt_preview(record)):return False
+            self._server_receipt_pending=record;self._sel()
+            self._server_purchase.receipt_context(self,record);return False
         best = self._sel_bestellung()
         if not best:
             return QMessageBox.information(
@@ -977,7 +1204,28 @@ class BestelluebersichtDialog(_DialogBasis):
                 "Diese Bestellung ist bereits geliefert.")
         self._details()
 
+    def server_receipt_ready(self,record,context):
+        try:
+            if not self.isVisible() or self._server_receipt_pending!=record:return
+            self._server_receipt_pending=None
+            if self._sel_bestellung()!=record or not self._server_purchase.can_receipt_preview(record):self._sel();return
+            self._server_child=BestellAbgleichDialog(self,record["id"],server=self._server_purchase,record=record,context=context)
+            self._sel()
+            try:self._server_child.exec()
+            finally:
+                self._server_child.deleteLater();self._server_child=None;self._sel()
+        except RuntimeError:
+            self._server_receipt_pending=None
+
+    def server_receipt_failed(self,error):
+        try:
+            if not self.isVisible() or self._server_receipt_pending is None:return
+            self._server_receipt_pending=None;self._sel()
+            QMessageBox.warning(self,"Wareneingangsprüfung",str(error))
+        except RuntimeError:pass
+
     def _loeschen(self):
+        if self._server_purchase:return False
         best = self._sel_bestellung()
         if not best:
             return QMessageBox.information(
@@ -995,14 +1243,153 @@ class BestelluebersichtDialog(_DialogBasis):
 
 
 
+
 class BestellAbgleichDialog(_DialogBasis):
     """Positionsweiser Vergleich bestellt/geliefert/offen + Teillieferung."""
 
-    def __init__(self, host, bestell_id):
-        super().__init__(host, "Bestellung – Lieferabgleich", 950, 620)
+    def __init__(self, host, bestell_id, *, server=None,record=None,context=None):
+        super().__init__(host, "Bestellung - Lieferabgleich", 950, 620)
         self.bestell_id = bestell_id
-        self._laden()
+        self._server_receipt=server
+        self._server_record=record
+        self._server_context=context
+        self._server_preview_running=False;self._server_receipt_closed=False;self._server_result=None;self._server_context_stale=False
+        self._server_actual=bool(context and context.get("receipt_initialized") is True)
+        self._server_book_pending=None
+        if server:self._laden_server()
+        else:self._laden()
         self.unten()
+
+    def _laden_server(self):
+        context=self._server_context
+        self.v.addWidget(QLabel(f"Interne Referenz: {context['confirmation_reference']}  |  Lieferant: {context['supplier_snapshot']['name']}"))
+        notice=QLabel("Explizit eröffneter Eingangsledger: verknüpfte Eingänge seit dem bestätigten Öffnungsnachweis. Andere Lagerbuchungen werden nicht zugerechnet." if self._server_actual else "Nur Teillieferung prüfen. Tatsächlich eingegangene Mengen sind nicht zentral zugeordnet. Keine Buchung oder Reservierung.")
+        notice.setWordWrap(True);self.v.addWidget(notice)
+        self.table=QTableWidget(len(context["lines"]),6)
+        self.table.setHorizontalHeaderLabels(["Artikel","Bestätigt","Verknüpft gebucht","Noch offen","Einzel-EK","Jetzt buchen"] if self._server_actual else ["Artikel","Bestätigt","Eingegangen","Rest (Vorschau)","Einzel-EK","Prüfmenge"])
+        self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.table.setAlternatingRowColors(True);self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._inputs=[]
+        for i,line in enumerate(context["lines"]):
+            product=line["product_snapshot"]
+            cols=(f"{product['artikelnr']} - {product['name']}",line["ordered_quantity"],line["actual_received"] if self._server_actual else "Nicht ermittelt",line.get("remaining_quantity",line["ordered_quantity"]),line["unit_ek"])
+            for col,value in enumerate(cols):
+                item=QTableWidgetItem(value);item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if col>0:item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
+                self.table.setItem(i,col,item)
+            qty=QDoubleSpinBox();qty.setDecimals(3);qty.setMaximum(float(line.get("remaining_quantity",line["ordered_quantity"])));qty.setValue(0)
+            self.table.setCellWidget(i,5,qty);self._inputs.append(qty)
+        self.v.addWidget(self.table,1)
+        actions=QHBoxLayout();actions.addWidget(QLabel("Lagerort:"))
+        self.lagerort=QComboBox();self.lagerort.addItem("Lagerort auswählen",None)
+        for site in context["sites"]:self.lagerort.addItem(site["name"],site["id"])
+        actions.addWidget(self.lagerort)
+        self._server_delivery_reference=None
+        if self._server_actual:
+            actions.addWidget(QLabel("Lieferbeleg:"))
+            self._server_delivery_reference=QLineEdit();self._server_delivery_reference.setMaxLength(160)
+            self._server_delivery_reference.setPlaceholderText("Eindeutige Lieferscheinreferenz");actions.addWidget(self._server_delivery_reference)
+        actions.addStretch()
+        self._server_preview_button=QPushButton("Wareneingang buchen" if self._server_actual else "Teillieferung prüfen");self._server_preview_button.clicked.connect(self._buchen)
+        actions.addWidget(self._server_preview_button);self.v.addLayout(actions)
+        self._server_status=QLabel("Mengen und Lagerort auswählen.");self._server_status.setWordWrap(True);self.v.addWidget(self._server_status)
+        for qty in self._inputs:qty.valueChanged.connect(self._server_input_changed)
+        self.lagerort.currentIndexChanged.connect(self._server_input_changed)
+        if self._server_delivery_reference:self._server_delivery_reference.textChanged.connect(self._server_input_changed)
+        self._server_input_changed()
+
+    def _server_can_submit(self):
+        base=bool(self.lagerort.currentData() and any(q.value()>0 for q in self._inputs))
+        if self._server_actual:
+            return base and bool(self._server_delivery_reference.text().strip()) and self._server_receipt.can_book_receipt(self._server_context)
+        return base
+
+    def _server_input_changed(self,*_):
+        if self._server_preview_running or self._server_context_stale or self._server_book_pending:return
+        self._server_result=None
+        for line in self._server_context["lines"]:self.table.item(line["position"],3).setText(line.get("remaining_quantity",line["ordered_quantity"]))
+        self._server_status.setText("Lieferbeleg, tatsächliche Teilmenge und Lagerort erforderlich." if self._server_actual else "Noch nicht geprüft; keine Buchung.")
+        self._server_preview_button.setEnabled(self._server_can_submit())
+
+    def _server_set_running(self,value):
+        self._server_preview_running=value
+        for control in (*self._inputs,self.lagerort,*([self._server_delivery_reference] if self._server_delivery_reference else [])):control.setEnabled(not value)
+        self._server_preview_button.setEnabled(not value and self._server_can_submit())
+
+    def server_preview_ready(self,result):
+        try:
+            if self._server_receipt_closed or not self._server_preview_running or not self.isVisible():return
+            self._server_set_running(False);self._server_result=result
+            for line in result["lines"]:self.table.item(line["position"],3).setText(line["remaining_if_proposed"])
+            self._server_status.setText("Geprüft: Rest nach vorgeschlagener Menge. Kein Wareneingang gebucht oder reserviert.")
+        except RuntimeError:pass
+
+    def server_preview_failed(self,error):
+        try:
+            if self._server_receipt_closed or not self.isVisible():return
+            self._server_set_running(False);self._server_result=None
+            for line in self._server_context["lines"]:self.table.item(line["position"],3).setText(line["ordered_quantity"])
+            self._server_status.setText(str(error))
+            if getattr(error,"status",None) in (404,409,412):
+                self._server_context_stale=True;self._server_preview_button.setEnabled(False)
+                self._server_status.setText("Prüfkontext geändert. Lieferabgleich schließen und neu öffnen.")
+        except RuntimeError:pass
+
+    def _server_book(self):
+        if self._server_preview_running or self._server_context_stale or not self._server_receipt.can_book_receipt(self._server_context):return False
+        if self._server_book_pending is None:
+            if not self._server_can_submit():return False
+            quantities={i:f"{spin.value():.3f}" for i,spin in enumerate(self._inputs) if spin.value()>0}
+            site=self.lagerort.currentData();reference=self._server_delivery_reference.text().strip()
+            rows=[f"{i+1}. {self._server_context['lines'][i]['product_snapshot']['name']}: {qty}" for i,qty in quantities.items()]
+            explanation=chr(10).join((f"Lagerort: {self.lagerort.currentText()}",f"Lieferbeleg: {reference}","",*rows,"","Diese Mengen jetzt tatsächlich in den zentralen Lagerbestand buchen?"))
+            if QMessageBox.question(self,"Verbindlichen Wareneingang bestätigen",explanation,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return False
+            if not self._server_receipt.can_book_receipt(self._server_context) or self.lagerort.currentData()!=site or self._server_delivery_reference.text().strip()!=reference:return False
+            from uuid import uuid4
+            self._server_book_pending=(site,quantities,reference,str(uuid4()))
+        self._server_set_running(True);self._server_status.setText("Wareneingang wird übertragen.")
+        self._server_receipt.book_receipt(self,self._server_record,self._server_context,*self._server_book_pending)
+        return False
+
+    def server_receipt_booked(self,result):
+        try:
+            if self._server_receipt_closed or not self.isVisible():return
+            self._server_preview_running=False;self._server_book_pending=None;self._server_result=result;self._server_context_stale=True
+            for line in result["remaining"]:
+                self.table.item(line["position"],2).setText(line["actual_received"])
+                self.table.item(line["position"],3).setText(line["remaining_quantity"])
+            self._server_preview_button.setEnabled(False)
+            self._server_status.setText("Wareneingang bestätigt und im zentralen Bestand verbucht. Für weitere Teillieferung Lieferabgleich neu öffnen.")
+        except RuntimeError:pass
+
+    def server_receipt_book_failed(self,error):
+        try:
+            if self._server_receipt_closed or not self.isVisible():return
+            self._server_preview_running=False
+            if getattr(error,"uncertain",False):
+                self._server_preview_button.setText("Dieselbe Buchung erneut übertragen")
+                self._server_preview_button.setEnabled(True)
+                self._server_status.setText("Buchung nicht eindeutig bestätigt. Nur dieselbe Buchung erneut übertragen; keine neue Lieferbelegreferenz verwenden.")
+            else:
+                self._server_book_pending=None
+                self._server_preview_button.setText("Wareneingang buchen")
+                self._server_set_running(False)
+                self._server_status.setText(str(error))
+                if getattr(error,"status",None) in (404,409,412):
+                    self._server_context_stale=True;self._server_preview_button.setEnabled(False)
+                    self._server_status.setText(str(error)+" Lieferabgleich neu öffnen und Lieferbeleg prüfen.")
+        except RuntimeError:pass
+
+    def force_close(self):
+        self._server_receipt_closed=True;super().reject()
+
+    def reject(self):
+        if self._server_book_pending and not self._server_receipt_closed:return
+        self._server_receipt_closed=True;super().reject()
+
+    def accept(self):
+        if self._server_book_pending and not self._server_receipt_closed:return
+        self._server_receipt_closed=True;super().accept()
 
     def _laden(self):
         from core.bestellabgleich import bestellt_und_geliefert
@@ -1059,6 +1446,16 @@ class BestellAbgleichDialog(_DialogBasis):
         self.v.addLayout(actions)
 
     def _buchen(self):
+        if self._server_receipt:
+            if self._server_actual:return self._server_book()
+            if self._server_preview_running or self._server_context_stale or not self.lagerort.currentData() or not self._server_receipt.can_receipt_preview(self._server_record):return False
+            quantities={i:f"{spin.value():.3f}" for i,spin in enumerate(self._inputs) if spin.value()>0}
+            if not quantities:return False
+            self._server_result=None
+            for line in self._server_context["lines"]:self.table.item(line["position"],3).setText(line["ordered_quantity"])
+            self._server_set_running(True);self._server_status.setText("Unverbindliche Teillieferung wird geprüft.")
+            self._server_receipt.receipt_preview(self,self._server_record,self._server_context,self.lagerort.currentData(),quantities)
+            return False
         from core.bestellabgleich import buche_bestellung
         mengen = {i: spin.value() for i, spin in enumerate(self._inputs)
                   if spin.value() > 0}

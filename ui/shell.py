@@ -437,13 +437,18 @@ class SidebarShell(TabShellPagesMixin, QWidget):
     """Sidebar + Topbar als Ersatz für QTabWidget (kompatible API)."""
 
     currentChanged = Signal(int)
+    subpage_changed = Signal(str,str)
+    band_visible_changed = Signal(bool)
     company_changed = Signal(str)
     logout_requested = Signal()
     sperren_requested = Signal()
     global_search = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, persist_presentation=True):
         super().__init__(parent)
+        self._persist_presentation=bool(persist_presentation)
+        self._scoped_config={};self._scoped_actions={}
+        self._scoped_owner=None;self._band_sichtbar=False
         self._pages = []           # [{widget, title, btn, visible, sub?, orig?}]
         self._current = -1
         self._current_sub = None   # aktive Seite mit Unterseiten
@@ -679,6 +684,15 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         self.menu_file = QMenu(self.btn_file)
         from ui.ticket_bell import ticket_menu_einrichten
         self.menu_tickets = ticket_menu_einrichten(self.menu_file, self.ticket_bell)
+        self.act_support_ticket=self.ticket_bell.act_support_ticket
+        if not self._persist_presentation:
+            self.act_einstellungen=self.menu_file.addAction("Einstellungen öffnen",self._open_scoped_settings)
+            self.act_glas_arbeitsflaeche=self.menu_file.addAction("Bildschirmfüllend mit Glas\tF11",self._scoped_fullscreen)
+            self.act_glas_arbeitsflaeche.setVisible(False)
+            self.menu_file.aboutToShow.connect(self._scoped_glass_menu)
+            self.menu_file.addSeparator()
+            self.menu_file.addAction("Anwendung sperren",self.sperren_requested.emit)
+            self.menu_file.addAction("Abmelden",self.logout_requested.emit)
         self.btn_file.setMenu(self.menu_file)
         th.insertWidget(0, self.btn_file)
         mv.addWidget(self.topbar)
@@ -714,7 +728,10 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         if self._collapsed:
             btn.setText('')
             btn.setToolTip(title)
-        btn.clicked.connect(lambda _=False, i=idx: self._select_nav(i))
+        if self._persist_presentation:
+            btn.clicked.connect(lambda _=False, i=idx: self._select_nav(i))
+        else:
+            btn.clicked.connect(lambda _=False,button=btn:self._select_nav(next((i for i,p in enumerate(self._pages) if p['btn'] is button),-1)))
         self._insert_nav_item(title, btn)
         self.stack.addWidget(widget)
         self._pages.append({"widget": widget, "title": title, "label": title,
@@ -809,20 +826,22 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         if i < 0:
             return False
         p = self._pages[i]
-        if not p.get("sub"):
+        if not p.get("sub") or (not self._persist_presentation and not p.get("visible",True)):
             return False
         item = next((it for it in p["sub"]["items"]
                      if it["title"] == sub_titel), None)
-        if item is None or (p.get("title") == "Personal"
+        if item is None or ((p.get("title") == "Personal" or not self._persist_presentation)
                             and not item.get("allowed", True)):
             return False
+        guard=getattr(self,'before_subpage_target',None)
+        if not self._persist_presentation and callable(guard) and not guard(sub_titel):return False
         if self._current != i:
             if self.setCurrentIndex(i) is False:
                 return False
         else:
             self._enter_sub_mode(p)
-        self._show_subpage(p, item["widget"], item["title"])
-        return True
+        result=self._show_subpage(p,item["widget"],item["title"])
+        return result is not False
 
     def setTabVisible(self, i, visible):
         if not (0 <= i < len(self._pages)):
@@ -830,6 +849,31 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         p = self._pages[i]
         p["visible"] = bool(visible)
         p["btn"].setVisible(bool(visible))
+        if not self._persist_presentation:self._scoped_group_visibility()
+
+    def _scoped_group_visibility(self):
+        for group,label in self._group_labels.items():
+            visible=any(p.get('visible',True) and GROUPS.get(p['title'],'Weitere')==group for p in self._pages)
+            self._group_visible[group]=visible;label.setVisible(visible and not self._collapsed)
+
+    def _apply_tab_order(self,order):
+        """Stable original sidebar order; button references remain valid."""
+        if not order:return
+        active=self._pages[self._current] if 0<=self._current<len(self._pages) else None
+        rank={title:i for i,title in enumerate(order)}
+        ordered=sorted(self._pages,key=lambda page:rank.get(page['title'],len(rank)))
+        if all(a is b for a,b in zip(self._pages,ordered)):
+            self._scoped_group_visibility();return
+        self._pages=ordered
+        for label in self._group_labels.values():
+            self.nav_lay.removeWidget(label);label.hide();label.deleteLater()
+        self._group_labels.clear();self._group_visible.clear()
+        for i,page in enumerate(self._pages):
+            self.nav_lay.removeWidget(page['btn']);self.stack.removeWidget(page['widget']);self.stack.insertWidget(i,page['widget'])
+        for page in self._pages:
+            self._insert_nav_item(page['title'],page['btn']);page['btn'].setVisible(page.get('visible',True))
+        if active is not None:self._current=self._pages.index(active);self.stack.setCurrentIndex(self._current)
+        self._scoped_group_visibility()
 
     def move_tab(self, von, nach):
         """Tab (Seite + Nav-Button) an eine neue Position verschieben.
@@ -932,6 +976,7 @@ class SidebarShell(TabShellPagesMixin, QWidget):
                 lambda _=False, sp=p, ww=w, tt=t: self._show_subpage(sp, ww, tt))
             items.append({"title": t, "widget": w, "btn": btn,
                           "icon": icon_path})
+        if start is None and not self._persist_presentation:start=0
         if start is None:
             saved = saved_subpage_for(p["title"], titel_liste)
             start = titel_liste.index(saved) if saved else 0
@@ -954,10 +999,10 @@ class SidebarShell(TabShellPagesMixin, QWidget):
             self._enter_sub_mode(p)
 
     def _show_subpage(self, p, widget, title):
-        if p.get("title") == "Personal":
+        if p.get("title") == "Personal" or not self._persist_presentation:
             erlaubte = next((it.get("allowed", True) for it in p["sub"]["items"]
                              if it["widget"] is widget), True)
-            if not erlaubte:
+            if not erlaubte or (not self._persist_presentation and not p.get('visible',True)):
                 return False
         stack = p["sub"]["stack"]
         previous = stack.currentWidget()
@@ -965,6 +1010,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         if (p.get("title") == "Einstellungen" and previous is not None and previous is not widget
                 and before is not None and not before(previous)):
             return False
+        target_guard=getattr(self,'before_subpage_target',None)
+        if not self._persist_presentation and previous is not widget and callable(target_guard) and not target_guard(title):return False
         stack.setCurrentWidget(widget)
         p["sub"]["current"] = next((k for k, it in
                                     enumerate(p["sub"]["items"])
@@ -980,7 +1027,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
                 btn.style().unpolish(btn)
                 btn.style().polish(btn)
         self.lbl_sub.setText(title)
-        merke_unterseite(p["title"], title)
+        if self._persist_presentation:merke_unterseite(p["title"],title)
+        else:self.subpage_changed.emit(p["title"],title)
         self.zustand_aktualisieren()
         # Beim Unterseitenwechsel nur die nun sichtbare Personalseite laden.
         # Der Controller darf in der Sidebar vom Modul-Stack entkoppelt sein.
@@ -989,6 +1037,22 @@ class SidebarShell(TabShellPagesMixin, QWidget):
             auffrischen = getattr(controller, "refresh_sichtbar", None)
             if callable(auffrischen):
                 auffrischen(title)
+
+    def set_subpage_availability(self,module,allowed_titles):
+        page=next((p for p in self._pages if p['title']==module),None)
+        if not page or not page.get('sub'):return
+        sub=page['sub']
+        for item in sub['items']:
+            item['allowed']=item['title'] in allowed_titles
+            item['btn'].setVisible(item['allowed'] and self._current_sub is page)
+            item['widget'].setEnabled(item['allowed'])
+        if not sub['items'][sub['current']].get('allowed',True):
+            target=next((i for i,it in enumerate(sub['items']) if it['allowed']),None)
+            if target is not None:
+                sub['current']=target
+                if self._current_sub is page:
+                    item=sub['items'][target];self._show_subpage(page,item['widget'],item['title'])
+                else:sub['stack'].setCurrentWidget(sub['items'][target]['widget'])
 
     def personal_navigationsmodus_aktualisieren(self):
         """Synchronisiert Personal-Unterseiten mit der Sessionberechtigung.
@@ -1088,6 +1152,14 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         from ui.wws_actions import UNABHAENGIGE_WWS_AKTIONEN
         menu = self.actions_menu
         menu.clear()
+        if not self._persist_presentation:
+            # Native compact ribbon owns the exact scoped command list.
+            for button,spec in self.command_ribbon.buttons:
+                if button.isHidden() and button not in self.command_ribbon.hidden_commands:continue
+                action=menu.addAction(button.icon(),spec['label']);action.setEnabled(button.isEnabled())
+                action.triggered.connect(lambda _=False,b=button:b.click())
+            if not menu.actions():menu.addAction('Aktionen direkt im Inhalt').setEnabled(False)
+            return
         if self._current < 0:
             return
         page = self._pages[self._current]
@@ -1136,7 +1208,7 @@ class SidebarShell(TabShellPagesMixin, QWidget):
                 for item in page['sub']['items']:
                     if not item.get('allowed', True):
                         continue
-                    if page['title'] == 'Warenwirtschaft':
+                    if self._persist_presentation and page['title'] == 'Warenwirtschaft':
                         mode = getattr(self.window(), '_wws_modus', lambda: 'erweitert')()
                         if (mode == 'simpel') != (item['title'] == 'Artikel'):
                             continue
@@ -1155,11 +1227,42 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         return (0 <= self._current < len(self._pages)
                 and self._pages[self._current]['title'] == 'Kassenverwaltung')
 
+    def configure(self,config,*,actions=None):
+        """Explicit scoped command provider; never load local Ribbon settings."""
+        if self._persist_presentation:return
+        self._scoped_owner=self.window()
+        self._scoped_config=dict(config);self._scoped_actions=dict(actions or {})
+        self._refresh_commands()
+
+    def clear_scoped_commands(self):
+        if self._persist_presentation:return
+        self._commands_timer.stop()
+        self._scoped_config={};self._scoped_actions={}
+        self.command_ribbon.configure([],{},config={});self._band_sichtbar=False
+        for menu in (self.actions_menu,self.navigation_menu,self.menu_file,self.command_ribbon.menu):
+            menu.hide()
+            if menu is not self.menu_file:menu.clear()
+
+    def _open_scoped_settings(self):
+        i=next((i for i,p in enumerate(self._pages) if p['title']=='Einstellungen' and p.get('visible',True)),-1)
+        if i>=0:self.setCurrentIndex(i)
+
+    def _scoped_fullscreen(self):
+        callback=getattr(self.window(),'_vollbild_umschalten',None)
+        if callable(callback):callback()
+
+    def _scoped_glass_menu(self):
+        glas=getattr(self.window(),'fensterglas',None)
+        allowed=bool(glas and glas.arbeitsflaeche_verfuegbar())
+        self.act_glas_arbeitsflaeche.setVisible(allowed)
+        if allowed:self.act_glas_arbeitsflaeche.setText('Fenstergröße wiederherstellen\tF11' if glas.arbeitsflaeche_aktiv() else 'Bildschirmfüllend mit Glas\tF11')
+
     def _refresh_commands(self):
         window = self.window()
         if getattr(window, 'tabs', self) is not self:
             return
-        actions = getattr(window, '_ribbon_aktionen', None)
+        if not self._persist_presentation and window is not self._scoped_owner:return
+        actions = (getattr(window, '_ribbon_aktionen', None) if self._persist_presentation else self._scoped_actions)
         if actions is None or self._current < 0:
             return
         page = self._pages[self._current]
@@ -1174,15 +1277,17 @@ class SidebarShell(TabShellPagesMixin, QWidget):
                     titles.insert(0, abschnitt)
             else:
                 titles.insert(0, unterseite)
-        self.command_ribbon.configure(titles, actions)
+        self.command_ribbon.configure(titles,actions,config=None if self._persist_presentation else self._scoped_config)
         state = self.command_ribbon.has_commands
         context = (tuple(titles), self.command_ribbon._signature)
         if state != self._command_state or context != getattr(self, '_command_context', None):
             self._command_state = state
             self._command_context = context
-            setter = getattr(window, '_hide_native_buttons_for', None)
-            if callable(setter):
-                setter(state)
+            if not self._persist_presentation:
+                self._band_sichtbar=state;self.band_visible_changed.emit(state)
+            else:
+                setter = getattr(window, '_hide_native_buttons_for', None)
+                if callable(setter):setter(state)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

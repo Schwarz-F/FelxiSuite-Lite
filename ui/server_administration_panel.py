@@ -12,6 +12,21 @@ COUNT_LABELS={"customers":"Kunden","products":"Artikel","suppliers":"Lieferanten
               "members":"Zugeordnete Benutzer","active_sessions":"Aktive Sitzungen","attachments":"Entwurfsanlagen",
               "confirmed_orders":"Interne Bestätigungen","followup_drafts":"Folgebelegentwürfe","inventory_sites":"Aktive Lagerorte","designs":"Zentrale Vorlagen / Briefköpfe","confirmation_archive":"Archivierte Bestellbestätigungen"}
 FEATURE_LABELS={"inventory":"Lagerpilot","internal_order":"Interne Auftragsbestätigung","followup_draft":"Folgebelegentwürfe","document_design":"Zentrale Vorlagen","confirmation_archive":"Bestätigungsarchiv"}
+COUNT_LABELS.update(archived_customers="Davon archivierte Kunden",invoice_drafts="Eigenständige Rechnungsentwürfe",purchase_drafts="Einkaufsvorgänge",inventory_site_details="Aktive Lagerorte mit Details",cash_float_profiles="Aktive Wechselgeldprofile",purchase_internal_confirmations="Davon intern bestätigte Einkäufe",contract_drafts="Vertragsentwürfe",personal_master="Personalstammdaten",travel_drafts="Reiseplanungsentwürfe")
+COUNT_LABELS.update(creditor_invoice_drafts="Eingangsrechnungsentwürfe")
+FEATURE_LABELS.update(cash_cart_draft="Privater Kassenentwurf",supplier_references="Lieferantenreferenzen",travel_provider_lists="Reiseanbieterlisten",creditor_invoice_drafts="Eingangsrechnungsentwürfe",creditor_invoice_draft_preview="Kreditorenentwurfs-Vorschau")
+FEATURE_LABELS.update(inventory_custom_stock_reports="Zentrale benutzerdefinierte Bestandsreports",inventory_custom_journal_reports="Zentrale benutzerdefinierte Lagerjournalreports")
+FEATURE_LABELS.update(membership_role_mutation_rehearsal="Synthetische Rollenwechselprobe")
+FEATURE_LABELS.update(central_mail_history_browse="Begrenzte historische IMAP-Lesesicht")
+FEATURE_LABELS.update(central_inbox_move="Explizites Mail-Verschieben (UID MOVE)")
+FEATURE_LABELS.update(travel_clarification="Reise-Klaerungsregister (bewusst freigegeben)")
+FEATURE_LABELS.update(invoice_settlement_rehearsal="Synthetische Rechnungsabgleichsprobe")
+FEATURE_LABELS.update(travel_mail_response_proposal="Reise-Mail-Rueckmeldung (nur Pruefvorschlag)")
+FEATURE_LABELS.update(cash_lifecycle_rehearsal="Synthetische Kassenlebenszyklusprobe",central_compose_attachment_dispatch="Expliziter Mailanlagen-Versandpilot")
+FEATURE_LABELS.update(inventory_count_history="Inventurbeleg-Historie (lesend)",central_compose_attachment_rehearsal="Anlagen-Versandprobe (ohne Versand)",membership_role_preflight="Rollenwechsel-Pruefung (ohne Aenderung)")
+FEATURE_LABELS.update(supplier_reference_edit="Verknuepfte Lieferanten bearbeiten",purchase_supplier_sources="Einkauf: Kunden/Firmen als Lieferanten",mail_public_pdf="Oeffentliche Mail-PDF-Anlagen",cash_shortcut_profiles="Kassen-Shortcutprofile",creditor_invoice_original_proofs="Kreditoren-Originalbelege",inventory_transfer_context="Revisionsgesicherte Umlagerung",inventory_count_preview="Ungebuchte Inventurvorschau",purchase_typed_confirmation="Typisierte interne Einkaufsbestaetigung",purchase_receipt_preview="Ungebuchte Wareneingangsvorschau",central_compose_drafts="Private ungesendete Mailentwuerfe",central_compose_send="Expliziter Textmail-Versandpilot",cash_tender_preview="Ungebuchte Zahlartenvorschau",travel_contract_drafts="Reisevertragsentwuerfe aus Planung",travel_contract_invoice_drafts="Rechnungsentwuerfe aus Reisevertrag",purchase_linked_receipt="Verbindlicher Wareneingangspilot",central_compose_send_multi="Textmail an mehrere Empfänger",travel_contract_invoice_draft_preview="Reisevertrags-Rechnungsentwurf: Vorschau",inventory_count_commit="Verbindlicher Inventurabschluss-Pilot",central_compose_attachments="Private Mailentwurfsanhänge",invoice_issuance_rehearsal="Synthetische Rechnungsausstellungsprobe")
+FEATURE_LABELS.update(cash_cart_prepare="Kassen-Warenkorbvorbereitung",mail_associations="Private Mail-Verknüpfungen",contract_draft_preview="Vertragsentwurfs-Vorschau",travel_draft_preview="Reiseplanungsentwurfs-Vorschau")
+FEATURE_LABELS.update(central_inbox="Zentraler Mailposteingang",central_inbox_seen="Mail-Lesestatus",confirmation_mail_send="Archiv-Mailversand",cash_float_profiles="Zentrale Wechselgeldprofile",contract_drafts="Vertragsentwürfe",personal_master="Personalstammdaten",travel_drafts="Reiseplanungsentwürfe")
 
 
 def _local_time(value):

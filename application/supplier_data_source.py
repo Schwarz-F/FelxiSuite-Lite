@@ -18,22 +18,27 @@ NUMERIC_FIELDS = frozenset("zahlungsziel_tage skonto_prozent skonto_tage".split(
 class ServerSupplierDataSource:
     read_only = True
 
-    def __init__(self):
+    def __init__(self, *, reference_edit=False):
+        self.reference_edit=bool(reference_edit)
         self._scope = None
         self.read_only = True
         self._can_write = False
+        self._source_writes=frozenset()
         self._generation = 0
         self._rows = []
         self._records = {}
+        self._reference_rows=[]
         self.truncated = False
 
     def clear(self):
         self._generation += 1
         self.read_only = True
         self._can_write = False
+        self._source_writes=frozenset()
         self._scope = None
         self._rows = []
         self._records = {}
+        self._reference_rows=[]
         self.truncated = False
 
     def begin(self, session):
@@ -47,12 +52,15 @@ class ServerSupplierDataSource:
             raise ValueError("Unternehmenskontext nicht eindeutig.")
         self._scope = scope
         self._can_write = session.allowed("suppliers", "write")
+        self._source_writes=frozenset(kind for kind in ("customers","company-profile") if session.allowed(kind,"write"))
         return self._generation, scope
 
     def receive(self, ticket, result):
         if self._scope is None or ticket != (self._generation, self._scope):
             return False
-        rows, truncated = result
+        rows, truncated = result[:2]
+        from services.server_supplier_references import checked_registry
+        references,ref_truncated = checked_registry(result[2],self._scope) if len(result)==3 else ([],False)
         if type(rows) is not list or type(truncated) is not bool:
             raise ValueError("Ungueltige Lieferantenliste.")
         records, received, identities = {}, [], set()
@@ -82,11 +90,34 @@ class ServerSupplierDataSource:
             records[nr] = {"id":ident, "revision":entry["revision"], "data":deepcopy(data)}
             received.append({**data, "id": ident})
         self._records, self._rows = records, received
-        self.truncated = truncated
+        self._reference_rows=references
+        self.truncated = truncated or ref_truncated
         return True
 
     def suppliers(self):
         return deepcopy(self._rows)
+
+    def register_suppliers(self):
+        # Purchasing receives only canonical suppliers via suppliers().
+        return deepcopy(self._rows+self._reference_rows)
+
+    def reference_fields(self, record):
+        from services.server_supplier_references import edit_fields
+        if not self.reference_edit or self.read_only or self._scope is None or record.get("source_kind") not in self._source_writes:
+            return frozenset()
+        if sum(r==record for r in self._reference_rows)!=1:return frozenset()
+        return edit_fields(record["source_kind"])
+
+    def prepare_reference(self, record, changes, *, revoke=False):
+        fields=self.reference_fields(record)
+        if not fields:raise PermissionError("Keine Berechtigung fuer den Ursprung.")
+        if type(revoke) is not bool or type(changes) is not dict or set(changes)-fields or revoke==bool(changes):
+            raise ValueError("Ungueltige Referenzaenderung.")
+        if any(type(v) is not str or len(v)>500 or "\x00" in v for v in changes.values()):
+            raise ValueError("Ungueltiges Referenzfeld.")
+        return {"resource":"supplier-reference","source_kind":record["source_kind"],"ident":record["source_id"],
+                "revision":record["source_revision"],"data":{"changes":dict(changes),"revoke":revoke},
+                "key":str(uuid4()),"in_flight":False}
 
     def revision(self, number):
         record = self._records.get(number)

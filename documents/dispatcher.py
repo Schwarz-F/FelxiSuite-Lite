@@ -26,6 +26,10 @@ def _titel_label_vorlage(rec):
     cfg = doktyp(typ)
     vorlage = cfg.get("word_layout", "standard")
     titel = rec.get("pdf_titel_override") or cfg.get("pdf_titel") or typ
+    from core.beleg_regeln import ist_eingang
+    if typ in ("Rechnung","Eingangsrechnung") and ist_eingang(rec):
+        return ("Rückzahlung" if rec.get("rueckzahlung_fuer_id") else "Eingangsrechnung",
+                "Rückzahlungs-Nr." if rec.get("rueckzahlung_fuer_id") else "Erfassungs-Nr.", "rechnung_kompakt")
     if typ == "Bestellung" and rec.get("auftragsart"):
         from core.auftragstypen import auftragsart_cfg
         art_cfg = auftragsart_cfg(rec["auftragsart"])
@@ -46,7 +50,7 @@ def _titel_label_vorlage(rec):
     if vorlage == "gutschein":
         return ("GUTSCHEIN", "Gutschein-Nr.", vorlage)
     if vorlage == "quittung":
-        return (cfg.get("pdf_titel") or "Quittung", "Quittungs-Nr.",
+        return (rec.get("pdf_titel_override") or cfg.get("pdf_titel") or "Quittung", "Quittungs-Nr.",
                 vorlage)
     if vorlage == "brief":
         return (titel, "Nummer", vorlage)
@@ -90,6 +94,8 @@ def zahlungs_zeilen(rec, cfg, vorlage):
     Kassenbons (und Kassen-Rechnungen): Die TSE-Daten wandern als
     eigene Zeilen in den Zahlungsblock — auf dem PDF rechtbündig
     unterhalb des Belegs (kasse.tse-Platzhalter, mehrzeilig)."""
+    from core.beleg_regeln import ist_eingang
+    if rec.get("typ") in ("Rechnung","Eingangsrechnung") and ist_eingang(rec):return []
     if rec.get("typ") == "Kassenbon":
         kasse = rec.get("kasse") or {}
         tse = kasse.get("tse") or {}
@@ -145,13 +151,14 @@ def meta_fuer(app, rec):
     typ = rec.get("typ", "Beleg")
     cfg = doktyp(typ)
     titel, nummer_label, vorlage = _titel_label_vorlage(rec)
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
     meta = {
         "titel": titel,
         "betreff": str(rec.get("betreff") or titel),
         "nummer": rec.get("rechnungsnummer", ""),
         "nummer_label": nummer_label,
         "datum": rec.get("datum", ""),
-        "bearbeiter": rec.get("bearbeiter", ""),
+        "bearbeiter": dokument_issuer(rec),
         "zahlung_zeilen": zahlungs_zeilen(rec, cfg, vorlage),
     }
     # Betreff und Leistungsdatum gehören zum fertigen Druckbild, nicht
@@ -175,6 +182,17 @@ def meta_fuer(app, rec):
                                       + " bis " + leistungsangaben["leistungszeitraum_bis"])
         # Liefer-/Leistungsdatum ist ein eigenständiges Metadatum. Nicht an
         # den Titel hängen: die Belegkopf-Vorlagen zeigen es unter „Fällig am“.
+    from core.beleg_regeln import ist_eingang
+    if typ in ("Rechnung","Eingangsrechnung") and ist_eingang(rec):
+        from core.berechnung import compute_tax_breakdown
+        from decimal import Decimal
+        groups=compute_tax_breakdown(rec.get("items") or [])
+        raw=lambda key:sum((Decimal(str(g[key])) for g in groups),Decimal(0))
+        gross=Decimal(str(rec.get("gesamtbetrag") if rec.get("gesamtbetrag") is not None else raw("brutto")))
+        settled=Decimal(str(rec.get("bezahlter_betrag") or 0))
+        fmt=lambda wert:f"{wert:.2f} EUR".replace(".",",")
+        meta.update({k:str(rec.get(k) or "") for k in ("originalbelegnummer","originalbelegdatum","eingangsdatum","kostenkategorie","zahlungsreferenz")})
+        meta.update(eingang_gesamt=fmt(gross),eingang_netto=fmt(raw("netto")),eingang_mwst=fmt(raw("mwst")),eingang_offen=fmt(max(Decimal(0),gross-settled)),zahlung_zeilen=[])
     meta["referenz"] = belegreferenz(rec, meta["nummer"])
     if rec.get("faellig"):
         meta["faellig"] = rec["faellig"]
@@ -385,18 +403,14 @@ def _docx_fuer(app, rec, path, firma_override=None):
 
 
 def docx_fuer(app, rec, path, firma_override=None, *, tse_anhang=True):
-    """DOCX mit optionalem Nachweis für reine Word-Ausgaben.
+    """Word-Ausgabe; tse_anhang bleibt nur aus Aufrufkompatibilitaet.
 
-    Für PDF-Vorschau/Export wird erst die PDF-Datei konvertiert und der
-    TSE-Text dort in freie Fläche eingefügt. Andernfalls würde ein langer
-    Tabellenblock schon in Word unnötig eine weitere Seite erzwingen.
+    Historische TSE-Daten werden nicht erneut als Overlay hinzugefuegt.
+    POS-Vorlagen behalten ihre eigenen verschachtelten Kassendaten.
     """
     from core.sammelrechnung import ist_sammelbeleg
     if ist_sammelbeleg(rec):raise ValueError("Sammelbelege können nicht als neue Word-Rechnung ausgegeben werden.")
     result = _docx_fuer(app, rec, path, firma_override=firma_override)
-    if tse_anhang and (rec or {}).get("tse") and not (rec or {}).get("kasse"):
-        from services.tse_ausgabe import docx_tse_hinzufuegen
-        docx_tse_hinzufuegen(rec, path)
     return result
 
 
@@ -439,25 +453,9 @@ def reportlab_vorlage(path, vorlage, company, recipient, meta, items,
                     kompositionsstatus['integriert'] = True
             return build_reisevergleich_pdf(path, company=company, recipient=recipient,
                                             meta=meta, record=rec)
-    # Eingebautes Brieflayout: physische DIN-Geometrie statt der
-    # allgemeinen Word-Vorlage (deren Briefkopf sonst doppelt erscheint).
-    # Individuelle Word- und ReportLab-Designervorlagen bleiben bevorzugt.
-    if vorlage == 'brief' and not (rec or {}).get('kasse'):
-        from pathlib import Path
-        pfad = word_template_path('brief')
-        builtin = Path(__file__).resolve().parent / 'templates' / 'brief.docx'
-        if not pfad or Path(pfad).resolve() == builtin.resolve():
-            from pdfs.dokumente import build_brief_pdf
-            data = _data_aufbau(app, rec or {}, meta, vorlage) if app else {}
-            build_brief_pdf(path, company, recipient, meta, items,
-                            titel=meta.get('titel', typ),
-                            intro_text=meta.get('intro_text', ''),
-                            footer_notes=footer_notes,
-                            preise=bool(data.get('pdf_preise', True)),
-                            unterschrift=bool(data.get('pdf_unterschrift', False)),
-                            umschlag=(rec or {}).get('umschlag', 'din-lang'),
-                            brief_form=(rec or {}).get('brief_form', 'B'))
-            return path
+    # Standardbriefe verwenden wie alle anderen Systemlayouts den
+    # gemeinsamen editierbaren ReportLab-Entwurf. DIN-Geometrie und
+    # Briefkopf kommen aus dem genau gewählten Ausgabeformat.
     if not (typ.lower().startswith(("kasse", "tse")) or (rec or {}).get("kasse")) and word_template_path(vorlage):
         from services.docx_reportlab_import import render_pdf
         record = {**(rec or {}), "items": items, "empfaenger": recipient, "footer_notes": footer_notes}
@@ -659,10 +657,9 @@ def _reportlab_fuer(app, rec, path, firma_override=None, *, nachbearbeiten):
 
 
 def reportlab_fuer(app, rec, path, firma_override=None):
-    """ReportLab-Ausgabe jeder Vorlage mit bedingtem TSE-Nachweis.
+    """ReportLab-Ausgabe ohne nachtraeglichen normalen TSE-Overlay.
 
-    Auch direkte Aufrufe (ohne PdfService) erhalten den identischen Block.
-    Kassenbons besitzen ihren eigenen unveränderten TSE-Ausgabeweg.
+    Kassenvorgaenge behalten den eigenen Ausgabeweg mit kasse.tse.
     """
     from core.sammelrechnung import ist_sammelbeleg
     if ist_sammelbeleg(rec):
@@ -672,9 +669,6 @@ def reportlab_fuer(app, rec, path, firma_override=None):
         from documents.brief_ausgabe import brief_pdf_anpassen
         brief_pdf_anpassen(path, rec, firma=rec.get('firma_snapshot')
                            or (app.get_company_data() if hasattr(app, 'get_company_data') else {}))
-        if rec.get("tse") and not rec.get("kasse"):
-            from services.tse_ausgabe import pdf_tse_hinzufuegen
-            pdf_tse_hinzufuegen(rec, path, raender=raender)
 
     return _reportlab_fuer(app, rec, path, firma_override=firma_override,
                           nachbearbeiten=nachbearbeiten)

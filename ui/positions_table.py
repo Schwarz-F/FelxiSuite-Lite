@@ -120,7 +120,7 @@ class EditablePositionsTable:
             if getattr(self.table,"_rabattspalte",False):
                 cfg=getattr(self,"cfg",None)
                 self.table.setColumnHidden(7,cfg is not None and not cfg.get("rabatt_erlaubt"))
-            fuelle_positionstabelle(self.table, self.items)
+            fuelle_positionstabelle(self.table, self.items, anzahlungen=getattr(self, '_anzahlungen', ()))
             from ui.positions_dates import render_dates
             render_dates(self, 6)
         finally:
@@ -181,6 +181,10 @@ class EditablePositionsTable:
     def _remove_item(self):
         rows = sorted({i.row() for i in self.table.selectedIndexes()},
                       reverse=True)
+        if any(r >= len(self.items) for r in rows):
+            if len(rows) == 1 and hasattr(self, "_anzahlung_position_entfernen"):
+                self._anzahlung_position_entfernen(rows[0])
+            return
         vorher = list(self.items)
         auswahl_entfernen(self.items,rows)
         hook = getattr(self, "_rabatt_positionen_geaendert", None)
@@ -194,7 +198,7 @@ class EditablePositionsTable:
             return
         r = rows[0]
         n = r + delta
-        if 0 <= n < len(self.items):
+        if 0 <= r < len(self.items) and 0 <= n < len(self.items):
             n = verschieben(self.items,r,delta)
             self._pos_refresh()
             self.table.selectRow(n)
@@ -223,6 +227,7 @@ class EditablePositionsTable:
             total=brutto_summe(self.items)
             selected=sorted({i.row() for i in self.table.selectedIndexes()})
             index=selected[0] if len(selected)==1 else None
+            if any(r >= len(self.items) for r in selected): return
             position=None
             if index is not None and 0<=index<len(self.items) and rabattfaehig(self.items[index]):
                 available=brutto_summe([self.items[index]])

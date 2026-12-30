@@ -7,11 +7,19 @@ Sortierung oder Filterwechsel nicht stabil.
 """
 
 
+def mahnungsidentitaet(mahnung):
+    """Unveränderliche Fassung, auch bei erneut vergebener Mahnstufe."""
+    return tuple(str(mahnung.get(k) or "") for k in
+                 ("stufe", "nummer", "datum", "pdf_pfad", "faellig", "gebuehr"))
+
+
 def zeilenschluessel(item, user_role):
     identifier = item.data(0, user_role)
     if identifier is not None and identifier != "":
         stufe = item.data(0, user_role + 1)
-        return ("beleg", str(identifier), str(stufe) if stufe is not None else None)
+        key = ("beleg", str(identifier), str(stufe) if stufe is not None else None)
+        fassung = item.data(0, user_role + 25) if stufe is not None else None
+        return (*key, tuple(fassung)) if fassung is not None else key
     vertrag = item.data(0, user_role + 24)
     if vertrag:
         return ("vertrag", *vertrag)

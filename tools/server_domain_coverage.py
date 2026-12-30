@@ -59,6 +59,76 @@ EXCLUSIONS = {"aerion_local.sqlite3":"encrypted local/private records and provid
  "logs":"diagnostics excluded",
  "unknown/external assets":"require classification; not assumed covered"}
 
+# Deliberately separate operational schemas from V11 import projections. A
+# table being installed is not evidence that historic data has been migrated
+# or a capability is enabled. Unknown additions must be classified explicitly.
+OPERATIONAL_SQL = {
+    "schema.sql":("core auth/schema", "server_schema server_schema_revisions server_schema_components tenants companies server_users memberships auth_sessions used_refresh_tokens auth_attempts"),
+    "resources.sql":("master resources", "resource_records resource_scope_cursor resource_events resource_commands"),
+    "orders.sql":("order drafts", "order_drafts order_draft_products order_draft_cursor order_draft_events order_draft_commands"),
+    "numbering.sql":("numbering lifecycle", "document_number_series document_number_allocations"),
+    "inventory_counts.sql":("explicit counted stock reconciliation, opt-in", "inventory_count_receipts inventory_count_positions"),
+    "purchase_receipts.sql":("explicit linked purchase receipt pilot, no legacy inference", "purchase_receipt_initializations purchase_receipt_events purchase_receipt_positions"),
+    "inventory.sql":("inventory and purchasing pilots", "inventory_sites inventory_balances inventory_reservations inventory_commands inventory_journal inventory_site_details inventory_site_detail_commands purchase_drafts purchase_draft_commands purchase_internal_confirmations"),
+    "jobs.sql":("server jobs", "server_jobs"),
+    "attachments.sql":("draft attachments", "draft_attachment_blobs draft_attachments"),
+    "confirmed_orders.sql":("internal order pilot", "confirmed_orders confirmed_order_attachments confirmed_order_events"),
+    "followup_drafts.sql":("follow-up draft pilot", "followup_drafts followup_draft_details followup_edit_commands"),
+    "invoice_drafts.sql":("standalone invoice draft pilot", "invoice_drafts invoice_draft_products invoice_draft_events invoice_draft_commands"),
+    "invoice_issuance_rehearsal.sql":("synthetic-only opt-in rehearsal, not formal issuance", "invoice_issuance_rehearsal_archives"),
+    "invoice_archive.sql":("closed technical archive only", "invoice_archive_candidates followup_invoice_archive_candidates"),
+    "document_designs.sql":("document design registry", "document_design_versions document_type_design_versions document_design_commands"),
+    "confirmation_archive.sql":("confirmation archive/mail pilots", "confirmation_archive confirmation_mail_drafts server_sender_accounts confirmation_mail_attempts confirmation_mail_attempt_details confirmation_mail_attempt_results"),
+    "oidc.sql":("optional identity foundation", "federated_identities"),
+    "company_profiles.sql":("scoped company profile", "company_profiles company_profile_commands"),
+    "administration.sql":("scope administration", "administration_settings administration_commands"),
+    "payment_terms.sql":("payment definitions only", "payment_terms payment_terms_commands"),
+    "cash_float_profiles.sql":("cash configuration only, opt-in", "cash_float_profile_names cash_float_profile_versions cash_float_profile_commands"),
+    "cash_cart_drafts.sql":("private unbooked central cash carts, opt-in", "cash_cart_draft_versions"),
+    "invoice_settlement_rehearsal.sql":("isolated synthetic TESTINV settlement rehearsal only", "invoice_settlement_rehearsal_events"),
+    "invoice_settlement_candidate.sql":("closed technical invoice settlement only", "invoice_settlement_candidate_events"),
+    "cash_shortcut_profiles.sql":("cash shortcut profile configuration only, opt-in", "cash_shortcut_profile_versions"),
+    "inventory_custom_reports.sql":("company stock report definitions only, opt-in", "inventory_custom_report_versions"),
+    "cash_sale_preparation.sql":("closed technical cash sale preparation only", "cash_sale_preparations"),
+    "cash_checkout_candidate.sql":("closed technical cash checkout only", "cash_checkout_candidates cash_checkout_candidate_evidence"),
+    "cash_lifecycle_rehearsal.sql":("isolated synthetic-only cash lifecycle rehearsal", "cash_lifecycle_rehearsal_events"),
+    "cash_lifecycle_candidate.sql":("closed technical cash lifecycle only", "cash_candidate_registers cash_candidate_events"),
+    "mail_compose_attachments.sql":("actor-private unsent compose attachments, opt-in", "mail_compose_attachments mail_compose_attachment_ops"),
+    "mail_compose_attachment_send_guard.sql":("immutability guard for dispatched private attachments; no additional tables", ""),
+    "mail_compose_dispatch.sql":("actor-private explicit SMTP proof/receipt, opt-in", "mail_compose_send_attempts mail_compose_send_results"),
+    "mail_compose_drafts.sql":("actor-private unsent mail drafts, explicit opt-in", "mail_compose_drafts mail_compose_commands"),
+    "travel_clarifications.sql":("explicit actor-private mail source and separately company-shared clarification status", "travel_clarification_sources travel_clarification_shares travel_clarification_status_events"),
+    "mail_inbox_moves.sql":("explicit IMAP UID MOVE durable private receipt and alias-safe guard", "mail_inbox_move_guards mail_inbox_move_attempts mail_inbox_move_results mail_inbox_move_releases"),
+    "mail_associations.sql":("private actor-bound internal mail references, opt-in", "mail_association_versions"),
+    "creditor_invoice_drafts.sql":("scoped creditor drafts only, opt-in", "creditor_invoice_draft_versions creditor_invoice_draft_commands creditor_invoice_original_proofs"),
+    "travel_provider_lists.sql":("scoped travel-only provider names, opt-in", "travel_provider_list_versions"),
+    "travel_drafts.sql":("travel planning draft pilot, no booking", "travel_draft_versions travel_draft_commands travel_contract_draft_links travel_contract_invoice_draft_versions travel_contract_invoice_draft_commands"),
+    "contract_drafts.sql":("contract draft configuration only, opt-in", "contract_draft_versions contract_draft_commands"),
+    "personal_master.sql":("employee basic master data only, opt-in", "personal_master personal_master_commands"),
+    "customer_contacts.sql":("customer contacts", "customer_contacts customer_contact_commands"),
+    "customer_properties.sql":("customer field configuration", "customer_property_config customer_property_commands"),
+    "customer_numbers.sql":("persistent customer number history", "customer_number_reservations customer_number_history_state"),
+    "full_profile.sql":("staged V11 provenance, not operational authority", "full_profiles full_meta full_data_documents full_collection_sections full_companies full_customers full_suppliers full_employees full_products full_documents full_vouchers full_purchase_orders full_cash_groups full_contacts full_custom_records full_document_lines full_purchase_order_lines full_document_payments full_config_projection_meta full_cash_ledger_entries full_cash_register_closures full_warehouse_movements full_assets full_asset_chunks full_profile_tenants full_company_scope_map"),
+    "full_mail_profile.sql":("staged mail metadata, no credentials/replay", "full_mail_accounts full_mail_preferences full_mail_receive_preferences full_mail_send_journal full_mail_links"),
+    "migration_archive.sql":("manual archival migration, not runtime", "profile_archives profile_archive_entries profile_archive_chunks"),
+    "rls.sql":("row level policies only", ""),
+    "schema_optimizations.sql":("indexes and integrity checks only", ""),
+}
+
+
+def audit_operational(root):
+    root=Path(root);schema=root/"server";registered=set(_literal((schema/"db.py").read_text(encoding="utf-8"),"SCHEMA_FILES"))
+    files={p.name:p for p in schema.glob("*.sql") if p.is_file()};errors=[];classified={}
+    for name in sorted(registered|({"migration_archive.sql"}&set(files))):
+        if name not in files:errors.append(f"missing registered SQL: {name}");continue
+        if name not in OPERATIONAL_SQL:errors.append(f"unknown registered SQL: {name}");continue
+        category,names=OPERATIONAL_SQL[name];expected=set(names.split());actual=_tables(files[name].read_text(encoding="utf-8"))
+        if actual!=expected:errors.append(f"{name} operational classification: missing {sorted(expected-actual)}; unknown {sorted(actual-expected)}")
+        classified[name]={"category":category,"tables":sorted(actual),"registered":name in registered}
+    unregistered=sorted(set(files)-registered-{"migration_archive.sql"})
+    return {"operational_schema":classified,"unregistered_sql":unregistered,"errors":errors}
+
+
 def _literal(source, name):
     for node in ast.parse(source).body:
         if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id==name for t in node.targets):
@@ -108,6 +178,11 @@ def audit(root):
     if not expected<=sql: errors.append("missing server projections: "+", ".join(sorted(expected-sql)))
     expected={"full_mail_"+t for t in MAIL}
     if not expected<=mail_sql: errors.append("missing mail server projections: "+", ".join(sorted(expected-mail_sql)))
+    if (root/"server/db.py").is_file():
+        operational=audit_operational(root)
+        rows["operational_schema"]=operational["operational_schema"]
+        rows["unregistered_sql"]=operational["unregistered_sql"]
+        errors.extend(operational["errors"])
     rows["errors"] = errors
     return rows
 

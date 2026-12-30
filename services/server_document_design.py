@@ -2,8 +2,10 @@
 from copy import deepcopy
 from uuid import UUID,uuid4
 import re
-from server.portable_design import validate_design,design_hash,TYPE_CODES
+from server.portable_design import validate_design,design_hash,TYPE_CODES,type_codes
 from services.server_client import ServerError
+
+DESIGN_CAP_HEADERS={"X-Sortware-Design-Registry":"extended-v1"}
 
 
 def allowed(client,session,write=False):
@@ -54,22 +56,22 @@ class DesignRegistry:
 
     def catalog(self):
         self._check()
-        templates=self.client._request("GET","/document-designs",session=self.session)
-        bindings=self.client._request("GET","/document-type-designs",session=self.session)
+        templates=self.client._request("GET","/document-designs",session=self.session,headers=DESIGN_CAP_HEADERS)
+        bindings=self.client._request("GET","/document-type-designs",session=self.session,headers=DESIGN_CAP_HEADERS)
         try:
             for d in (templates,bindings):
                 self._scope(d)
                 if set(d)!={"tenant_id","company_id","items"} or type(d["items"]) is not list:raise ValueError
             items=[self._design(d) for d in templates["items"]]
             links=[self._binding(d) for d in bindings["items"]]
-            if len(items)>100 or len({d["id"] for d in items})!=len(items) or {d["code"] for d in links}!=set(TYPE_CODES) or len(links)!=len(TYPE_CODES):raise ValueError
+            if len(items)>100 or len({d["id"] for d in items})!=len(items) or {d["code"] for d in links}!=set(type_codes("contract_draft_preview" in self.client.features,"travel_draft_preview" in self.client.features,"creditor_invoice_draft_preview" in self.client.features)) or len(links)!=len(type_codes("contract_draft_preview" in self.client.features,"travel_draft_preview" in self.client.features,"creditor_invoice_draft_preview" in self.client.features)):raise ValueError
             return items,links
         except (ValueError,TypeError,KeyError,AttributeError):raise ServerError("Zentraler Vorlagenbestand nicht eindeutig verifiziert.") from None
 
     def get(self,ident,revision=None):
         self._check()
         ident=str(UUID(ident))
-        raw=self.client._request("GET","/document-designs/"+ident,session=self.session,params={"revision":revision} if revision else None)
+        raw=self.client._request("GET","/document-designs/"+ident,session=self.session,params={"revision":revision} if revision else None,headers=DESIGN_CAP_HEADERS)
         try:
             data=self._design(raw,spec=True)
             if data["id"]!=ident or revision is not None and data["revision"]!=revision:raise ValueError
@@ -81,7 +83,7 @@ class DesignRegistry:
         ident=str(UUID(ident))
         clean=validate_design(spec,kind)
         data=self.client._request("PUT","/document-designs/"+ident,session=self.session,payload={"kind":kind,"spec":clean},
-                                  headers={"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
+                                  headers={**DESIGN_CAP_HEADERS,"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
         try:
             data=self._design(data,spec=True)
             if data["id"]!=ident or data["kind"]!=kind or data["spec"]!=clean or data["revision"] not in (revision,revision+1):raise ValueError
@@ -90,10 +92,10 @@ class DesignRegistry:
 
     def assign(self,code,revision,data,operation):
         self._check(True)
-        if code not in TYPE_CODES:raise ValueError("Unbekannter Dokumenttyp.")
+        if code not in type_codes("contract_draft_preview" in self.client.features,"travel_draft_preview" in self.client.features,"creditor_invoice_draft_preview" in self.client.features):raise ValueError("Unbekannter Dokumenttyp.")
         data=deepcopy(data)
         reply=self.client._request("PUT","/document-type-designs/"+code,session=self.session,payload=data,
-                                headers={"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
+                                headers={**DESIGN_CAP_HEADERS,"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
         try:
             link=self._binding(reply)
             if link["code"]!=code or link["data"]!=data or link["revision"] not in (revision,revision+1):raise ValueError
@@ -102,8 +104,8 @@ class DesignRegistry:
 
     def resolved(self,code):
         self._check()
-        if code not in TYPE_CODES:raise ValueError("Unbekannter Dokumenttyp.")
-        data=self.client._request("GET","/document-type-designs/"+code+"/resolved",session=self.session)
+        if code not in type_codes("contract_draft_preview" in self.client.features,"travel_draft_preview" in self.client.features,"creditor_invoice_draft_preview" in self.client.features):raise ValueError("Unbekannter Dokumenttyp.")
+        data=self.client._request("GET","/document-type-designs/"+code+"/resolved",session=self.session,headers=DESIGN_CAP_HEADERS)
         try:
             self._scope(data)
             if set(data)!={"tenant_id","company_id","binding","template","output"}:raise ValueError

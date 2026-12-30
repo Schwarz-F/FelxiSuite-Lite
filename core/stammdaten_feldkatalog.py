@@ -29,6 +29,7 @@ _FELDER = {
         ('lieferadresse','Lieferanschrift','Adresse','Mehrzeilig'),
         ('notiz','Notiz','Weitere Angaben','Mehrzeilig'),
         ('archiviert','Archiviert','Weitere Angaben','Ja/Nein'),
+        ('kann_als_lieferant','Kann auch als Lieferant ausgewählt werden','Stammdaten','Ja/Nein'),
         ('logo_pfad','Logo','Weitere Angaben','Text'),
         ('unternehmensuebergreifend','Unternehmensübergreifend','Stammdaten','Ja/Nein'),
         ('lieferadresse_abweichend','Abweichende Lieferadresse','Adresse','Ja/Nein'),
@@ -170,9 +171,20 @@ def system_felder(ziel, overrides=None):
         # Diese bislang fest codierte Lieferantenfreigabe ist nun eine
         # reguläre konfigurierbare Ja/Nein-Verknüpfungsregel.
         default_rule = ({'ziel':'lieferanten', 'zuordnungen':{
-            'name':'name','telefon':'telefon','email':'email', 'ustid':'ust_id'}}
+            'name':'name','kontakt':'ansprechpartner','telefon':'telefon','email':'email', 'ustid':'ust_id'}}
             if ziel=='firmen' and key=='kann_als_lieferant' else None)
+        if ziel=='kunden' and key=='kann_als_lieferant':
+            default_rule={'ziel':'lieferanten','zuordnungen':{
+                'name':'name','name2':'name2','strasse':'strasse','adresszusatz':'adresszusatz',
+                'plz':'plz','ort':'ort','land':'land','ansprechpartner':'ansprechpartner',
+                'telefon':'telefon','email':'email','ustid':'ust_id'}}
         rule = override.get('freigabe', default_rule)
+        if (ziel=='firmen' and key=='kann_als_lieferant' and rule==
+                {'ziel':'lieferanten','zuordnungen':{'name':'name','telefon':'telefon','email':'email','ustid':'ust_id'}}):
+            # Gespeicherte exakte alte Standardregel (ohne Ansprechpartner)
+            # auf dieselbe neue Standardregel aktualisieren. Eigene Regeln
+            # und explizit entfernte Freigaben bleiben unveraendert.
+            rule=default_rule
         result.append({
             'key': key, 'label': override.get('label', label),
             'tab': override.get('tab', default_tab), 'typ': typ,

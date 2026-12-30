@@ -13,6 +13,7 @@ _FIXED = {
     "beleg.faellig": ("Fälligkeit","e_zahlungsziel"),
     "kunde.name": ("Empfänger","name_combo"),
     "kunde.kundennr": ("Kundennummer","e_kundennr"),
+    "kunde.lieferantennr": ("Lieferantennummer","e_kundennr"),
     "kunde.adresse": ("Empfängeranschrift","t_adresse"),
     "kunde.email": ("E-Mail","e_email"),
     "kunde.telefon": ("Telefon","e_telefon"),
@@ -20,6 +21,11 @@ _FIXED = {
     "rabatt.einheit": ("Rabatteinheit","rabatt_einheit"),
     "abo.intervall": ("Abonnement-Intervall","abo_intervall"),
     "gutschein.wert": ("Gutscheinwert","e_summe"),
+    "beleg.originalbelegnummer":("Original-Rechnungsnummer","rechnung_originalnr"),
+    "beleg.originalbelegdatum":("Original-Rechnungsdatum","rechnung_originaldatum"),
+    "beleg.eingangsdatum":("Eingangsdatum","rechnung_eingangsdatum"),
+    "beleg.kostenkategorie":("Kostenkategorie","rechnung_kostenkategorie"),
+    "beleg.zahlungsreferenz":("Zahlungsreferenz","rechnung_zahlungsreferenz"),
 }
 _CALC = {
     "beleg.gesamt":"Gesamtsumme", "summe_brutto":"Bruttosumme",
@@ -27,6 +33,8 @@ _CALC = {
     "summe_bezahlt":"Bereits bezahlt", "saldo":"Offener Betrag",
     "mwst_zeilen":"Steueraufschlüsselung", "reise.gesamtpreis":"Reisegesamtpreis",
     "beleg.faellig":"Fälligkeit",
+    "beleg.eingang_gesamt":"Kreditoren-Brutto", "beleg.eingang_netto":"Kreditoren-Netto",
+    "beleg.eingang_mwst":"Kreditoren-MwSt.", "beleg.eingang_offen":"Offene Verbindlichkeit",
 }
 _COLUMNS={"name":0,"beschreibung":1,"menge":2,"preis":3,"mwst":4,"leistungsdatum":6,"rabatt":7}
 _POSITION_LABEL={"name":"Bezeichnung","beschreibung":"Beschreibung","menge":"Menge",
@@ -146,6 +154,9 @@ def _route(editor,key,ctx,record):
         return {"key":key,"label":"Gutscheinwert","value":value,"editable":_editable(widget),
                 "calculated":False,"type":"money","section":_tab_for(editor,widget),
                 "kind":"widget","widget":widget}
+    if canonical=="beleg.faellig" and getattr(editor,"_rechnung_ist_eingang",lambda:False)():
+        widget=getattr(editor,"rechnung_faelligdatum",None)
+        return {"key":key,"label":"Fällig am (Original)","value":value,"editable":_editable(widget),"calculated":False,"type":"Datum","section":_tab_for(editor,widget),"kind":"widget","widget":widget}
     if canonical in _CALC:
         widget=getattr(editor,"e_zahlungsziel",None) if canonical=="beleg.faellig" else getattr(editor,"table",None)
         if canonical=="reise.gesamtpreis":
@@ -200,14 +211,15 @@ def _route(editor,key,ctx,record):
     if canonical in _FIXED:
         label,attr=_FIXED[canonical]
         widget=getattr(editor,attr,None)
+        if canonical=="kunde.lieferantennr" and not getattr(editor,"_rechnung_ist_eingang",lambda:False)():return None
         return {"key":key,"label":label,"value":value,"editable":_editable(widget),
-                "calculated":False,"type":"Text","section":_tab_for(editor,widget),
+                "calculated":False,"type":"Datum" if canonical in ("beleg.originalbelegdatum","beleg.eingangsdatum") else "Text","section":_tab_for(editor,widget),
                 "kind":"widget","widget":widget}
     # Read-only metadata only for known document-context tokens; avoid arbitrary paths.
     if canonical.startswith(("firma.","beleg.","kunde.")) or key in (ctx.get("word_values") or {}):
         if "logo" in canonical or "bilder" in canonical or key=="zahlung.qr":
             return None
-        return {"key":key,"label":canonical,"value":value,"editable":False,
+        return {"key":key,"label":"Issuer" if canonical == "beleg.bearbeiter" else canonical,"value":value,"editable":False,
                 "calculated":False,"type":"readonly","section":"Dokumentdaten","kind":"readonly"}
     return None
 
@@ -245,7 +257,7 @@ def route_catalog(editor,spec):
                     "recipient_text":["kunde.name","kunde.adresse","kunde.kundennr"],
                     "company_text":["firma.name","firma.adresse"],
                     "sender_text":["firma.name","firma.adresse"],
-                    "details_text":["beleg.nummer","beleg.datum","beleg.bearbeiter"]})
+                    "details_text":["beleg.nummer","beleg.datum"]})
     return fields,valid_bindings
 
 
@@ -327,7 +339,7 @@ def open_document_field(editor,key):
     dialog=open_data_dialog(editor,route["section"],focus_widget=widget)
     if dialog is None:
         return False
-    if route["editable"] and canonical in ("kunde.name","kunde.kundennr"):
+    if route["editable"] and canonical in ("kunde.name","kunde.kundennr","kunde.lieferantennr"):
         choose=getattr(editor,"_kunde_waehlen",None)
         if callable(choose):
             QTimer.singleShot(0,dialog,lambda: choose(parent=dialog))

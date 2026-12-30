@@ -105,17 +105,18 @@ class FeldOrdnerTabelle(QTreeWidget):
 class StammdatenDatenPanel(QWidget):
     """Eingebetteter Editor analog der Dokumenten-Vorlagenverwaltung."""
 
-    def __init__(self, app=None, parent=None):
+    def __init__(self, app=None, parent=None, *, data_provider=None):
         super().__init__(parent)
         # Die zweispaltige Editoransicht darf das Fenster nicht auf
         # ihre minimale Layoutbreite vergrößern, bevor sie sich stapelt.
         self.setMinimumSize(1, 1)
         self.app = app
-        self._ziele = list(stammdaten_bereiche.alle()) + [("auftraege", "Aufträge – Tabelle & Filter")]
+        self._server_provider=data_provider
+        self._ziele = (list(ZIELE) if data_provider is not None else list(stammdaten_bereiche.alle())) + [("auftraege", "Aufträge - Tabelle & Filter")]
         self.ziel = "kunden"
-        self.cfg = editor_konfiguration(self.ziel, laden(self.ziel))
+        self.cfg = self._load_config(self.ziel)
         self.cfg.setdefault("tab_modus", {})
-        self.cfg.setdefault("tab_sichtbar_wenn", deepcopy(registerregeln(self.cfg, self.ziel)))
+        self.cfg.setdefault("tab_sichtbar_wenn", {} if data_provider is not None else deepcopy(registerregeln(self.cfg, self.ziel)))
         self._persisted_keys = {f["key"] for f in self.cfg["felder"]}
         self._loading = False
         self._dirty = False
@@ -154,6 +155,7 @@ class StammdatenDatenPanel(QWidget):
                 ("Aufträge löschen", "auftraege_loeschen"),
                 ("Bereich löschen", "bereich_loeschen")):
             action = self._sidebar_ribbon.addAction(titel)
+            action.setData(aktion)
             action.triggered.connect(lambda _checked=False, key=aktion: self._ausloesen(key))
         root.addWidget(self._sidebar_ribbon)
         self._sidebar_ribbon.setVisible(self._sidebar_aktiv())
@@ -170,6 +172,9 @@ class StammdatenDatenPanel(QWidget):
         self.ziele.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         for _key, label in self._ziele:
             self.ziele.addItem(label, _key)
+            if data_provider is not None and _key not in ("kunden","firmen"):
+                item=self.ziele.model().item(self.ziele.count()-1)
+                item.setEnabled(False);item.setToolTip("Im Serverbetrieb noch nicht angebunden")
         self.ziele.setCurrentIndex(-1)  # Initialwechsel löst den Ladevorgang aus
         top.addWidget(self.ziele, 0, Qt.AlignLeft)
         self.suche = QLineEdit()
@@ -234,8 +239,11 @@ class StammdatenDatenPanel(QWidget):
         split.setChildrenCollapsible(False)
         split.setHandleWidth(2)
         root.addWidget(split, 1)
-        from ui.auftrag_ansicht_editor import AuftragsAnsichtEditor
-        self.auftrag_ansicht_panel = AuftragsAnsichtEditor(self.app, self)
+        if data_provider is None:
+            from ui.auftrag_ansicht_editor import AuftragsAnsichtEditor
+            self.auftrag_ansicht_panel = AuftragsAnsichtEditor(self.app, self)
+        else:
+            self.auftrag_ansicht_panel=QWidget(self)
         self.auftrag_ansicht_panel.hide()
         root.addWidget(self.auftrag_ansicht_panel, 1)
         self.felder = FeldOrdnerTabelle(self)
@@ -297,7 +305,10 @@ class StammdatenDatenPanel(QWidget):
         self.label.editingFinished.connect(self._auto_key)
         self.key.setToolTip("Der Variablenschlüssel ist nach dem Speichern unveränderlich.")
         self.typ = QComboBox()
-        self.typ.addItems(FELDTYPEN)
+        if data_provider is not None:
+            from core.customer_property_fields import TYPES
+            self.typ.addItems(TYPES)
+        else:self.typ.addItems(FELDTYPEN)
         self.feld_tab = QComboBox()
         self.feld_modus = QComboBox()
         for key, title in MODI:
@@ -307,7 +318,7 @@ class StammdatenDatenPanel(QWidget):
         self.link_quelle = QComboBox()
         self.link_quelle.setObjectName('datenVerknuepfungQuelle')
         self.link_quelle.addItem('Quellbereich wählen', '')
-        for ident, name in stammdaten_bereiche.alle():
+        for ident, name in (stammdaten_bereiche.alle() if data_provider is None else []):
             self.link_quelle.addItem(name, ident)
         self.link_mapping = QLineEdit()
         self.link_mapping.setObjectName('datenVerknuepfungMapping')
@@ -336,7 +347,7 @@ class StammdatenDatenPanel(QWidget):
         self.freigabe_ziel = QComboBox()
         self.freigabe_ziel.setObjectName('datenCheckboxFreigabeZiel')
         self.freigabe_ziel.addItem('Keine Bereichsfreigabe', '')
-        for ident,name in stammdaten_bereiche.alle():
+        for ident,name in (stammdaten_bereiche.alle() if data_provider is None else []):
             self.freigabe_ziel.addItem(name, ident)
         self.freigabe_mapping = QLineEdit()
         self.freigabe_mapping.setObjectName('datenCheckboxFreigabeMapping')
@@ -517,6 +528,70 @@ class StammdatenDatenPanel(QWidget):
         self.ziele.setCurrentRow(0)
         self.editor_tabs.installEventFilter(self)
         self._responsive_anpassen(self.width())
+        if data_provider is not None:
+            data_provider.attach(self)
+            self._server_controls()
+
+    def _load_config(self,ziel):
+        if self._server_provider is not None:return self._server_provider.section(ziel)
+        return editor_konfiguration(ziel,laden(ziel))
+
+    def _server_reload(self,reset_target=False):
+        """Only provider snapshots may replace this remote designer."""
+        if self._server_provider is None:return
+        if reset_target:
+            self.ziel="kunden";self.ziele.blockSignals(True);self.ziele.setCurrentRow(0);self.ziele.blockSignals(False)
+            self.suche.clear()
+            self._loading=True
+            for widget in (self.label,self.key,self.standard,self.optionen,self.bedingung_wert,self.link_mapping,self.freigabe_mapping,self.preview_regelwert):
+                widget.clear()
+            self._loading=False
+        self.cfg=self._load_config(self.ziel)
+        self.cfg.setdefault("tab_modus",{});self.cfg.setdefault("tab_sichtbar_wenn",{})
+        self._persisted_keys={f["key"] for f in self.cfg["felder"]}
+        self._feld_index=-1;self._dirty=False
+        self._refresh();self._status_setzen("Gespeichert" if self._server_provider.base is not None else "Zentrale Definition nicht geladen")
+        self._server_controls()
+
+    def _server_controls(self):
+        p=self._server_provider
+        if p is None:return
+        edit=p.can_edit();selected=0<=self._feld_index<len(self.cfg["felder"])
+        self.ziele.setEnabled(not p.busy and p.pending is None)
+        self.felder.setDragEnabled(edit);self.felder.setAcceptDrops(edit)
+        self.editor_group.setEnabled(edit and selected)
+        self.b_neues_feld.setEnabled(edit)
+        self.b_uebernehmen.setEnabled(edit and selected)
+        self.b_entfernen.setEnabled(edit and selected)
+        self._sekundaer_buttons["Duplizieren"].setEnabled(edit and selected)
+        self.b_save.setEnabled(p.can_save())
+        self.b_reset.setEnabled(p.active() and not p.busy)
+        self.b_spalte_loeschen.setEnabled(False);self._spalte_menu_action.setEnabled(False)
+        # All central fields in this stage use the existing default register
+        # and both modes. Unsupported layout/lookup/release operations cannot
+        # be invoked through widgets, toolbar or direct callback.
+        for widget in (self.feld_tab,self.feld_modus,self.bedingung,self.bedingung_wert,
+                       self.link_quelle,self.link_mapping_button,self.freigabe_ziel,self.freigabe_mapping_button,
+                       self.tab_name,self.tab_modus,self.tab_bedingung,self.tab_bedingung_operator,self.tab_bedingung_werte,
+                       self.filter_liste):widget.setEnabled(False)
+        if selected:
+            f=self.cfg["felder"][self._feld_index]
+            self.typ.setEnabled(edit and f["key"] not in self._persisted_keys)
+        self.editor_tabs.setTabEnabled(2,False)
+        self.register_editor.setEnabled(False)
+        for action in self._sidebar_ribbon.actions():
+            action.setEnabled(self.server_action_allowed(action.data()))
+        update=getattr(getattr(self.app,"tabs",None),"zustand_aktualisieren",None)
+        if callable(update):update()
+
+    def server_action_allowed(self,key):
+        p=self._server_provider
+        if p is None:return True
+        if key=="speichern":return p.can_save()
+        if key=="zuruecksetzen":return p.active() and not p.busy
+        if not p.can_edit():return False
+        selected=0<=self._feld_index<len(self.cfg["felder"])
+        return key=="feld_neu" or (selected and key in ("feld_duplizieren","feld_entfernen","feld_hoch","feld_runter","feld_uebernehmen"))
 
     def _sidebar_aktiv(self):
         if self.app is None:
@@ -525,6 +600,7 @@ class StammdatenDatenPanel(QWidget):
         return not isinstance(getattr(self.app, "tabs", None), RibbonShell)
 
     def _ausloesen(self, aktion):
+        if self._server_provider is not None and not self.server_action_allowed(aktion):return False
         if aktion == "auftraege_loeschen":
             settings_tab = getattr(self.app, "settings_tab", None)
             if settings_tab is not None:
@@ -553,8 +629,11 @@ class StammdatenDatenPanel(QWidget):
         if alt is not None:
             from shiboken6 import isValid
             if isValid(alt):
-                alt.currentChanged.disconnect(self._daten_ribbon_aktualisiert)
-                alt.band_visible_changed.disconnect(self._daten_ribbon_aktualisiert)
+                # The server-shell transfer has already disconnected every
+                # top-level signal before retiring the old native shell.
+                if self._server_provider is None:
+                    alt.currentChanged.disconnect(self._daten_ribbon_aktualisiert)
+                    alt.band_visible_changed.disconnect(self._daten_ribbon_aktualisiert)
                 alt.body_stack.removeEventFilter(self)
                 alt.body_stack.currentChanged.disconnect(self._daten_ribbon_aktualisiert)
         self._beobachtetes_ribbon = shell
@@ -684,6 +763,7 @@ class StammdatenDatenPanel(QWidget):
 
     def ribbon_aktion(self, aktion):
         """Eintrittspunkt aller kontextbezogenen Ribbon-Aktionen."""
+        if self._server_provider is not None and not self.server_action_allowed(aktion):return False
         funktionen = {
             "feld_neu": self._feld_neu,
             "feld_duplizieren": self._feld_duplizieren,
@@ -712,6 +792,7 @@ class StammdatenDatenPanel(QWidget):
 
     def _datensaetze_loeschen(self):
         """Datensätze des ausgewählten Stammdatenbereichs gesichert löschen."""
+        if self._server_provider is not None:return False
         ziel = dict(self._ziele)[self.ziel]
         if self._dirty:
             QMessageBox.warning(self, "Ungespeicherte Änderungen",
@@ -755,6 +836,7 @@ class StammdatenDatenPanel(QWidget):
         self._dirty = True
         self._status_setzen("Ungespeicherte Änderungen")
         self.b_save.setEnabled(True)
+        if self._server_provider is not None:self._server_provider.controls()
 
     def _refresh(self):
         self._loading = True
@@ -787,6 +869,15 @@ class StammdatenDatenPanel(QWidget):
     def _ziel_gewechselt(self, row):
         if row < 0 or self._loading:
             return
+        if self._server_provider is not None:
+            target=self._ziele[row][0]
+            if target not in ("kunden","firmen") or self._dirty or self._server_provider.busy or self._server_provider.pending:
+                self.ziele.blockSignals(True)
+                self.ziele.setCurrentRow(next(i for i,entry in enumerate(self._ziele) if entry[0]==self.ziel))
+                self.ziele.blockSignals(False)
+                if self._dirty:self._status_setzen("Bitte zuerst speichern oder zurücksetzen.")
+                return
+            self.ziel=target;self._server_reload();return
         if self._dirty and not self.speichern():
             # Fehlgeschlagene Validierung darf nicht Bereich und Daten
             # gegeneinander verschieben.
@@ -849,8 +940,10 @@ class StammdatenDatenPanel(QWidget):
         else:
             self.tab_name.clear()
         self._loading = False
+        if self._server_provider is not None:self._server_controls()
 
     def _tab_neu(self):
+        if self._server_provider is not None:return False
         name = "Neue Registerkarte"
         nr = 2
         while name in self.cfg["tabs"]:
@@ -865,6 +958,7 @@ class StammdatenDatenPanel(QWidget):
         self.tab_name.selectAll()
 
     def _tab_commit(self):
+        if self._server_provider is not None:return False
         row = self.tabs.currentRow()
         if self._loading or row < 0:
             return
@@ -888,6 +982,7 @@ class StammdatenDatenPanel(QWidget):
         self._refresh()
 
     def _tab_modus(self, index):
+        if self._server_provider is not None:return False
         row = self.tabs.currentRow()
         if self._loading or row < 0:
             return
@@ -896,6 +991,7 @@ class StammdatenDatenPanel(QWidget):
         self._preview()
 
     def _tab_regel_speichern(self, *_):
+        if self._server_provider is not None:return False
         """Auswahlfeld-Regel im selben SQLite-Konfigurationsmodell pflegen."""
         row = self.tabs.currentRow()
         if self._loading or not 0 <= row < len(self.cfg['tabs']):
@@ -920,6 +1016,7 @@ class StammdatenDatenPanel(QWidget):
         self._preview()
 
     def _tab_loeschen(self):
+        if self._server_provider is not None:return False
         row = self.tabs.currentRow()
         if row < 0 or len(self.cfg["tabs"]) < 2:
             return
@@ -934,6 +1031,7 @@ class StammdatenDatenPanel(QWidget):
         self._refresh()
 
     def _tab_verschieben(self, offset):
+        if self._server_provider is not None:return False
         index = self.tabs.currentRow()
         new = index + offset
         if index < 0 or not 0 <= new < len(self.cfg["tabs"]):
@@ -955,7 +1053,9 @@ class StammdatenDatenPanel(QWidget):
             folder = QTreeWidgetItem([tab, '', '', '', dict(MODI).get(
                 self.cfg.get('tab_modus',{}).get(tab,'beide'),'')])
             folder.setData(0,Qt.UserRole,('tab',tab))
-            folder.setFlags(folder.flags() | Qt.ItemIsEditable | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
+            if self._server_provider is not None:
+                folder.setFlags((folder.flags()|Qt.ItemIsDropEnabled)&~Qt.ItemIsEditable&~Qt.ItemIsDragEnabled)
+            else:folder.setFlags(folder.flags() | Qt.ItemIsEditable | Qt.ItemIsDragEnabled | Qt.ItemIsDropEnabled)
             folder.setToolTip(0,'Register umbenennen oder per Drag-and-drop verschieben')
             from PySide6.QtGui import QFont
             font = QFont(folder.font(0)); font.setBold(True);folder.setFont(0,font)
@@ -981,6 +1081,7 @@ class StammdatenDatenPanel(QWidget):
         self._loading = False
         self.anzahl.setText(f"{len(self.cfg['felder'])} Eigenschaften · {len(self.cfg['tabs'])} Register")
         self._feld_gewechselt()
+        if self._server_provider is not None:self._server_controls()
 
     def _feld_gewechselt(self):
         if self._loading:
@@ -992,6 +1093,7 @@ class StammdatenDatenPanel(QWidget):
             self.tabs.setCurrentRow(self.cfg['tabs'].index(ident[1]))
             self.inspector_stack.setCurrentWidget(self.register_editor)
             self.editor_tabs.setCurrentIndex(0)
+            if self._server_provider is not None:self._server_controls()
             return
         self._feld_index = ident[1] if isinstance(ident,tuple) and ident[0]=='feld' else -1
         self.inspector_stack.setCurrentIndex(1 if self._feld_index>=0 else 0)
@@ -1056,8 +1158,10 @@ class StammdatenDatenPanel(QWidget):
         self.bedingung.setCurrentIndex(max(0, self.bedingung.findData(condition.get("feld", ""))))
         self.bedingung_wert.setText(", ".join(condition.get("werte", [])))
         self._loading = False
+        if self._server_provider is not None:self._server_controls()
 
     def _feld_duplizieren(self):
+        if self._server_provider is not None and not self.server_action_allowed("feld_duplizieren"):return False
         i = self._feld_index
         if i < 0 or i >= len(self.cfg["felder"]):
             return
@@ -1086,6 +1190,7 @@ class StammdatenDatenPanel(QWidget):
             "Stammdaten-Formular wirklich verwerfen?"
         ) != QMessageBox.Yes:
             return
+        if self._server_provider is not None:return self._server_provider.refresh(discard=True)
         self.cfg = editor_konfiguration(self.ziel, laden(self.ziel))
         self.cfg.setdefault("tab_modus", {})
         self.cfg.setdefault("tab_sichtbar_wenn", deepcopy(registerregeln(self.cfg, self.ziel)))
@@ -1097,6 +1202,7 @@ class StammdatenDatenPanel(QWidget):
         self._refresh()
 
     def _feld_neu(self):
+        if self._server_provider is not None and not self.server_action_allowed("feld_neu"):return False
         n = 1
         while any(f["key"] == f"feld_neu_{n}" for f in self.cfg["felder"]):
             n += 1
@@ -1128,6 +1234,7 @@ class StammdatenDatenPanel(QWidget):
 
     def _mapping_dialog(self, freigabe=False):
         """Visuelles Schlüsselmapping, ohne Schlüssel manuell einzugeben."""
+        if self._server_provider is not None:return False
         from ui.feldmapping_dialog import FeldmappingDialog
         if freigabe:
             quelle = self.ziel
@@ -1178,6 +1285,7 @@ class StammdatenDatenPanel(QWidget):
             self._feld_commit()
 
     def _feld_commit(self, *_):
+        if self._server_provider is not None and not self.server_action_allowed("feld_uebernehmen"):return False
         i = self._feld_index
         if self._loading or i < 0:
             return False
@@ -1242,7 +1350,8 @@ class StammdatenDatenPanel(QWidget):
         probe = deepcopy(self.cfg)
         probe["felder"][i] = f
         try:
-            speicher_konfiguration(self.ziel, probe)
+            if self._server_provider is not None:self._server_provider.proposed(self.ziel,probe)
+            else:speicher_konfiguration(self.ziel, probe)
         except ValueError as exc:
             QMessageBox.warning(self, "Eigenschaft", str(exc))
             return False
@@ -1255,6 +1364,7 @@ class StammdatenDatenPanel(QWidget):
         return True
 
     def _feld_loeschen(self):
+        if self._server_provider is not None and not self.server_action_allowed("feld_entfernen"):return False
         i = self._feld_index
         if i < 0:
             return
@@ -1278,6 +1388,7 @@ class StammdatenDatenPanel(QWidget):
         self._preview()
 
     def _feld_verschieben(self, offset):
+        if self._server_provider is not None and not self.server_action_allowed("feld_hoch" if offset<0 else "feld_runter"):return False
         i = self._feld_index
         j = i + offset
         if i < 0 or not 0 <= j < len(self.cfg["felder"]):
@@ -1289,6 +1400,7 @@ class StammdatenDatenPanel(QWidget):
         self._preview()
 
     def _spaltenwerte_loeschen(self):
+        if self._server_provider is not None:return False
         """Nur Werte dieser Spalte löschen, nicht Stammdatensätze/Definitionen."""
         i = self._feld_index
         if i < 0:
@@ -1420,6 +1532,7 @@ class StammdatenDatenPanel(QWidget):
             self._single_panel.open()
 
     def _baum_element_geaendert(self,node,column):
+        if self._server_provider is not None:return
         if self._loading or column!=0:
             return
         ident=node.data(0,Qt.UserRole)
@@ -1430,6 +1543,7 @@ class StammdatenDatenPanel(QWidget):
 
     def _baum_synchronisieren(self):
         """Qt-Drag-and-drop: Ordnerreihenfolge und Feldzuordnung übernehmen."""
+        if self._server_provider is not None and not self._server_provider.can_edit():return
         if self._loading or self.suche.text().strip():
             # Ein gefilterter Drag könnte unsichtbare Felder versehentlich
             # umsortieren, daher bei aktiver Suche nur anzeigen.
@@ -1479,6 +1593,7 @@ class StammdatenDatenPanel(QWidget):
             self.filter_liste.addItem(item)
 
     def _filter_reihenfolge(self,*_):
+        if self._server_provider is not None:return
         if self._loading:return
         keys=[self.filter_liste.item(i).data(Qt.UserRole)
               for i in range(self.filter_liste.count())]
@@ -1487,6 +1602,7 @@ class StammdatenDatenPanel(QWidget):
             self._set_dirty()
 
     def _filter_neu(self):
+        if self._server_provider is not None:return False
         available=[f for f in self.cfg['felder'] if f['key'] not in self.cfg.get('filter',[])]
         if not available:
             QMessageBox.information(self,'Filter','Alle Felder werden bereits als Filter verwendet.')
@@ -1498,12 +1614,14 @@ class StammdatenDatenPanel(QWidget):
             self._set_dirty();self._filter_anzeigen()
 
     def _filter_entfernen(self):
+        if self._server_provider is not None:return False
         row=self.filter_liste.currentRow()
         if row>=0:
             self.cfg.setdefault('filter',[]).pop(row)
             self._set_dirty();self._filter_anzeigen()
 
     def _bereich_neu(self):
+        if self._server_provider is not None:return False
         name,ok=QInputDialog.getText(self,'Stammdatenbereich anlegen','Bezeichnung des neuen Bereichs:')
         if not ok:return
         try:
@@ -1520,6 +1638,7 @@ class StammdatenDatenPanel(QWidget):
         self._app_bereiche_aktualisieren()
 
     def _bereich_umbenennen(self):
+        if self._server_provider is not None:return False
         if self.ziel in dict(ZIELE):
             QMessageBox.information(self,'Systembereich','Systembereiche können nicht umbenannt werden.')
             return
@@ -1537,6 +1656,7 @@ class StammdatenDatenPanel(QWidget):
             self._app_bereiche_aktualisieren()
 
     def _bereich_loeschen(self):
+        if self._server_provider is not None:return False
         """Nur freie Bereiche löschen: Backup + eindeutige Bestätigung."""
         session = getattr(self.app, 'session', None)
         if session is not None and not session.darf('akt_loeschen'):
@@ -1607,6 +1727,13 @@ class StammdatenDatenPanel(QWidget):
     def speichern(self):
         # Der zuletzt bearbeitete Feldentwurf muss vor dem Speichern
         # übernommen werden, auch wenn nicht explizit auf Übernehmen geklickt wurde.
+        if self._server_provider is not None:
+            if not self._server_provider.can_save():return False
+            if self._server_provider.pending is not None:return self._server_provider.save(self.ziel,self.cfg)
+            if self._feld_index>=0 and not self._feld_commit():return False
+            try:return self._server_provider.save(self.ziel,self.cfg)
+            except ValueError as exc:
+                QMessageBox.warning(self,"Stammdaten-Formulare",str(exc));return False
         if self._feld_index >= 0 and not self._feld_commit():
             return False
         try:

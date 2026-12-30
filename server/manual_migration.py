@@ -286,7 +286,7 @@ def import_stage(archive, manifest, dsn, schema, *, allow_partial=False, expecte
             "full_table_counts":{t:v["count"] for t,v in full_plan["tables"].items()}, "full_assets":len(full_plan["assets"]),"full_mail_counts":{t:v["count"] for t,v in full_plan["mail"].items()}}
 
 
-def verify_stage(dsn,schema):
+def verify_stage(dsn,schema,*,number_policies=None):
     """Read-only receipt, current master dataset, full domain rows and archive check."""
     from server.full_profile_projection import verify_full_profile,ProjectionError
     from psycopg import connect,sql
@@ -353,18 +353,32 @@ def verify_stage(dsn,schema):
                 raise ManualMigrationError("Vollprofil-Hash stimmt nicht.")
         except ProjectionError as exc:
             raise ManualMigrationError(str(exc)) from None
+        from server.document_history_audit import audit_stage
+        number_history=audit_stage(conn,receipt["archive_id"])
+        reviewed_plan={}
+        if number_policies is not None:
+            from server.native_numbering_plan import plan_stage,NumberHistoryPlanError
+            try:reviewed_plan["native_number_plan"]=plan_stage(conn,receipt["archive_id"],number_policies)
+            except NumberHistoryPlanError as exc:raise ManualMigrationError(str(exc)) from None
         return {"status":"staging_exists_verified","schema":schema,
                 "tenant_id":tenant,"archive_id":str(receipt["archive_id"]),
                 "master_manifest_sha256":receipt["master_manifest_sha256"].strip(),
                 "archive_manifest_sha256":receipt["archive_manifest_sha256"].strip(),
                 "included_counts":receipt["included_counts"],"full_profile_sha256":full_digest,
-                "full_table_counts":{t:v["count"] for t,v in full_plan["tables"].items()}, "full_assets":len(full_plan["assets"]),"full_mail_counts":{t:v["count"] for t,v in full_plan["mail"].items()}}
+                "full_table_counts":{t:v["count"] for t,v in full_plan["tables"].items()}, "full_assets":len(full_plan["assets"]),"full_mail_counts":{t:v["count"] for t,v in full_plan["mail"].items()}, "number_history_readiness":number_history,**reviewed_plan}
 
 
-def summary(archive, manifest):
+def summary(archive, manifest, *, number_policies=None):
     # No field values, names, credentials, file paths or raw archive rows.
     from server.full_profile_projection import plan_full_profile
     full_plan=plan_full_profile(archive,manifest)
+    from server.document_history_audit import audit_archive
+    number_history=audit_archive(archive)
+    reviewed_plan={}
+    if number_policies is not None:
+        from server.native_numbering_plan import plan_archive,NumberHistoryPlanError
+        try:reviewed_plan["native_number_plan"]=plan_archive(archive,number_policies)
+        except NumberHistoryPlanError as exc:raise ManualMigrationError(str(exc)) from None
     reasons={}
     for item in manifest["unresolved"]:
         reasons[item["reason"]]=reasons.get(item["reason"],0)+1
@@ -384,6 +398,8 @@ def summary(archive, manifest):
             "full_table_counts":{t:v["count"] for t,v in full_plan["tables"].items()},
             "full_scope_counts":{t:v["scopes"] for t,v in full_plan["tables"].items() if v["scopes"]},
             "full_assets":len(full_plan["assets"]),
+            "number_history_readiness":number_history,
+            **reviewed_plan,
             "full_mail_counts":{t:v["count"] for t,v in full_plan["mail"].items()},
             "archive_bytes":sum(entry["size"] for entry in archive.manifest["entries"]),
             "archive_manifest_sha256":archive.manifest_digest,

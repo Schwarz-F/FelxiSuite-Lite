@@ -22,9 +22,9 @@ ALIASES = {
 EXTRA_GROUPS = {
     "kunden.speichern": "Kunden",
     "suppliers.save": "Lieferanten",
-    "auftraege.vorschau": "Export & Belege",
-    "auftraege.ausgabe_pruefen": "Export & Belege",
-    "auftraege.anlagen": "Belegaktionen",
+    "auftraege.vorschau": "Ausgabe",
+    "auftraege.ausgabe_pruefen": "Ausgabe",
+    "auftraege.anlagen": "Verknüpfungen",
     "auftraege.intern_bestaetigen": "Workflow",
     "company.sender_accounts": "Firmenprofile",
     "shared.refresh": "Ansicht",
@@ -67,6 +67,7 @@ def bind_standard_ribbon(server_config, server_actions):
                 spec["enabled_key"] = binding.get("enabled_key")
                 spec["sichtbar_key"] = binding.get("sichtbar_key")
                 spec["checked_key"] = binding.get("checked_key")
+                if binding.get("server_test_label"):spec["label"]=binding["server_test_label"]
                 spec = server_spec(spec)
             else:
                 # Missing command: no callback or live local authority. Let Qt

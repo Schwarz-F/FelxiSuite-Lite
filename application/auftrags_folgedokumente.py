@@ -33,8 +33,10 @@ def vorbereiten_aushang_dokumente(auftrag, art_wahl, vorhandene, nummer_fuer):
                   if typ in teile]
     bestellnr = auftrag.get('bestellnr') or auftrag.get('rechnungsnummer', '')
     dokumente = []
+    from core.beleg_hierarchie import gleiche_firma, firmenindex
+    index = firmenindex()
     bereits = {(rec.get('typ'), rec.get('bestellnr')) for rec in vorhandene
-               if rec.get('status') != 'storniert'}
+               if rec.get('status') != 'storniert' and gleiche_firma(auftrag, rec, index)}
     jetzt = datetime.now()
     for typ in wunsch:
         if typ not in erlaubt or typ not in teile or (typ, bestellnr) in bereits:

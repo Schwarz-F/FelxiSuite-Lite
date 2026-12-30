@@ -21,6 +21,18 @@ DIENSTLEISTUNGSVERTRAG = "Dienstleistungsvertrag"
 REISEVERTRAG = "Reisevertrag"
 
 
+def vertragsfeld_widget(key,label,parent):
+    """Gemeinsame native Vertragsfelder, ohne Datenquelle oder Ausgabeweg."""
+    if key == "leistung":
+        feld=QPlainTextEdit(parent);feld.setTabChangesFocus(True);feld.setMinimumHeight(76);feld.setMaximumHeight(120)
+    elif key in ("beginn","ende","faellig"):
+        feld=VertragsDatumEingabe(parent);feld.setMaxLength(160)
+    else:
+        feld=QLineEdit(parent);feld.setMaxLength(160)
+    feld.setAccessibleName(label)
+    return feld
+
+
 class AuftragsvertragMixin(VertragsdokumentDesignerMixin):
     def _vertrag_darf(self, recht):
         session = getattr(self.app, "session", None)
@@ -70,19 +82,7 @@ class AuftragsvertragMixin(VertragsdokumentDesignerMixin):
             if key == "auftraggeber":
                 self.vertragsfelder[key] = self.name_combo.lineEdit()
                 continue
-            if key == "leistung":
-                feld = QPlainTextEdit(inhalt)
-            elif key in ("beginn", "ende", "faellig"):
-                feld = VertragsDatumEingabe(inhalt)
-            else:
-                feld = QLineEdit(inhalt)
-            if key == "leistung":
-                feld.setTabChangesFocus(True)
-                feld.setMinimumHeight(76)
-                feld.setMaximumHeight(120)
-            else:
-                feld.setMaxLength(160)
-            feld.setAccessibleName(label)
+            feld = vertragsfeld_widget(key, label, inhalt)
             feld.textChanged.connect(self._vertragsfeld_geaendert)
             self.vertragsfelder[key] = feld
             feldnamen[key] = label + (" *" if pflicht else "")

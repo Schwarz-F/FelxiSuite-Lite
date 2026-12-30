@@ -42,10 +42,35 @@ def demo_config(runtime=False):
     if inbox not in ("0","1") or (inbox=="1" and archive!="1"):raise RuntimeError("Demo-Posteingang benötigt Archivpilot.")
     seen=os.environ.get("SORTWARE_ENABLE_CENTRAL_INBOX_SEEN_PILOT","0")
     if seen not in ("0","1") or (seen=="1" and inbox!="1"):raise RuntimeError("Demo-Lesestatus benötigt Posteingangspilot.")
+    compose=os.environ.get("SORTWARE_ENABLE_MAIL_COMPOSE_DRAFTS_PILOT","0")
+    if compose not in ("0","1") or (compose=="1" and archive!="1"):raise RuntimeError("Demo-Mailentwurf erfordert zentrale Absenderregistry.")
+    attachments=os.environ.get("SORTWARE_DEMO_MAIL_COMPOSE_ATTACHMENTS","0")
+    if attachments not in ("0","1") or (attachments=="1" and compose!="1"):raise RuntimeError("Private Demo-Mailanlagen erfordern den Entwurfspilot.")
+    public_pdf=os.environ.get("SORTWARE_ENABLE_MAIL_PUBLIC_PDF_PILOT","0")
+    if public_pdf not in ("0","1") or (public_pdf=="1" and inbox!="1"):raise RuntimeError("Demo-Mail-PDF erfordert Posteingangspilot.")
+    cash_shortcuts=os.environ.get("SORTWARE_ENABLE_CASH_SHORTCUT_PROFILES_PILOT","0")
+    if cash_shortcuts not in ("0","1"):raise RuntimeError("Demo-Kassen-Shortcuts brauchen explizite Freigabe.")
+    cash_profiles=os.environ.get("SORTWARE_ENABLE_CASH_FLOAT_PROFILES_PILOT","0")
+    if cash_profiles not in ("0","1"):raise RuntimeError("Demo-Wechselgeldprofile muessen ausdruecklich 0 oder 1 sein.")
+    contracts=os.environ.get("SORTWARE_ENABLE_CONTRACT_DRAFTS_PILOT","0")
+    personnel=os.environ.get("SORTWARE_ENABLE_PERSONAL_MASTER_PILOT","0")
+    travel=os.environ.get("SORTWARE_ENABLE_TRAVEL_DRAFTS_PILOT","0")
+    providers=os.environ.get("SORTWARE_ENABLE_TRAVEL_PROVIDER_LISTS_PILOT","0")
+    creditor=os.environ.get("SORTWARE_ENABLE_CREDITOR_INVOICE_DRAFTS_PILOT","0")
+    if providers not in ("0","1") or (providers=="1" and travel!="1") or creditor not in ("0","1"):raise RuntimeError("Demo-Reiseanbieterlisten brauchen Reiseplanung; Kreditorenentwuerfe ausdruecklich 0 oder 1 setzen.")
+    cart=os.environ.get("SORTWARE_ENABLE_CASH_CART_PREPARE_PILOT","0")
+    cart_draft=os.environ.get("SORTWARE_ENABLE_CASH_CART_DRAFT_PILOT","0")
+    if cart_draft not in ("0","1") or (cart_draft=="1" and cart!="1"):raise RuntimeError("Persistenter Kassenentwurf erfordert ausdruecklichen Warenkorbpilot.")
+    tender=os.environ.get("SORTWARE_ENABLE_CASH_TENDER_PREVIEW_PILOT","0")
+    if tender not in ("0","1") or (tender=="1" and cart_draft!="1"):raise RuntimeError("Demo-Zahlartenvorschau braucht den privaten gespeicherten Warenkorb.")
+    associations=os.environ.get("SORTWARE_ENABLE_MAIL_ASSOCIATIONS_PILOT","0")
+    if cart not in ("0","1") or associations not in ("0","1") or (associations=="1" and inbox!="1"):raise RuntimeError("Demo-Warenkorb und interne Mailverknuepfungen erfordern explizite Schalter; Mailverknuepfungen setzen Posteingang voraus.")
+    if travel not in ("0","1"):raise RuntimeError("Demo-Reiseplanung muss ausdruecklich 0 oder 1 sein.")
+    if contracts not in ("0","1") or personnel not in ("0","1"):raise RuntimeError("Demo-Vertragsentwuerfe und Personalstamm muessen ausdruecklich 0 oder 1 sein.")
     # Demo deliberately ignores every operator provider secret and cannot
     # actually contact any configured SMTP server.
     return Config(make_conninfo(dsn,hostaddr="127.0.0.1",options="-csearch_path="+SCHEMA),
-                  inventory_pilot=(flag=="1"),internal_order_pilot=(internal=="1"),followup_draft_pilot=(followup=="1"),document_design_pilot=(design=="1"),confirmation_archive_pilot=(archive=="1"),confirmation_mail_send_pilot=(send=="1"),central_inbox_pilot=(inbox=="1"),central_inbox_seen_pilot=(seen=="1"))
+                  inventory_pilot=(flag=="1"),internal_order_pilot=(internal=="1"),followup_draft_pilot=(followup=="1"),document_design_pilot=(design=="1"),confirmation_archive_pilot=(archive=="1"),confirmation_mail_send_pilot=(send=="1"),central_inbox_pilot=(inbox=="1"),central_inbox_seen_pilot=(seen=="1"),cash_float_profiles_pilot=(cash_profiles=="1"),cash_shortcut_profiles_pilot=(cash_shortcuts=="1"),contract_drafts_pilot=(contracts=="1"),personal_master_pilot=(personnel=="1"),travel_drafts_pilot=(travel=="1"),travel_provider_lists_pilot=(providers=="1"),creditor_invoice_drafts_pilot=(creditor=="1"),cash_cart_prepare_pilot=(cart=="1"),cash_cart_draft_pilot=(cart_draft=="1"),cash_tender_preview_pilot=(tender=="1"),mail_associations_pilot=(associations=="1"),mail_public_pdf_pilot=(public_pdf=="1"),mail_compose_drafts_pilot=(compose=="1"),mail_compose_attachments_pilot=(attachments=="1"))
 
 def setup(cfg, access_file):
     import psycopg

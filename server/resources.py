@@ -25,7 +25,7 @@ _TEXT = {
     "suppliers": "lieferantennr name ansprechpartner strasse plz ort land telefon email web ust_id lieferkonditionen notizen status",
 }
 _BOOL = {
-    "customers": "archiviert",
+    "customers": "archiviert kann_als_lieferant",
     "products": "pos_sichtbar steuer_umschaltbar chargenpflicht aktiv",
     "suppliers": "",
 }
@@ -44,6 +44,8 @@ def _data_model(kind, name):
               for key in _TEXT[kind].split()}
     fields.update({key: (bool, None) for key in _BOOL[kind].split()})
     fields.update({key: (int | float, None) for key in _NUMERIC[kind].split()})
+    if kind=="customers":
+        fields.update(formular_werte=(dict[str,str|int|float|bool],None),firmen_formular_werte=(dict[str,str|int|float|bool],None),properties_revision=(int,None))
     return create_model(name, __base__=_StrictDTO, **fields)
 
 
@@ -103,7 +105,7 @@ def number_key(kind: str) -> str:
     return _NUMBERS[kind]
 
 
-def validate_data(kind: str, data: dict, *, auto_customer_number=False, auto_supplier_number=False) -> dict:
+def validate_data(kind: str, data: dict, *, auto_customer_number=False, auto_supplier_number=False, allow_customer_properties=False) -> dict:
     """Strict shared validator; no arbitrary metadata, financial totals, tokens or local paths."""
     number = number_key(kind)
     if type(data) is not dict:
@@ -111,11 +113,18 @@ def validate_data(kind: str, data: dict, *, auto_customer_number=False, auto_sup
     allowed_text, allowed_bool, allowed_numeric = (
         set(table[kind].split()) for table in (_TEXT, _BOOL, _NUMERIC)
     )
-    if set(data) - (allowed_text | allowed_bool | allowed_numeric):
+    property_fields={"formular_werte","firmen_formular_werte","properties_revision"} if kind=="customers" and allow_customer_properties else set()
+    if set(data) - (allowed_text | allowed_bool | allowed_numeric | property_fields):
         raise ValueError("Unsupported master-data field")
     clean = {}
     for key, value in data.items():
-        if key in allowed_text:
+        if key in property_fields:
+            from core.customer_property_fields import value_map
+            if key=="properties_revision":
+                if type(value) is not int or not 0<=value<=9223372036854775807:raise ValueError("Invalid property revision")
+                clean[key]=value
+            else:clean[key]=value_map(value)
+        elif key in allowed_text:
             max_len = 8000 if key in _LONG else 160 if key == number else 500
             if type(value) is not str or len(value) > max_len or "\x00" in value:
                 raise ValueError(f"Invalid text field: {key}")
@@ -188,6 +197,18 @@ def _dto(row):
     return {"id": str(row["id"]), "revision": row["revision"], "data": row["data"], "deleted": False}
 
 
+MASTER_FIELDS_HEADER="X-Sortware-Master-Fields"
+MASTER_FIELDS_VERSION="supplier-references-v1"
+
+def supplier_fields_requested(request):
+    return request.headers.get(MASTER_FIELDS_HEADER)==MASTER_FIELDS_VERSION
+
+def master_view(body, request):
+    """Legacy desktop clients reject any unfamiliar master-data field."""
+    if supplier_fields_requested(request) or "kann_als_lieferant" not in body["data"]:
+        return body
+    return {**body,"data":{k:v for k,v in body["data"].items() if k!="kann_als_lieferant"}}
+
 def _response(body, status=200):
     return JSONResponse(body, status_code=status, headers={
         "ETag": f'"{body["revision"]}"', "Cache-Control": "no-store",
@@ -222,7 +243,7 @@ def _payload(kind, payload, create):
     if type(payload) is not dict or set(payload) != expected:
         raise HTTPException(422, "Unexpected command fields")
     try:
-        cleaned = validate_data(kind, payload["data"], auto_customer_number=create and kind=="customers",auto_supplier_number=create and kind=="suppliers")
+        cleaned = validate_data(kind, payload["data"], auto_customer_number=create and kind=="customers",auto_supplier_number=create and kind=="suppliers",allow_customer_properties=kind=="customers")
         ident = str(UUID(payload["id"])) if create else None
     except (ValueError, TypeError, AttributeError) as exc:
         # Never echo supplied sensitive/unsupported values.
@@ -289,7 +310,7 @@ def list_records(kind: str, request: Request,
             sql += " AND id>%s"
             args += (cursor,)
         rows = conn.execute(sql+" ORDER BY id LIMIT %s", (*args, limit+1)).fetchall()
-        items = [_dto(r) for r in rows[:limit]]
+        items = [master_view(_dto(r),request) for r in rows[:limit]]
         return {"items": items, "next_cursor": items[-1]["id"] if len(rows)>limit else None}
 
 
@@ -303,7 +324,7 @@ def get_record(kind: str, ident: UUID, request: Request,
         row = _record(conn, ctx, kind, ident)
         if not row:
             raise HTTPException(404, "Record not found")
-        return _response(_dto(row))
+        return _response(master_view(_dto(row),request))
 
 
 def _mutate(request, ctx, kind, ident, data, key, revision):
@@ -323,15 +344,41 @@ def _mutate(request, ctx, kind, ident, data, key, revision):
             if prior:
                 if prior["request_hash"] != digest:
                     raise HTTPException(409, "Idempotency-Key already used for a different command")
-                return _response(prior["response"], prior["status"])
+                return _response(master_view(prior["response"],request), prior["status"])
             current = _record(conn, ctx, kind, ident, lock=True)
+            if kind=="customers":
+                from server.customer_properties import merge_customer
+                data=merge_customer(conn,ctx,current,dict(data))
+                if current and "kann_als_lieferant" in current["data"] and "kann_als_lieferant" not in data:
+                    data["kann_als_lieferant"]=current["data"]["kann_als_lieferant"]
             if create:
                 if current:
                     raise HTTPException(409, "Record already exists")
-                if kind in ("customers","suppliers") and not data[number_key(kind)]:
+                if kind=="customers":
+                    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                                 (f"sortware.customer-number:{ctx.tenant_id}:{ctx.company_id}",))
+                    if conn.execute("SELECT 1 FROM customer_number_history_state WHERE tenant_id=%s AND company_id=%s AND NOT completed",_scope(ctx)).fetchone():
+                        raise HTTPException(409,"Historical customer numbers must be reserved by administrator first")
+                if kind=="customers" and not data[number_key(kind)]:
+                    # The normal explicit Neuanlage path uses an empty number.
+                    # Same-name records in an imported/explicit-ID fixture
+                    # remain separate; never silently match or update one.
+                    customer_id=UUID(str(ident))
+                    if customer_id.version!=4:raise HTTPException(422,"UUIDv4 required for new customer")
+                    for candidate in conn.execute("""SELECT data->>'name' AS name FROM resource_records
+                        WHERE tenant_id=%s AND company_id=%s AND kind='customers'""",_scope(ctx)):
+                        if str(candidate["name"] or "").strip().casefold()==data["name"].casefold():
+                            raise HTTPException(409,"Customer name already exists; choose the existing customer explicitly")
+                    maxrow=conn.execute("""SELECT COALESCE(max(substring(number from 3)::numeric),0) AS highest
+                        FROM customer_number_reservations WHERE tenant_id=%s AND company_id=%s
+                        AND number ~* '^K-[0-9]+$'""",_scope(ctx)).fetchone()
+                    next_number=int(maxrow["highest"])+1
+                    if next_number>=10**15:raise HTTPException(409,"Customer number range exhausted")
+                    data={**data,"kundennr":f"K-{next_number:04d}"}
+                if kind=="suppliers" and not data[number_key(kind)]:
                     # Same serialized company transaction and unique index for
                     # explicitly assigned and automatically assigned numbers.
-                    prefix="K" if kind=="customers" else "L"
+                    prefix="L"
                     maxrow=conn.execute("""SELECT COALESCE(max(substring(business_number from 3)::numeric),0) AS highest
                         FROM resource_records WHERE tenant_id=%s AND company_id=%s AND kind=%s
                         AND business_number ~* %s""",(*_scope(ctx),kind,f"^{prefix}-[0-9]{{1,15}}$")).fetchone()
@@ -363,7 +410,7 @@ def _mutate(request, ctx, kind, ident, data, key, revision):
                    VALUES(%s,%s,%s,%s,%s,%s,%s)""",
                 (*_scope(ctx), ctx.user_id, key, digest, Jsonb(dto), status)
             )
-            return _response(dto, status)
+            return _response(master_view(dto,request), status)
     except UniqueViolation:
         raise HTTPException(409, "Business number or record already exists") from None
 

@@ -927,7 +927,7 @@ class FensterGlas(QObject):
         if info is None or h._user.IsZoomed(h.hwnd):
             return
         ziel = h._rahmenwerte(h._arbeitsflaechen_rahmen(info.rcWork))
-        if (ziel == self._arbeitsflaeche[1] and h.arbeitsflaechen_gefuellt(ziel)
+        if (ziel == self._arbeitsflaeche[1] and h.arbeitsflaeche_gefuellt(ziel)
                 and h.arbeitsflaechen_client() == h._rahmenwerte(info.rcWork)):
             self._client_timer.start()
             return

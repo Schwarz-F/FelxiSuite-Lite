@@ -903,12 +903,14 @@ class ProfilePanel(QWidget):
             b = QPushButton(text)
             if cls:
                 b.setProperty("class", cls)
-            b.setEnabled(_kv_darf(self.app, "akt_kv_profile"))
+            b.setEnabled(self._may_write())
             b.clicked.connect(slot)
             if slot == self._speichern:
                 self.b_speichern = b
             elif slot == self._loeschen:
                 self.b_loeschen = b
+            else:
+                self.b_neu = b
             row.addWidget(b)
             band_elemente.append(b)
         row.addStretch()
@@ -933,6 +935,9 @@ class ProfilePanel(QWidget):
         footer.addWidget(self.lbl)
         v.addLayout(footer)
         self.refresh()
+
+    def _may_write(self):
+        return _kv_darf(self.app, "akt_kv_profile")
 
     def _calc(self, *_):
         if self._updating:
@@ -1655,7 +1660,7 @@ class SammelgruppenPanel(QWidget):
 # Haupttab
 # ---------------------------------------------------------------------------
 class KassenverwaltungTab(QWidget):
-    def __init__(self, app):
+    def __init__(self, app, *, server_mode=False):
         super().__init__()
         self.app = app
         v = QVBoxLayout(self)
@@ -1663,6 +1668,19 @@ class KassenverwaltungTab(QWidget):
         v.setContentsMargins(0, rand.top(), 0, rand.bottom())  # Seiten besitzen ihre eigenen Raender.
         self.sub = QTabWidget()
         v.addWidget(self.sub)
+        self._server_mode = bool(server_mode)
+        if self._server_mode:
+            from pos.server_cash_float_ui import ServerProfilePanel
+            self.profile_panel = ServerProfilePanel(app)
+            # Unsupported operational POS panels are never constructed: they
+            # would read local cash, terminals and financial state.
+            self.abschluss_panel = self.gruppen_panel = self.terminals_panel = None
+            self.kassenbuch_panel = self.shortcuts_panel = None
+            self.sub.addTab(self.profile_panel, "Wechselgeld-Profile")
+            from pos.server_cash_shortcut_ui import ServerShortcutsPanel
+            self._server_shortcuts=ServerShortcutsPanel(app)
+            self.sub.addTab(self._server_shortcuts,"Shortcuts")
+            return
         self.abschluss_panel = AbschlussPanel(app)
         self.gruppen_panel = SammelgruppenPanel(app)
         self.terminals_panel = TerminalsPanel(app)
@@ -1683,6 +1701,8 @@ class KassenverwaltungTab(QWidget):
 
     def set_ribbon_aktiv(self, aktiv):
         """Blendet lokale Dubletten aus, auch bei ausgelagerten Unterseiten."""
+        if self._server_mode:
+            self.profile_panel.sync_native_actions();self._server_shortcuts.sync_native_actions();return
         for panel in (self.abschluss_panel, self.gruppen_panel, self.terminals_panel,
                       self.profile_panel, self.kassenbuch_panel, self.shortcuts_panel):
             elemente = getattr(panel, "_band_eigene_elemente", getattr(panel, "_aktionen", ()))
@@ -1690,6 +1710,8 @@ class KassenverwaltungTab(QWidget):
                 widget.setVisible(not aktiv)
 
     def refresh(self):
+        if self._server_mode:
+            self.profile_panel.refresh();self._server_shortcuts.refresh();return
         self.abschluss_panel.refresh()
         self.gruppen_panel.refresh()
         self.terminals_panel.refresh()

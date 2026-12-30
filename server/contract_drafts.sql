@@ -1,0 +1,56 @@
+-- Ordinary contract draft snapshots only. No official number, PDF or acceptance.
+CREATE TABLE IF NOT EXISTS contract_draft_versions(
+ tenant_id uuid NOT NULL, company_id uuid NOT NULL, id uuid NOT NULL,
+ revision bigint NOT NULL CHECK(revision>=1),
+ customer_id uuid NOT NULL, customer_kind text GENERATED ALWAYS AS ('customers'::text) STORED,
+ source_order_id uuid,
+ actor_id uuid NOT NULL REFERENCES server_users(id),
+ data jsonb NOT NULL CHECK(jsonb_typeof(data)='object' AND data->>'status' IS NOT DISTINCT FROM 'contract_draft'
+   AND data->>'kind' IS NOT DISTINCT FROM 'Vertrag' AND COALESCE(data->>'typ' IN ('Dienstleistungsvertrag','Eigener Vertrag'),false) AND COALESCE(length(data->>'issuer') BETWEEN 1 AND 160,false)
+   AND data->>'customer_id' IS NOT DISTINCT FROM customer_id::text
+   AND data->'source_order'->>'id' IS NOT DISTINCT FROM source_order_id::text
+   AND data->'werte'->>'nummer' IS NOT DISTINCT FROM ''
+   AND data->'external_issuance' IS NOT DISTINCT FROM 'false'::jsonb AND data->'stock_effect' IS NOT DISTINCT FROM 'false'::jsonb
+   AND data->'financial_effect' IS NOT DISTINCT FROM 'false'::jsonb
+   AND NOT (data ?| ARRAY['number','archive_number','pdf','acceptance','dokument_spec','fassungen','abschluss'])),
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(tenant_id,company_id,id,revision), UNIQUE(tenant_id,company_id,id,revision,actor_id),
+ FOREIGN KEY(tenant_id,company_id,customer_kind,customer_id) REFERENCES resource_records(tenant_id,company_id,kind,id),
+ FOREIGN KEY(tenant_id,company_id,source_order_id) REFERENCES confirmed_orders(tenant_id,company_id,id)
+);
+CREATE TABLE IF NOT EXISTS contract_draft_commands(
+ tenant_id uuid NOT NULL,company_id uuid NOT NULL,operation_id uuid NOT NULL,
+ actor_id uuid NOT NULL REFERENCES server_users(id),draft_id uuid NOT NULL,draft_revision bigint NOT NULL,
+ request_sha256 char(64) NOT NULL CHECK(request_sha256 ~ '^[0-9a-f]{64}$'),
+ PRIMARY KEY(tenant_id,company_id,operation_id),
+ FOREIGN KEY(tenant_id,company_id,draft_id,draft_revision,actor_id) REFERENCES contract_draft_versions(tenant_id,company_id,id,revision,actor_id)
+);
+DO $$ DECLARE tab text; BEGIN
+ FOREACH tab IN ARRAY ARRAY['contract_draft_versions','contract_draft_commands'] LOOP
+  EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY',tab);
+  EXECUTE format('DROP POLICY IF EXISTS sortware_scope ON %I',tab);
+  EXECUTE format('CREATE POLICY sortware_scope ON %I FOR ALL USING (tenant_id::text=current_setting(''sortware.tenant_id'',true) AND company_id::text=current_setting(''sortware.company_id'',true)) WITH CHECK (tenant_id::text=current_setting(''sortware.tenant_id'',true) AND company_id::text=current_setting(''sortware.company_id'',true))',tab);
+  EXECUTE format('REVOKE ALL ON %I FROM PUBLIC',tab);
+  EXECUTE format('DROP TRIGGER IF EXISTS immutable_contract_draft ON %I',tab);
+  EXECUTE format('CREATE TRIGGER immutable_contract_draft BEFORE UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION reject_confirmed_order_mutation()',tab);
+ END LOOP;
+END $$;
+CREATE OR REPLACE FUNCTION guard_contract_draft_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE previous contract_draft_versions%ROWTYPE;
+BEGIN
+ INSERT INTO resource_scope_cursor(tenant_id,company_id) VALUES(NEW.tenant_id,NEW.company_id) ON CONFLICT DO NOTHING;
+ PERFORM cursor FROM resource_scope_cursor WHERE tenant_id=NEW.tenant_id AND company_id=NEW.company_id FOR UPDATE;
+ SELECT * INTO previous FROM contract_draft_versions WHERE tenant_id=NEW.tenant_id AND company_id=NEW.company_id AND id=NEW.id ORDER BY revision DESC LIMIT 1;
+ IF FOUND THEN
+   IF NEW.revision<>previous.revision+1 OR NEW.data->>'typ' IS DISTINCT FROM previous.data->>'typ' OR NEW.data->>'issuer' IS DISTINCT FROM previous.data->>'issuer'
+       OR NEW.data->'source_order' IS DISTINCT FROM previous.data->'source_order' OR NEW.source_order_id IS DISTINCT FROM previous.source_order_id THEN
+       RAISE EXCEPTION 'Invalid contract draft revision or immutable provenance' USING ERRCODE='23514';
+   END IF;
+ ELSE
+   IF NEW.revision<>1 THEN RAISE EXCEPTION 'Invalid initial contract draft revision' USING ERRCODE='23514'; END IF;
+ END IF;
+ UPDATE resource_scope_cursor SET cursor=cursor WHERE tenant_id=NEW.tenant_id AND company_id=NEW.company_id;
+ RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS guard_contract_draft ON contract_draft_versions;
+CREATE TRIGGER guard_contract_draft BEFORE INSERT ON contract_draft_versions FOR EACH ROW EXECUTE FUNCTION guard_contract_draft_revision();

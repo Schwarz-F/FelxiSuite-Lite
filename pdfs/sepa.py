@@ -11,7 +11,7 @@ except ImportError:
     SimpleDocTemplate = None
 
 
-def build_sepa_mandat_pdf(path, company, kunde):
+def build_sepa_mandat_pdf(path, company, kunde, *, issuer=""):
     if SimpleDocTemplate is None:
         raise RuntimeError("reportlab fehlt.")
     styles = getSampleStyleSheet()
@@ -31,6 +31,9 @@ def build_sepa_mandat_pdf(path, company, kunde):
     glaeubiger.append("Gläubiger-Identifikationsnummer: "
                       "________________________")
     glaeubiger.append(f"Mandatsreferenz: {ref}")
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+    from html import escape
+    glaeubiger.append("Issuer: " + escape(dokument_issuer({"bearbeiter": issuer})))
     el.append(Paragraph("<br/>".join(glaeubiger), normal))
     el.append(Spacer(1, 6 * mm))
     el.append(Paragraph(
@@ -83,6 +86,8 @@ def _mandat_body(rec, company, bilder):
     gl.extend(company.get("adresse_zeilen") or [])
     gl.append("Gläubiger-Identifikationsnummer: ________________________")
     gl.append(f"Mandatsreferenz: {rec.get('mandatsreferenz', '')}")
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+    gl.append("Issuer: " + dokument_issuer(rec))
     b.append(_p("\n".join(gl), size=20, space_after=160))
     b.append(_p(
         f"Ich ermächtige {firma}, Zahlungen von meinem Konto mittels "
@@ -116,7 +121,7 @@ def _mandat_body(rec, company, bilder):
     return b
 
 
-def build_sepa_mandat_docx(path, company, kunde):
+def build_sepa_mandat_docx(path, company, kunde, *, issuer=""):
     """SEPA-Mandat als DOCX über den Record-Docx-Builder (Kopf/Firma
     aus den Firmeneinstellungen, Design wirkt mit). Rückgabe:
     Mandatsreferenz."""
@@ -131,6 +136,7 @@ def build_sepa_mandat_docx(path, company, kunde):
            "empfaenger": dict(kunde or {}), "items": [],
            "footer_notes": "", "bemerkung": "",
            "mandatsreferenz": ref,
+           "bearbeiter": issuer, "ersteller": issuer,
            "firma_name": company.get("name", "")}
     if isinstance(company, dict) and company.get("logo_b64"):
         rec["firma_snapshot"] = company

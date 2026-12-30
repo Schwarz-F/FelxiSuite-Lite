@@ -84,26 +84,56 @@ def _journal_entry(site,action,before,after,qty):
             "available_after":_quantity_text(stock-reserved)}
 
 
+def _transfer_expectation(value,site,target):
+    if type(value) is not dict or set(value)!={'product_revision','source','destination'}:
+        raise InventoryConflict('Invalid transfer revision context')
+    rev=value['product_revision']
+    if type(rev) is not int or not 1<=rev<2**63:raise InventoryConflict('Invalid product revision')
+    result={'product_revision':rev}
+    for key,ident in (('source',site),('destination',target)):
+        row=value[key]
+        if type(row) is not dict or set(row)!={'site_id','on_hand','reserved','movement_revision'} or row['site_id']!=ident or type(row['movement_revision']) is not int or not 0<=row['movement_revision']<2**63:
+            raise InventoryConflict('Invalid transfer warehouse revision')
+        quantities=[]
+        for field in ('on_hand','reserved'):
+            if type(row[field]) is not str or not re.fullmatch(r'[0-9]{1,13}\.[0-9]{3}',row[field]):raise InventoryConflict('Invalid transfer balance')
+            amount=Decimal(row[field])
+            if amount>_MAX_BALANCE:raise InventoryConflict('Transfer balance exceeds limit')
+            quantities.append(amount)
+        if quantities[1]>quantities[0]:raise InventoryConflict('Invalid reserved transfer balance')
+        result[key]={'site_id':ident,'on_hand':_quantity_text(quantities[0]),'reserved':_quantity_text(quantities[1]),'movement_revision':row['movement_revision']}
+    return result
+
+
+def transfer_movement_revision(cur,scope,site,product):
+    # The existing journal is append-only with a scoped balance index. Count
+    # catches ABA (stock returns to same quantity after intervening movements).
+    return cur.execute('SELECT count(*) AS revision FROM inventory_journal WHERE tenant_id=%s AND company_id=%s AND site_id=%s AND product_id=%s',(*scope,site,product)).fetchone()['revision']
+
+
 def _apply(cur,scope,actor,operation,intent,qty):
     tenant,company=scope
     action,site,product,reservation,target=(intent[k] for k in ("action","site_id","product_id","reservation_id","to_site_id"))
+    expected=intent.get("expected_transfer")
     fingerprint=sha256(json.dumps(intent,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     # Company-wide idempotency/reservation lock; explicit balance row locks in
     # stable UUID order additionally protect the actual quantities.
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                 (f"sortware.inventory:{tenant}:{company}",))
-    cur.execute("""SELECT fingerprint,response FROM inventory_commands
+    cur.execute("""SELECT fingerprint,response,actor_id FROM inventory_commands
                  WHERE tenant_id=%s AND company_id=%s AND operation_id=%s""", (*scope,operation))
     prior=cur.fetchone()
     if prior:
-        if prior["fingerprint"]!=fingerprint:
+        if prior["fingerprint"]!=fingerprint or (expected is not None and str(prior["actor_id"])!=actor):
             raise InventoryConflict("Operation ID already used for a different stock intent")
         return prior["response"]
-    cur.execute("""SELECT data FROM resource_records WHERE tenant_id=%s AND company_id=%s
+    cur.execute("""SELECT data,revision FROM resource_records WHERE tenant_id=%s AND company_id=%s
                  AND kind='products' AND id=%s FOR SHARE""",(*scope,product))
     item=cur.fetchone()
     if not item:
         raise InventoryConflict("Product not available in company")
+    if expected is not None and item["revision"]!=expected["product_revision"]:
+        raise InventoryConflict("Transfer product revision changed; refresh")
     if action=="reserve" and item["data"].get("aktiv") is False:
         raise InventoryConflict("Inactive product cannot be newly reserved")
     ordered=sorted([site,target] if target is not None else [site])
@@ -127,6 +157,11 @@ def _apply(cur,scope,actor,operation,intent,qty):
                      (*scope,current,product))
         if cur.fetchone()["total"]!=row["reserved"]:
             raise InventoryConflict("Reservation ledger and balance disagree")
+    if expected is not None:
+        for key,current in (('source',site),('destination',target)):
+            stock,reserved=balances[current];proof=expected[key]
+            if (proof['on_hand'],proof['reserved'],proof['movement_revision'])!=(_quantity_text(stock),_quantity_text(reserved),transfer_movement_revision(cur,scope,current,product)):
+                raise InventoryConflict('Transfer balance revision changed; refresh')
     existing=None
     remaining=None
     if reservation is not None:
@@ -193,7 +228,7 @@ def _apply(cur,scope,actor,operation,intent,qty):
 
 
 def apply_inventory(conn,ctx,*,action,operation_id,site_id,product_id,quantity,
-                    reservation_id=None,to_site_id=None):
+                    reservation_id=None,to_site_id=None,expected_transfer=None):
     """Explicit receipt/reserve/release/transfer/issue. No implicit adjustments.
 
     Requires a live caller transaction; nested savepoint rolls back the WHOLE
@@ -209,6 +244,9 @@ def apply_inventory(conn,ctx,*,action,operation_id,site_id,product_id,quantity,
     operation=_uuid(operation_id,"operation")
     intent,qty=_intent(action=action,site_id=site_id,product_id=product_id,
                        quantity=quantity,reservation_id=reservation_id,to_site_id=to_site_id)
+    if expected_transfer is not None:
+        if action!="transfer":raise InventoryConflict("Transfer revision context is only valid for transfers")
+        intent["expected_transfer"]=_transfer_expectation(expected_transfer,intent["site_id"],intent["to_site_id"])
     with conn.transaction():  # savepoint only; never commits the caller transaction
         with conn.cursor(row_factory=dict_row) as cur:
             return _apply(cur,scope,actor,operation,intent,qty)

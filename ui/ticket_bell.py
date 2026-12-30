@@ -436,7 +436,7 @@ class _AntwortBereich(QFrame):
         titel.setWordWrap(True)
         self._rows.addWidget(titel)
 
-    def addReise(self, eintrag):
+    def addReise(self, eintrag, *, shared=False):
         """Schmale Fachpostzeile, ohne E-Mail-Inhalt oder Ticket-Aktionen."""
         row = QWidget(self._list)
         row.setObjectName("ticketPanelRow")
@@ -462,7 +462,7 @@ class _AntwortBereich(QFrame):
         button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         entfernen, ausblenden = self._knopf(f"Aus der Glocke entfernen · Reise {nummer}", "Entfernen")
         ausblenden.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        ausblenden.setToolTip("Nur den Hinweis als gelesen markieren. Die Fachmail bleibt erhalten.")
+        ausblenden.setToolTip("Nur diesen Hinweis in dieser Sitzung ausblenden. Die Firmenklärung bleibt offen." if shared else "Nur den Hinweis als gelesen markieren. Die Fachmail bleibt erhalten.")
         knoepfe.addWidget(button)
         knoepfe.addWidget(ausblenden)
         knoepfe.addStretch()
@@ -527,6 +527,7 @@ class TicketGlocke(QPushButton):
         self.setMinimumSize(32, 32)
         self.antwortbereich = _AntwortBereich(parent)
         self._menu = self.antwortbereich
+        self._server_mode=False;self._server_notifications=None
         self._eintraege = []
         self._stand = None
         self._reise_eintraege = []
@@ -556,8 +557,20 @@ class TicketGlocke(QPushButton):
         self.clicked.connect(self._oeffnen)
         self._zeichne_glocke()
 
+    def server_notifications(self,controller):
+        # Being a server shell is permanent, even when the scope is inactive.
+        # Local profile/token/Fachpost paths must never be reached.
+        self._server_mode=True;self._server_notifications=controller;self._generation+=1
+        self._timer.stop();self._erster_abruf.stop()
+        self._eintraege.clear();self._reise_eintraege.clear();self._stand=None;self._reise_stand=None
+        self._menu.hide();self._menu.clear();self._menu.hinweis("")
+        self.setText("");self.setToolTip("Benachrichtigungen");self.setAccessibleName("Benachrichtigungen")
+        self.setEnabled(controller is not None)
+        self.setVisible(controller is not None)
+
     def showEvent(self, event):
         super().showEvent(event)
+        if self._server_mode:return
         self._timer.start()
         self._erster_abruf.start(6000)
         self.reise_aktualisieren()
@@ -565,10 +578,12 @@ class TicketGlocke(QPushButton):
     def hideEvent(self, event):
         self._timer.stop()
         self._erster_abruf.stop()
-        self.privacy_changed()
+        if self._server_mode:self._menu.hide();self._menu.clear()
+        else:self.privacy_changed()
         super().hideEvent(event)
 
     def _kontext(self):
+        if self._server_mode:return None
         app = self.window()
         if (not self.isVisible() or getattr(app, "_gesperrt", False)
                 or getattr(app, "_logged_out", False) or not getattr(app, "session", None)):
@@ -673,6 +688,9 @@ class TicketGlocke(QPushButton):
 
     def privacy_changed(self):
         """Sperre/Abmeldung: Popup und Vorschauen auch während eines Abrufs verwerfen."""
+        if self._server_mode:
+            self._menu.hide();self._menu.clear();self._menu.hinweis("");self.setText("")
+            return
         self._generation += 1
         self._menu.close()
         bar_factory = getattr(self.window(), 'statusBar', None)
@@ -703,6 +721,7 @@ class TicketGlocke(QPushButton):
             self._erster_abruf.start(800)
 
     def _zeichne_glocke(self):
+        if self._server_mode:return
         tickets = sum(e["unread"] for e in self._eintraege if not e.get("dismissed"))
         reisen = (len(self._reise_eintraege)
                   if self._gleicher_reisekontext(self._reise_stand, self._reise_kontext())
@@ -769,6 +788,9 @@ class TicketGlocke(QPushButton):
                 bar_factory().showMessage(_TICKET_HINT, 4500)
 
     def _oeffnen(self):
+        if self._server_mode:
+            if self._server_notifications is not None:self._server_notifications.toggle(self)
+            return
         if self._menu.isVisible():
             self._menu.hide()
             return

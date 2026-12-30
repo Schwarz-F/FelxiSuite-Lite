@@ -199,9 +199,15 @@ def quittungs_restbetrag(rechnung, records, index=None):
     from core.beleg_regeln import ist_eingang
     from core.sammelrechnung import ist_sammelbeleg,historische_sammelbindung
     if (ist_sammelbeleg(rechnung) or historische_sammelbindung(rechnung,records,index) or rechnung.get("typ") not in ("Rechnung","Anforderung") or not _aktiv(rechnung)
-            or ist_eingang(rechnung) or not rechnung.get("rechnungsnummer")):
+            or (ist_eingang(rechnung) and not rechnung.get("rueckzahlung_fuer_id")) or not rechnung.get("rechnungsnummer")):
         return 0.0
-    quittungen = _nummernfolge(rechnung, records, "quittung_fuer", "Quittung", index)
+    if rechnung.get("rueckzahlung_fuer_id"):
+        from core.beleg_regeln import rueckzahlungsstaende
+        stand = rueckzahlungsstaende(records).get(rechnung["rueckzahlung_fuer_id"])
+        if not stand or stand[2] != rechnung.get("id"):
+            return 0.0
+    quittungen = [q for q in _nummernfolge(rechnung, records, "quittung_fuer", "Quittung", index)
+                  if not q.get("quittung_fuer_id") or q["quittung_fuer_id"] == rechnung.get("id")]
     bezahlt = max(0.0, _betrag(rechnung.get("bezahlter_betrag")))
     quittiert = sum(max(0.0, _betrag(r.get("gesamtbetrag"))) for r in quittungen)
     return max(0.0, round(bezahlt - quittiert, 2))
@@ -259,6 +265,19 @@ def workflow_schritte(rec, alle_belege=None):
         return schritte_fuer_bestellung(rec, belege)
 
     from core.beleg_regeln import ist_eingang
+    if rec.get("rueckzahlung_fuer_id"):
+        from core.beleg_regeln import rueckzahlungsstaende
+        stand = rueckzahlungsstaende(belege).get(rec["rueckzahlung_fuer_id"])
+        if not stand or stand[2] != rec.get("id"):
+            return []
+        steps = []
+        if stand[1] > 0:
+            steps.append({"typ":"Als bezahlt markieren","beschreibung":"Auszahlung erfassen",
+                          "erstellt":False,"moeglich":True,"aktion":"bezahlt"})
+        if quittungs_restbetrag(rec,belege) > 0:
+            steps.append({"typ":"Quittung","beschreibung":"Auszahlungsquittung",
+                          "zahlung_fuer_id":rec.get("id"),"erstellt":False,"moeglich":True,"aktion":"quittung"})
+        return steps
     if ist_eingang(rec):
         return [{"typ": "Zahlung an Kreditor erfassen", "erstellt": False,
                  "moeglich": True, "aktion": "bezahlt"}] if rec.get("status") not in (
@@ -294,14 +313,26 @@ def workflow_schritte(rec, alle_belege=None):
 
     if typ in ("Rechnung", "Reisekostenabrechnung"):
         schritte = []
-        if rec.get("status") not in ("bezahlt", "storniert"):
+        from core.beleg_regeln import rueckzahlungsstaende
+        stand = rueckzahlungsstaende(belege).get(rec.get("id")) if rec.get("anzahlungen") else None
+        if (rec.get("status") not in ("bezahlt", "storniert")
+                or (stand and stand[1] > 0 and stand[2])):
             schritte.append({"typ": "Als bezahlt markieren",
+                             "beschreibung": "Auszahlung erfassen" if (stand or rec.get("rueckzahlung_fuer_id")) else "",
                              "erstellt": False, "moeglich": True,
                              "aktion": "bezahlt"})
         if typ == "Rechnung":
+            if stand and stand[2]:
+                from core.beleg_regeln import zahlungsziele
+                targets, unklar = zahlungsziele([rec],belege)
+                if not unklar and targets and quittungs_restbetrag(targets[0],belege)>0:
+                    schritte.append({"typ":"Quittung","beschreibung":"Auszahlungsquittung",
+                                     "zahlung_fuer_id":targets[0]["id"],"erstellt":False,
+                                     "moeglich":True,"aktion":"quittung"})
             quittungen = _nummernfolge(rec, belege, "quittung_fuer", "Quittung")
             quittungsbetrag = quittungs_restbetrag(rec, belege)
             schritte.append({"typ": "Quittung",
+                             "beschreibung": "Anzahlungsquittung" if rec.get("anzahlungen") else "",
                              "erstellt": bool(quittungen) and not quittungsbetrag,
                              "moeglich": quittungsbetrag > 0,
                              "aktion": "quittung" if quittungsbetrag else None})
@@ -311,7 +342,7 @@ def workflow_schritte(rec, alle_belege=None):
                      if m.get("status") != "storniert"]
             # Mahnung nur für offene, zahlungsfällige Rechnungen;
             # bereits bestehende Mahnstufen erscheinen als erledigt.
-            if offene > 0 and rec.get("status") not in ("storniert", "bezahlt"):
+            if offene > 0 and not rec.get("rueckzahlung_fuer_id") and rec.get("status") not in ("storniert", "bezahlt"):
                 from datetime import datetime, date
                 due = None
                 try:

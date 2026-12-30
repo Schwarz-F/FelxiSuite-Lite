@@ -14,6 +14,25 @@ from application import beleg_zahlung_service as zahlung_service
 from core.beleg_regeln import ist_eingang
 
 
+def _auszahlung_kontext(app, recs):
+    if not any(r.get("rueckzahlung_fuer_id") for r in recs):
+        return None
+    from core.storage import data_dir, load_last_profile_name
+    from core.normalized_store import _digest
+    return (id(getattr(app,"session",None)), data_dir(), load_last_profile_name(),
+            _digest(app.belege_records), bool(getattr(app,"_gesperrt",False)),
+            bool(getattr(app,"_logged_out",False)))
+
+
+def _auszahlung_kontext_ok(view, recs, vorher):
+    if vorher is None:
+        return True
+    if vorher != _auszahlung_kontext(view.app,recs) or vorher[-2] or vorher[-1]:
+        QMessageBox.warning(view,"Rückzahlung","Anmeldung oder Belegbestand geändert. Bitte erneut auswählen.")
+        return False
+    return True
+
+
 def _refresh_nach_zahlung(view, batch):
     if hasattr(view, '_versuche_zeilen_refresh'):
         view.refresh(zahlung_ids=batch.geaenderte_ids())
@@ -58,41 +77,47 @@ class UebersichtZahlungen:
 
     def _erzeuge_quittung(self, rechnung, betrag, batch=None):
         """Quittung als Unterdokument einer (Teil-)Zahlung."""
-        import uuid as _uuid
-        from datetime import datetime as _dt
-        nummer = self.app._make_belegnr("Quittung")
-        if batch is not None:
-            from application.beleg_batch_nummern import freie_stapelnummer
-            nummer = freie_stapelnummer(batch, nummer)
-        q = {"id": _uuid.uuid4().hex,
-             "rechnungsnummer": nummer,
-             "typ": "Quittung",
-             "firma_snapshot": rechnung.get("firma_snapshot", {}),
-             "empfaenger": dict(rechnung.get("empfaenger") or {}),
-             "items": [{"name": "Zahlung zu Rechnung "
-                                + rechnung.get("rechnungsnummer", ""),
-                        "beschreibung": "", "menge": 1,
-                        "preis": round(betrag, 2), "mwst": 0.0}],
-             "footer_notes": "Betrag dankend erhalten.",
-             "datum": _dt.now().strftime("%d.%m.%Y"),
-             "uhrzeit": _dt.now().strftime("%H:%M:%S"),
-             "faellig": None, "gesamtbetrag": round(betrag, 2),
-             "bezahlter_betrag": round(betrag, 2),
-             "status": "ausgestellt", "mahnstufe": 0, "mahnungen": [],
-             "pdf_pfad": None, "zahlung": None,
-             "bestellnr": rechnung.get("bestellnr"),
-             "quittung_fuer": rechnung.get("rechnungsnummer")}
-        if rechnung.get("unternehmen_profil"):
-            q["unternehmen_profil"] = rechnung["unternehmen_profil"]
+        from core.beleg_regeln import zahlungsquittung, anzahlungen_pruefen
+        from core.workflow import quittungs_restbetrag
+        from integrations.reportlab_designer.vendor.issuer import session_issuer
+        from application.beleg_batch_nummern import freie_stapelnummer
+        from types import SimpleNamespace
+        from decimal import Decimal
+        records = batch.eintraege() if batch else self.app.belege_records
+        auszahlung = bool(rechnung.get("rueckzahlung_fuer_id"))
+        if betrag <= 0 or betrag > quittungs_restbetrag(rechnung, records):
+            return None
+        nummer = freie_stapelnummer(SimpleNamespace(eintraege=lambda: records),
+                                    self.app._make_belegnr("Quittung"))
+        details = []
+        if batch is None and not auszahlung and rechnung.get("anzahlungen"):
+            from core.beleg_hierarchie import gleiche_firma, firmenindex
+            index = firmenindex()
+            alt = [r for r in records if r.get("typ") == "Quittung"
+                   and r.get("quittung_fuer") == rechnung.get("rechnungsnummer")
+                   and gleiche_firma(rechnung,r,index)]
+            if not any(not q.get("quittung_anzahlung_ids") for q in alt):
+                done = {ident for q in alt for ident in q.get("quittung_anzahlung_ids") or []}
+                rows, _ = anzahlungen_pruefen(rechnung["anzahlungen"],rechnung.get("gesamtbetrag",0))
+                rest = [r for r in rows if r.get("id") not in done]
+                if sum(Decimal(r["betrag"]) for r in rest) <= Decimal(str(betrag)):
+                    details = rest
+        q = zahlungsquittung(rechnung,betrag,nummer,
+                            issuer=session_issuer(getattr(self.app,"session",None)),
+                            eintraege=details,auszahlung=auszahlung)
         text = (f"Quittung {q['rechnungsnummer']} über "
                 f"{betrag:.2f} EUR erstellt")
         if batch is not None:
             batch.hinzufuegen(q)
             batch.verlauf(rechnung.get("bestellnr"), text, bezug=rechnung)
         else:
-            # Kompatibilität für direkte Aufrufe außerhalb eines Zahlungsstapels.
-            self.app.belege_records.append(q)
-            self.app.bestellung_log(rechnung.get("bestellnr"), text)
+            # Manual workflow uses the same atomic batch as payment actions.
+            from application.beleg_batch_service import BelegBatch
+            standalone = BelegBatch(self.app.belege_records)
+            standalone.hinzufuegen(q)
+            standalone.verlauf(rechnung.get("bestellnr"),text,bezug=rechnung)
+            if not _commit_zahlung(self,standalone):
+                return None
         return q
 
     def _skonto_abzug(self, rec, heute=None):
@@ -125,13 +150,37 @@ class UebersichtZahlungen:
         return abzug, (f"{prozent:g} % Skonto bei Zahlung bis "
                        f"{frist.strftime('%d.%m.%Y')}")
 
-    def mark_paid(self):
+    def _zahlungsauswahl(self):
+        from core.beleg_regeln import zahlungsziele
         recs = self._effektive_rechnungen(self._get_selected_belege())
+        targets, unklar = zahlungsziele(recs,self.app.belege_records)
+        if unklar:
+            QMessageBox.information(self,"Rückzahlung",
+                "Der Rückzahlungsbeleg fehlt oder ist widersprüchlich. Bitte den Fall zuerst klären.")
+        return targets
+
+    def mark_paid(self):
+        recs = UebersichtZahlungen._zahlungsauswahl(self)
         if not recs:
             return
+        kontext = _auszahlung_kontext(self.app,recs)
+        auszahlungen = [r for r in recs if r.get("rueckzahlung_fuer_id")
+                        and r.get("gesamtbetrag", 0) > r.get("bezahlter_betrag", 0)]
+        if auszahlungen:
+            summe = sum(r["gesamtbetrag"] - r["bezahlter_betrag"] for r in auszahlungen)
+            if QMessageBox.question(self, "Auszahlung erfassen",
+                    f"{summe:.2f} EUR Rückzahlung als bereits ausgezahlt erfassen? "
+                    "Es wird kein Geld überwiesen.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        if not _auszahlung_kontext_ok(self,recs,kontext):
+            return
         batch = BelegBatch(self.app.belege_records)
-        infos = zahlung_service.vollzahlung(
-            batch, recs, self._skonto_abzug, self._quittung_wenn_workflow)
+        try:
+            infos = zahlung_service.vollzahlung(
+                batch, recs, self._skonto_abzug, self._quittung_wenn_workflow)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Zahlung", str(exc))
         if not _commit_zahlung(self, batch):
             return
         _refresh_nach_zahlung(self, batch)
@@ -142,25 +191,36 @@ class UebersichtZahlungen:
                 "wurde berücksichtigt:\n\n" + "\n".join(infos))
 
     def mark_partial(self):
-        recs = self._effektive_rechnungen(self._get_selected_belege())
+        recs = UebersichtZahlungen._zahlungsauswahl(self)
         if len(recs) != 1:
             return
         rec = recs[0]
-        abzug, info = self._skonto_abzug(rec)
+        abzug, info = (0, None) if rec.get("rueckzahlung_fuer_id") else self._skonto_abzug(rec)
         ziel = round(rec["gesamtbetrag"] - abzug, 2) if abzug > 0 else rec["gesamtbetrag"]
-        hinweis = f"Bisher bezahlt (von {rec['gesamtbetrag']:.2f} EUR):"
+        wort = "ausgezahlt" if rec.get("rueckzahlung_fuer_id") else "bezahlt"
+        hinweis = f"Bisher {wort} (von {rec['gesamtbetrag']:.2f} EUR):"
         if abzug > 0:
             hinweis = (f"Bisher bezahlt (von {rec['gesamtbetrag']:.2f} EUR; "
                        f"bei Ausgleich bis {info.split('bis ')[-1] if info else ''} "
                        f"nur {ziel:.2f} EUR dank Skonto):")
+        minimum = 0.0
+        if rec.get("anzahlungen"):
+            from decimal import Decimal
+            minimum = float(sum(Decimal(row["betrag"]) for row in rec["anzahlungen"]))
+            if minimum > rec.get("bezahlter_betrag",0):
+                return QMessageBox.warning(self, "Anzahlungen", "Die erfassten Anzahlungen stimmen nicht mit dem Zahlungsstand \u00fcberein.")
+        kontext = _auszahlung_kontext(self.app,recs)
         amount, ok = QInputDialog.getDouble(
             self, "Teilzahlung", hinweis,
-            rec["bezahlter_betrag"], 0, max(rec["gesamtbetrag"], 0), 2)
-        if not ok:
+            rec["bezahlter_betrag"], minimum, max(rec["gesamtbetrag"], rec["bezahlter_betrag"], 0), 2)
+        if not ok or not _auszahlung_kontext_ok(self,recs,kontext):
             return
         batch = BelegBatch(self.app.belege_records)
-        genutzt = zahlung_service.teilzahlung(
-            batch, rec, amount, abzug, info, self._quittung_wenn_workflow)
+        try:
+            genutzt = zahlung_service.teilzahlung(
+                batch, rec, amount, abzug, info, self._quittung_wenn_workflow)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Teilzahlung", str(exc))
         if not _commit_zahlung(self, batch):
             return
         _refresh_nach_zahlung(self, batch)
@@ -171,11 +231,28 @@ class UebersichtZahlungen:
                 f"– Abzug von {abzug:.2f} EUR berücksichtigt ({info}).")
 
     def mark_outstanding(self):
-        recs = self._effektive_rechnungen(self._get_selected_belege())
+        recs = UebersichtZahlungen._zahlungsauswahl(self)
         if not recs:
             return
+        kontext = _auszahlung_kontext(self.app,recs)
+        if any(rec.get("anzahlungen") for rec in recs):
+            if QMessageBox.question(self, "Zahlungen zur\u00fccksetzen",
+                                    "Auch die erfassten Anzahlungen entfernen?",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        if any(r.get("rueckzahlung_fuer_id") and r.get("bezahlter_betrag") for r in recs):
+            if QMessageBox.question(self, "Auszahlung korrigieren",
+                    "Bereits erfasste Auszahlung auf 0 setzen? Nur bei Korrektur des Zahlungsstands. "
+                    "Es erfolgt keine Rückbuchung.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        if not _auszahlung_kontext_ok(self,recs,kontext):
+            return
         batch = BelegBatch(self.app.belege_records)
-        zahlung_service.offen_setzen(batch, recs)
+        try:
+            zahlung_service.offen_setzen(batch, recs)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Zahlungen zurücksetzen", str(exc))
         if not _commit_zahlung(self, batch):
             return
         _refresh_nach_zahlung(self, batch)

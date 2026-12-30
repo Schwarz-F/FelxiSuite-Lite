@@ -152,6 +152,9 @@ def build_a4_pdf(path, doc_subtype, company, recipient, meta, items,
     # -------- Meta + Empfänger
     label = nummer_label or "Rechnungs-Nr."
     meta_lines = [f"{label}: {meta['nummer']}", f"Datum: {meta['datum']}"]
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+    from html import escape
+    meta_lines.append("Issuer: " + escape(dokument_issuer(meta)))
     if meta.get("leistungsinfo"):
         meta_lines.append(meta["leistungsinfo"])
     if meta.get("faellig"):

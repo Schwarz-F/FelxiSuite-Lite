@@ -27,7 +27,8 @@ def render_angebot(angebot):
         stream,
         company=firma,
         recipient=empfaenger,
-        meta={'nummer_label': 'Angebots-Nr.', 'nummer': angebot['nummer'], 'datum': datum},
+        meta={'nummer_label': 'Angebots-Nr.', 'nummer': angebot['nummer'], 'datum': datum,
+              'bearbeiter': angebot.get('issuer', '')},
         record=daten,
         verbindliches_angebot=angebot,
     )
@@ -171,7 +172,8 @@ def entwurf_spec(spec, angebot, *, entwurfswerte=None):
         reisezeit=reisezeit or 'Nicht angegeben',
     )
     return briefkopf_spec(spec, angebot.get('firma_snapshot') or {}, angebot.get('kunde_snapshot') or {},
-                         {'ausgabe': (angebot.get('reise_snapshot') or {}).get('ausgabe')},
+                         {'ausgabe': (angebot.get('reise_snapshot') or {}).get('ausgabe'),
+          'bearbeiter': angebot.get('issuer', '')},
                          custom={f'reise.{key}': value for key, value in werte.items()})
 
 def render_planungsentwurf(record, profil):
@@ -195,6 +197,7 @@ def render_planungsentwurf(record, profil):
         'firma_snapshot': firma,
         'kunde_snapshot': kunde,
         'reise_snapshot': {'formular_werte': plan, 'ausgabe': record.get('ausgabe')},
+        'issuer': record.get('bearbeiter') or record.get('ersteller') or '',
     }
     if plan.get('vertrag.reiseart') == PAUSCHAL:
         daten['pauschalreise'] = [

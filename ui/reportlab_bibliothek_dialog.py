@@ -240,11 +240,12 @@ class ReportLabBibliothekDialog(QDialog):
             from integrations.reportlab_designer.system_templates import alle_systemvorlagen_sichern
             alle_systemvorlagen_sichern(self._bibliothek)
             from integrations.reportlab_designer.contract_templates import VERTRAGSTYPEN
-            entries = self.sichtbare_eintraege()
+            from documents.layouts import vorlagen_anzeigename
+            entries = sorted(self.sichtbare_eintraege(), key=lambda m: (str(m.get("anzeigename") or m.get("name") or "").casefold(), m["id"]))
             self.table.setRowCount(len(entries))
             for row, m in enumerate(entries):
                 typ = m.get("dokumenttyp", "")
-                fields = [m.get("anzeigename", m.get("name", "")), VERTRAGSTYPEN.get(typ, typ),
+                fields = [m.get("anzeigename", m.get("name", "")), VERTRAGSTYPEN.get(typ, vorlagen_anzeigename(typ)),
                           f"v{m.get('revision', 1)}",
                           m.get("status", "Entwurf"), m.get("geaendert", "")]
                 for col, value in enumerate(fields):

@@ -187,6 +187,14 @@ class FollowupDraftPreview(DraftPreview):
     output_sha256: str | None = None
 
 
+@dataclass(frozen=True)
+class StandaloneInvoicePreview(DraftPreview):
+    kind: str = "Rechnung"
+    binding_revision: int = 0
+    template_sha256: str | None = None
+    output_sha256: str | None = None
+
+
 class ServerClient:
     def __init__(self, base_url, *, transport=None):
         self.base_url = server_url(base_url)
@@ -201,6 +209,8 @@ class ServerClient:
                 raise ServerError("Externe Verbindung in diesem Testprofil gesperrt.")
         h = {"Accept":"application/pdf" if binary=="preview" else "application/octet-stream" if binary else "application/json"}
         h.update(headers or {})
+        if "supplier_references" in self.features and (path=="/company-profile" or path=="/customers" or (path.startswith("/customers/") and path.count("/")==2)):
+            h["X-Sortware-Master-Fields"]="supplier-references-v1"
         if session is not None:
             if session.expired and path != "/auth/logout":
                 raise ServerError("Sitzung abgelaufen. Bitte erneut anmelden.", 401)
@@ -245,6 +255,8 @@ class ServerClient:
                             "X-Internal-Order-Number","X-Confirmed-At","X-Tenant-Id","X-Company-Id",
                             "X-Parent-Id","X-Parent-Revision","X-Parent-Number","X-Followup-Kind")} | {
                             key:response.headers[key] for key in ("X-Preview-Render","X-Design-Binding-Revision","X-Template-SHA256","X-Output-SHA256","X-Archive-Number") if key in response.headers}
+                    if binary=="attachment-proof":
+                        return raw,{key:response.headers.get(key,"") for key in ("Content-Type","Cache-Control","ETag","X-Attachment-SHA256","X-Tenant-Id","X-Company-Id","X-Draft-Id","X-Proof-Id","X-Proof-Revision")}
                     if binary:return raw,response.headers.get("X-Attachment-SHA256"),response.headers.get("Content-Type","")
                     return json.loads(raw)
         except ServerError:
@@ -471,6 +483,83 @@ class ServerClient:
         return data
 
 
+    def standalone_invoice_allowed(self,session,*,write=False):
+        return bool(self.followup_allowed(session,write=write) and "standalone_invoice_drafts" in self.features
+                    and (not write or all(session.allowed(k,a) for k,a in (("order-drafts","write"),("customers","read"),("products","read")))))
+
+    def create_invoice(self,session,ident,values,operation):
+        return self._write_invoice(session,ident,None,values,operation)
+
+    def edit_invoice(self,session,ident,revision,values,operation):
+        return self._write_invoice(session,ident,revision,values,operation)
+
+    def _write_invoice(self,session,ident,revision,values,operation):
+        if not self.standalone_invoice_allowed(session,write=True):raise ServerError("Rechnungsentwurf nicht freigegeben.",403)
+        ident=str(UUID(ident));operation=str(UUID(operation));create=revision is None
+        legacy_fields={"product_id","product_revision","quantity","art"}
+        expanded=type(values.get("lines")) is list and any(type(line) is dict and set(line)-legacy_fields for line in values["lines"])
+        if expanded and "invoice_free_positions" not in self.features:raise ServerError("Erweiterte Rechnungspositionen nicht freigegeben.",403)
+        if not create and (type(revision) is not int or revision<1):raise ServerError("Ungültige Rechnungsrevision.")
+        headers={"Idempotency-Key":operation}
+        if not create:headers["If-Match"]=f'"{revision}"'
+        result=self._request("POST" if create else "PUT","/invoice-drafts" if create else "/invoice-drafts/"+ident,session=session,
+                             payload={"id":ident,"data":values} if create else {"data":values},headers=headers)
+        try:
+            from application.order_draft_data_source import validate_invoice_record
+            from server.followup_details import normalize_details
+            data=validate_invoice_record(result,ident=ident)
+            if result["revision"]!=(1 if create else revision+1) or data["company_profile_revision"]!=values["company_revision"] or data["details"]!=normalize_details("Rechnung",values["details"]):raise ValueError
+            if (data["customer_id"],data["customer_revision"])!=(values["customer_id"],values["customer_revision"]):raise ValueError
+            from decimal import Decimal
+            if len(data["lines"])!=len(values["lines"]):raise ValueError
+            if expanded:
+                from server.followup_details import normalize_invoice_lines
+                if data.get("calculation_version")!=2:raise ValueError
+                expected=normalize_invoice_lines(values["lines"])
+                fields={"position_type","quantity","art","unit_gross","tax_rate","discount_percent","discount_amount","product_id","product_revision","name","description","unit"}
+                actual=[{k:v for k,v in line.items() if k in fields} for line in data["lines"]]
+                if actual!=expected:raise ValueError
+            else:
+                for saved,requested in zip(data["lines"],values["lines"]):
+                    if any(saved[k]!=requested[k] for k in ("product_id","product_revision","art")) or Decimal(saved["quantity"])!=Decimal(requested["quantity"]):raise ValueError
+        except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):raise ServerError("Rechnungsentwurfsänderung nicht eindeutig bestätigt.",uncertain=True) from None
+        return result
+
+    def invoice_record(self,session,ident):
+        if not self.standalone_invoice_allowed(session):raise ServerError("Rechnungsentwurf nicht freigegeben.",403)
+        ident=str(UUID(ident));result=self._request("GET","/invoice-drafts/"+ident,session=session)
+        try:
+            from application.order_draft_data_source import validate_invoice_record
+            validate_invoice_record(result,ident=ident)
+        except (ValueError,TypeError,KeyError,AttributeError,ArithmeticError):raise ServerError("Rechnungsentwurf nicht eindeutig bestätigt.") from None
+        return result
+
+    def invoice_preview(self,session,selected):
+        if not self.standalone_invoice_allowed(session):raise ServerError("Rechnungsentwurf nicht freigegeben.",403)
+        ident=str(UUID(selected["id"]));revision=selected["revision"];cr=selected["company_profile_revision"]
+        if selected.get("status")!="invoice_draft" or selected.get("kind")!="Rechnung" or type(revision) is not int or revision<1 or type(cr) is not int or cr<1:raise ServerError("Ungültiger Rechnungsentwurfsstand.")
+        result=self._request("GET","/invoice-drafts/"+ident+"/preview",session=session,headers={"If-Match":f'"{revision}"'},binary="preview")
+        if type(result) is not tuple or len(result)!=2 or type(result[1]) is not dict:raise ServerError("Ungültige Rechnungsvorschau.")
+        content,headers=result
+        if (type(content) is not bytes or not 10<=len(content)<=MAX_ATTACHMENT or not content.startswith(b"%PDF-")
+            or headers.get("Content-Type","").split(";",1)[0].strip().lower()!="application/pdf" or headers.get("ETag")!=f'"{revision}"'
+            or headers.get("X-Draft-Id")!=ident or headers.get("X-Company-Profile-Revision")!=str(cr)
+            or headers.get("X-Content-SHA256")!=sha256(content).hexdigest() or headers.get("X-Tenant-Id")!=session.tenant_id
+            or headers.get("X-Company-Id")!=session.company_id or headers.get("X-Followup-Kind")!="invoice" or any(headers.get(k) for k in ("X-Parent-Id","X-Parent-Revision","X-Parent-Number","X-Archive-Number"))
+            or "no-store" not in headers.get("Cache-Control","").lower()):raise ServerError("Rechnungsvorschau nicht eindeutig bestätigt.")
+        mode=headers.get("X-Preview-Render");binding=headers.get("X-Design-Binding-Revision","");th=headers.get("X-Template-SHA256");oh=headers.get("X-Output-SHA256")
+        if mode=="central" and re.fullmatch(r"[1-9][0-9]{0,3}",binding) and int(binding)<=1000 and all(type(h) is str and re.fullmatch(r"[0-9a-f]{64}",h) for h in (th,oh)):
+            return StandaloneInvoicePreview(ident,revision,cr,session.tenant_id,session.company_id,content,"Rechnung",int(binding),th,oh)
+        if mode!="standard" or binding!="0" or th is not None or oh is not None:raise ServerError("Rechnungsvorschau nicht eindeutig bestätigt.")
+        return StandaloneInvoicePreview(ident,revision,cr,session.tenant_id,session.company_id,content)
+
+    def invoice_preflight_allowed(self,session):
+        return self.standalone_invoice_allowed(session)
+
+    def invoice_preflight(self,session,selected):
+        if not self.invoice_preflight_allowed(session) or selected.get("status")!="invoice_draft":raise ServerError("Rechnungsprüfung nicht freigegeben.",403)
+        return self._document_preflight(session,selected,"/invoice-drafts/")
+
     def followup_allowed(self,session,*,write=False):
         return bool(self.internal_order_read_allowed(session) and "followup_drafts" in self.features
                     and session.allowed("company-profile","read")
@@ -488,7 +577,8 @@ class ServerClient:
     def create_followup(self,session,selected,kind,operation,*,details=None):
         if not self.followup_allowed(session,write=True):raise ServerError("Folgebelege nicht freigegeben.",403)
         ident=str(UUID(selected["id"]));revision=selected["revision"]
-        if kind not in ("Bestellbestätigung","Lieferschein","Leistungsnachweis"):raise ServerError("Ungültiger Belegtyp.")
+        if kind not in ("Bestellbestätigung","Lieferschein","Leistungsnachweis","Rechnung"):raise ServerError("Ungültiger Belegtyp.")
+        if kind=="Rechnung" and "invoice_drafts" not in self.features:raise ServerError("Rechnungsentwürfe nicht freigegeben.",403)
         from server.followup_details import normalize_details
         details=normalize_details(kind,details or {})
         if details and not self.followup_edit_allowed(session):raise ServerError("Belegdaten nicht freigegeben.",403)
@@ -512,6 +602,7 @@ class ServerClient:
         from server.followup_details import normalize_details
         ident=str(UUID(selected["id"]));revision=selected["revision"]
         if type(revision) is not int or revision<1:raise ServerError("Ungültige Folgebelegrevision.")
+        if selected["kind"]=="Rechnung" and "invoice_drafts" not in self.features:raise ServerError("Rechnungsentwürfe nicht freigegeben.",403)
         details=normalize_details(selected["kind"],details)
         result=self._request("PUT","/followup-drafts/"+ident,session=session,payload={"details":details},
                              headers={"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
@@ -529,10 +620,11 @@ class ServerClient:
 
     def followup_preview(self,session,selected):
         if not self.followup_preview_allowed(session):raise ServerError("Folgebelegvorschau nicht freigegeben.",403)
-        codes={"Bestellbestätigung":"confirmation","Lieferschein":"delivery","Leistungsnachweis":"service"}
+        codes={"Bestellbestätigung":"confirmation","Lieferschein":"delivery","Leistungsnachweis":"service","Rechnung":"invoice"}
         try:
             ident=str(UUID(selected["id"]));cr=selected["company_profile_revision"];kind=selected["kind"]
             code=codes[kind]
+            if kind=="Rechnung" and "invoice_drafts" not in self.features:raise ValueError
             revision=selected["revision"]
             if type(revision) is not int or revision<1 or type(cr) is not int or cr<1:raise ValueError
         except (ValueError,TypeError,KeyError,AttributeError):raise ServerError("Ungültiger Folgebelegstand.") from None
@@ -577,11 +669,15 @@ class ServerClient:
                     and "followup_issuance_preflight" in self.features)
 
     def followup_preflight(self,session,selected):
-        from server.followup_details import COMMON,TYPED,PREFLIGHT_ISSUE_LABELS
         if not self.followup_preflight_allowed(session):raise ServerError("Zentrale Ausgabeprüfung nicht verfügbar.",403)
+        return self._document_preflight(session,selected,"/followup-drafts/")
+
+    def _document_preflight(self,session,selected,path):
+        from server.followup_details import COMMON,TYPED,PREFLIGHT_ISSUE_LABELS
         ident=str(UUID(selected["id"]));revision=selected["revision"];kind=selected["kind"]
+        if kind=="Rechnung" and "invoice_drafts" not in self.features:raise ServerError("Rechnungsentwürfe nicht freigegeben.",403)
         if type(revision) is not int or revision<1 or kind not in TYPED:raise ServerError("Ungültiger Folgebelegstand.")
-        result=self._request("GET","/followup-drafts/"+ident+"/preflight",session=session,headers={"If-Match":f'"{revision}"'})
+        result=self._request("GET",path+ident+"/preflight",session=session,headers={"If-Match":f'"{revision}"'})
         try:
             if type(result) is not dict or set(result)!={"tenant_id","company_id","id","revision","kind","missing_fields","issues","binding_revision","template_sha256","output_sha256","numbering","technical_ready","issuance_enabled"}:raise ValueError
             if (result["tenant_id"],result["company_id"],result["id"],result["revision"],result["kind"])!=(session.tenant_id,session.company_id,ident,revision,kind) or type(result["revision"]) is not int:raise ValueError
@@ -597,7 +693,7 @@ class ServerClient:
                 if "design_binding" in issues or not all(type(result[k]) is str and re.fullmatch(r"[0-9a-f]{64}",result[k]) for k in ("template_sha256","output_sha256")):raise ValueError
             number=result["numbering"]
             if number is not None:
-                code={"Bestellbestätigung":"CONFIRMATION","Lieferschein":"DELIVERY","Leistungsnachweis":"SERVICE"}[kind]
+                code={"Bestellbestätigung":"CONFIRMATION","Lieferschein":"DELIVERY","Leistungsnachweis":"SERVICE","Rechnung":"INVOICE"}[kind]
                 if (type(number) is not dict or set(number)!={"series","period","prefix","width"} or number["series"]!="FOLLOWUP_"+code
                         or type(number["period"]) is not str or not re.fullmatch(r"[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?",number["period"])
                         or type(number["prefix"]) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_-]{0,15}",number["prefix"]) or number["prefix"]=="BEST"
@@ -762,10 +858,15 @@ class ServerClient:
         return result
 
 
-    def dashboard_summary(self,session,*,recent=False):
+    def dashboard_summary(self,session,*,recent=False,stock_warnings=False):
         if "dashboard_summary" not in self.features or not session.allowed("dashboard-summary","read"):
             raise ServerError("Dashboard nicht freigegeben.",403)
-        return self._request("GET","/dashboard-summary",session=session,params={"recent":True} if recent else None)
+        params={"recent":True} if recent else {}
+        if stock_warnings:
+            if "dashboard_stock_warnings" not in self.features or not self.inventory_allowed(session,"read") or not session.allowed("products","read"):
+                raise ServerError("Bestandswarnungen nicht freigegeben.",403)
+            params["stock_warnings"]=True
+        return self._request("GET","/dashboard-summary",session=session,params=params or None)
 
     def company_profile(self,session):
         if "company_profile_revision" not in self.features or not session.allowed("company-profile","read"):
@@ -785,7 +886,7 @@ class ServerClient:
     def company_users(self,session):
         if "company_users_read" not in self.features or not session.allowed("company-users","read"):
             raise ServerError("Benutzerliste nicht freigegeben.",403)
-        return self._request("GET","/company-users",session=session)
+        return self._request("GET","/company-users",session=session,params={"role_matrix":True})
 
     def inventory_allowed(self,session,action):
         return bool(session and session.company_id and "inventory_pilot" in self.features

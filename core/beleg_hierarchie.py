@@ -84,7 +84,7 @@ def eltern_nach_id(records):
     for key, rec in by_id.items():
         if rec.get("typ") == "Bestellung":
             continue
-        original = rec.get("aenderung_fuer_id")
+        original = rec.get("rueckzahlung_fuer_id") or rec.get("quittung_fuer_id") or rec.get("aenderung_fuer_id")
         if original in by_id and original != key and gleiche_firma(rec, by_id[original], index):
             parents[key] = original
             continue

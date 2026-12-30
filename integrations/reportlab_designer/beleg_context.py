@@ -83,9 +83,10 @@ def context_fuer_beleg(app, record, *, meta=None, items=None, company=None):
     value = f'{amount:,.2f}'.replace(',', 'X').replace('.', ',').replace('X', '.') + ' €'
     if meta.get('gesamt') not in (None, ''):
         value = str(meta['gesamt'])
+    from .vendor.issuer import dokument_issuer
     supply = {
         **meta, 'typ': rec.get('typ') or 'Beleg',
-        'bearbeiter': rec.get('bearbeiter') or meta.get('bearbeiter') or '',
+        'bearbeiter': dokument_issuer(rec, meta),
         'gesamt': value, 'gesamtbetrag': float(amount),
         'formular_werte': rec.get('formular_werte') or {},
         'bemerkung': rec.get('bemerkung') or '',

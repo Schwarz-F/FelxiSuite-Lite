@@ -383,7 +383,12 @@ def render_pdf(path, key, company, recipient, meta, rec=None):
         from integrations.reportlab_designer.vendor.app.render import render_pdf as render_spec
 
         record = {**(rec or {}), "empfaenger": recipient}
-        context = context_fuer_beleg(None, record, meta=meta, company=company)
+        from integrations.reportlab_designer.standard_layout import stock_meta_fuer_layout
+        context = context_fuer_beleg(None, record,
+                                    meta=stock_meta_fuer_layout(meta, record, key),
+                                    company=company)
+        from integrations.reportlab_designer.standard_layout import stock_context_fuer_layout
+        context = stock_context_fuer_layout(context, record, key)
         vorlage = kompakter_systemstil(docx_als_spec(source), key)
         betreff = str(record.get('betreff') or '').strip()
         if betreff and betreff not in str(meta.get('titel') or '') and key in ('standard', 'rechnung_kompakt'):

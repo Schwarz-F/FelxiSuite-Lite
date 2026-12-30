@@ -381,6 +381,48 @@ func (c *Client) SendMail(from string, to []string, msg []byte) error {
 	return nil
 }
 
+// SendMailAtomic sends one envelope only after ALL explicitly supplied recipients
+// have been accepted by SMTP. No recipient address or message is logged here.
+// dataAttempted distinguishes a definite pre-DATA failure from an ambiguous
+// delivery result. The caller must never retry automatically after DATA.
+func (c *Client) SendMailAtomic(from string, recipients []string, msg []byte) (dataAttempted bool, err error) {
+	if c.client == nil || len(recipients) == 0 {
+		return false, fmt.Errorf("invalid SMTP envelope")
+	}
+	abort := func() { _ = c.client.Close(); c.client = nil }
+	reset := func() {
+		if c.client.Reset() != nil {
+			abort()
+		}
+	}
+	if err := c.client.Mail(from); err != nil {
+		reset()
+		return false, fmt.Errorf("SMTP sender rejected")
+	}
+	for _, recipient := range recipients {
+		if err := c.client.Rcpt(recipient); err != nil {
+			// Some prior RCPTs may have succeeded. Do not send DATA for any
+			// of them; reset/close this entire envelope instead.
+			reset()
+			return false, fmt.Errorf("SMTP recipient rejected before DATA")
+		}
+	}
+	w, err := c.client.Data()
+	if err != nil {
+		abort()
+		return true, fmt.Errorf("SMTP DATA outcome uncertain")
+	}
+	if _, err := io.Copy(w, bytes.NewReader(msg)); err != nil {
+		abort()
+		return true, fmt.Errorf("SMTP message write outcome uncertain")
+	}
+	if err := w.Close(); err != nil {
+		abort()
+		return true, fmt.Errorf("SMTP message acceptance uncertain")
+	}
+	return true, nil
+}
+
 // Reset resets the SMTP session, allowing a new message to be sent
 func (c *Client) Reset() error {
 	if c.client == nil {

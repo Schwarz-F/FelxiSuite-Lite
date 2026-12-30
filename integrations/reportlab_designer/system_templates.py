@@ -7,24 +7,61 @@ VORLAGEN = {"Rechnung": "Rechnung",
 
 def systemvorlage(dokumenttyp, design=None):
     from services.docx_reportlab_import import docx_als_spec
-    from documents.layouts import word_template_path, KNOWN_VORLAGEN
+    from documents.layouts import word_template_path, KNOWN_VORLAGEN, vorlagen_anzeigename
     key={"Rechnung":"rechnung_kompakt","Angebot":"angebot","Lieferschein":"lieferschein"}.get(dokumenttyp,dokumenttyp)
     source=word_template_path(key)
     if not source: raise ValueError("Word-Systemvorlage nicht gefunden: "+str(key))
-    title = KNOWN_VORLAGEN.get(key, key)
+    title = vorlagen_anzeigename(key, KNOWN_VORLAGEN.get(key, key))
     from .standard_layout import ist_systemquelle, ist_standard_reiseplanung, kompakter_systemstil
     if key == 'reiseplanung' and ist_standard_reiseplanung(source):
         from pdfs.reisevergleich import reiseplanung_spec
         spec = reiseplanung_spec()
         spec['_sortware_reiseplanung_template'] = True
         return spec
-    spec = docx_als_spec(source, "Word-Gegenstück – " + title)
+    spec = docx_als_spec(source, title)
     return kompakter_systemstil(spec, key) if ist_systemquelle(source, key) else spec
 
 
 def vorlage_in_bibliothek_uebernehmen(bibliothek, dokumenttyp, unternehmen="", *, design=None, eigentuemer=""):
     spec=systemvorlage(dokumenttyp,design)
     return bibliothek.anlegen(spec["name"],dokumenttyp=dokumenttyp,spec=spec,eigentuemer=eigentuemer)
+
+
+def _aufgeraeumter_name(bibliothek, meta, title):
+    """Nur automatisch benannte Gegenstücke umbenennen, nicht eigene Titel.
+
+    Auch ein benutzerbearbeiteter Layoutstand darf seinen alten technischen
+    Standardnamen verlieren. Es entsteht ausschließlich eine Namensrevision;
+    seine Layoutinhalte, Zuordnung und alte bearbeitete Revision bleiben erhalten.
+    """
+    alt = str(meta.get("name") or "")
+    technical = alt.casefold().startswith("word-gegenstück")
+    if not technical or alt == title:
+        return meta
+    entry = bibliothek.hole(meta["id"])
+    spec = entry["spec"]
+    vorher = spec.get("name")
+    if vorher and vorher != alt and not str(vorher).casefold().startswith("word-gegenstück"):
+        # Ein abweichender, ausdrücklich selbst vergebener Name ist vorrangig.
+        return meta
+    spec["name"] = title
+    if isinstance(spec.get("meta"), dict):
+        old_title = str(spec["meta"].get("title") or "")
+        if old_title == alt or old_title.casefold().startswith("word-gegenstück"):
+            spec["meta"]["title"] = title
+    was_generated = int(meta.get("revision", 1)) == int(meta.get("generated_revision", 0))
+    updated = bibliothek.speichern(meta["id"], spec, erwartet=meta["revision"])
+    if was_generated:
+        # Keep the generated version marker synchronized only when this was
+        # truly an unedited generated template. Edited stock stays edited.
+        with _lock(bibliothek.root):
+            catalog = bibliothek._catalog()
+            item = catalog["vorlagen"][updated["id"]]
+            if item["revision"] == updated["revision"]:
+                item["generated_revision"] = updated["revision"]
+                _write_atomic(bibliothek.root / "katalog.json", catalog)
+                updated = dict(item)
+    return updated
 
 
 def alle_systemvorlagen_sichern(bibliothek):
@@ -78,8 +115,11 @@ def alle_systemvorlagen_sichern(bibliothek):
             if int(meta.get('revision', 1)) <= int(meta.get('generated_revision', 1)):
                 from .standard_layout import ist_systemquelle
                 from .vendor.document_header import stock_bearbeiter_field
-                old_spec = bibliothek.hole(meta['id'])['spec']
-                updated = stock_bearbeiter_field(old_spec) if ist_systemquelle(quelle, key) else old_spec
+                entry = bibliothek.hole(meta['id'])
+                old_spec = entry['spec']
+                from .standard_layout import gesicherte_systemvorlage_aktualisieren
+                updated = (stock_bearbeiter_field(gesicherte_systemvorlage_aktualisieren(entry))
+                           if ist_systemquelle(quelle, key) else old_spec)
                 if key in ('rechnung_kompakt', 'standard'):
                     from .document_output import _girocode_im_layout
                     updated = _girocode_im_layout(updated, '')
@@ -134,7 +174,11 @@ def alle_systemvorlagen_sichern(bibliothek):
             bibliothek.konvertierungsfehler['din5008'] = str(exc)
     from .contract_templates import standardvertraege_sichern
     result.extend(standardvertraege_sichern(bibliothek))
-    return result
+    from .incoming_invoice_layout import standard_eingangsrechnung_sichern
+    result.append(standard_eingangsrechnung_sichern(bibliothek))
+    titles = registrierte_vorlagen("word")
+    return [_aufgeraeumter_name(bibliothek, m, titles[m["word_counterpart"]])
+            if m.get("word_counterpart") in titles else m for m in result]
 
 
 def brief_din5008_vorlage():
@@ -155,6 +199,7 @@ def brief_din5008_vorlage():
     spec['story'] = [
         {'id':'brief_title', 'type':'heading', 'props':{'text':'{{beleg.titel}}',
                                                  'level':0},'children':[]},
+        {'id':'brief_issuer', 'type':'paragraph', 'props':{'text':'Issuer: {{beleg.bearbeiter}}'}, 'children':[]},
         {'id':'brief_body', 'type':'paragraph', 'props':{'text':'{{beleg.intro_text}}'},
          'children':[]},
         {'id':'brief_note', 'type':'paragraph', 'props':{'text':'{{beleg.bemerkung}}'},

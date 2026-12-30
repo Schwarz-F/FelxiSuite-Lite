@@ -198,6 +198,9 @@ def modernes_layout(*, reise=False):
         abschnitt(4, "Vergütung und Fälligkeit",
                   "<b>Vergütung:</b> " + feld("preis") + "   |   <b>Fällig am:</b> " + feld("faellig"))
         story.append(_unterschriftsblock(f"{prefix}-{len(story)}"))
+    if reise:
+        story.insert(2, _vertragselement("reisevertrag-issuer", "paragraph",
+                     "Issuer: {{beleg.bearbeiter}}", "VertragText"))
     return {"story": story, "styles": kompaktstile()}
 
 

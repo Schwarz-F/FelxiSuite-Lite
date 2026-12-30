@@ -10,9 +10,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from time import perf_counter_ns
 
-from PySide6.QtCore import QAbstractItemModel, QModelIndex, QItemSelection, QItemSelectionModel, Qt, Signal, QPoint, QTimer, QEvent
+from PySide6.QtCore import QAbstractItemModel, QModelIndex, QItemSelection, QItemSelectionModel, Qt, Signal, QPoint, QPointF, QTimer, QEvent
 from PySide6.QtWidgets import QTreeView, QAbstractItemView, QApplication
-from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QMouseEvent, QPainter, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette, QMouseEvent, QPainter, QPixmap, QPen
 
 from ui.belegbaum_knoten import BelegBaumKnoten
 
@@ -99,7 +99,7 @@ class BelegBaumModell(QAbstractItemModel):
                 return font
             if ungelesen and col == 0:
                 if role == _Role.AccessibleDescriptionRole:
-                    return "Neue ungelesene Rückmeldung"
+                    return item.data(col,_Role.AccessibleDescriptionRole) or "Neue ungelesene Rückmeldung"
                 if self._reise_punkt is None:
                     dpr = QApplication.instance().devicePixelRatio()
                     pix = QPixmap(round(12 * dpr), round(12 * dpr))
@@ -518,6 +518,38 @@ QTreeView#belegBaumView QScrollBar::sub-page:horizontal {
         super().focusOutEvent(event)
         if self._drag_select_active:
             self._auswahl_abschliessen()
+
+    def drawBranches(self, painter, rect, index):
+        """Zeige die Hierarchie-Pfeile auch unter QSS und AeroUI.
+
+        Qt unterdrückt die Standard-Symbole bei gestylten ::branch-Flächen.
+        Die Klickfläche und das Auf-/Zuklappen bleiben Qt-eigen.
+        """
+        if not index.isValid() or not self.model().hasChildren(index):
+            return
+        if not self.rootIsDecorated() and not index.parent().isValid():
+            return
+        if rect.width() < 8:
+            return
+        rtl = self.layoutDirection() == Qt.RightToLeft
+        x = (rect.left() + self.indentation() / 2 if rtl
+             else rect.right() - self.indentation() / 2 + 1)
+        y = rect.center().y()
+        selected = self.selectionModel().isSelected(index)
+        color = self.palette().color(QPalette.HighlightedText if selected else QPalette.Text)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        if self.isExpanded(index):
+            points = [(x-4, y-2), (x, y+2), (x+4, y-2)]
+        elif rtl:
+            points = [(x+2, y-4), (x-2, y), (x+2, y+4)]
+        else:
+            points = [(x-2, y-4), (x+2, y), (x-2, y+4)]
+        painter.drawLine(QPointF(*points[0]), QPointF(*points[1]))
+        painter.drawLine(QPointF(*points[1]), QPointF(*points[2]))
+        painter.restore()
 
     def paintEvent(self, event):
         # WA_OpaquePaintEvent ueberlaesst uns auch den Bereich ohne Zeilen.

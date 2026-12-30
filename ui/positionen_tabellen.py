@@ -5,13 +5,15 @@ Zelle werden bei Neuberechnungen erhalten. Mit 6 oder 7 Spalten nutzbar.
 """
 from PySide6.QtCore import Qt, QSignalBlocker, QItemSelectionModel
 from PySide6.QtGui import QColor
+from copy import deepcopy
+from decimal import Decimal
 from PySide6.QtWidgets import QTableWidget, QTableWidgetItem
 from core.positionen_bearbeitung import ist_textposition
 from core.dokument_rabatt import rabattgruppen,rabatttext,rabattfaehig
 from core.berechnung import brutto_summe
 
 
-def fuelle_positionstabelle(table, positionen, *, mit_artikelnr=False):
+def fuelle_positionstabelle(table, positionen, *, mit_artikelnr=False, anzahlungen=()):
     """Alle Positionszellen gebündelt ersetzen, ohne Zwischen-Events."""
     if not isinstance(table, QTableWidget):
         raise TypeError("QTableWidget erwartet")
@@ -20,8 +22,13 @@ def fuelle_positionstabelle(table, positionen, *, mit_artikelnr=False):
     if table.columnCount() not in ((base,base+1,base+2) if rabattspalte else (base,base+1)):
         raise ValueError("Positionsspalten passen nicht zum Tabellenlayout")
 
+    # Never carry a selected payment row onto a different merchandise row.
+    old_start = getattr(table, '_deposit_start', table.rowCount())
     ausgewaehlt = {index.row() for index in table.selectionModel().selectedRows()}
+    ausgewaehlt = {r for r in ausgewaehlt if r < old_start}
     aktuelle_zeile = table.currentRow()
+    if aktuelle_zeile >= old_start:
+        aktuelle_zeile = -1
     aktuelle_spalte = table.currentColumn()
     scrollwert = table.verticalScrollBar().value()
     updates = table.updatesEnabled()
@@ -32,7 +39,9 @@ def fuelle_positionstabelle(table, positionen, *, mit_artikelnr=False):
         table.setUpdatesEnabled(False)
         try:
             table.setSortingEnabled(False)
-            table.setRowCount(len(positionen))
+            table.setRowCount(len(positionen) + len(anzahlungen))
+            table._deposit_start = len(positionen)
+            table._deposit_rows = deepcopy(list(anzahlungen))
             groups=rabattgruppen(positionen) if rabattspalte else {}
             hidden={i for rows in groups.values() for i in rows}
             nr=0
@@ -71,6 +80,29 @@ def fuelle_positionstabelle(table, positionen, *, mit_artikelnr=False):
                     rabatt.setToolTip("Positionsrabatt: z. B. 10 % oder 5 EUR; 0 entfernt den Rabatt.")
                     if not rabattfaehig(position):rabatt.setFlags(rabatt.flags() & ~Qt.ItemIsEditable)
                     table.setItem(zeile,base+1,rabatt)
+            # Payments are presentation-only. Never pass them to tax, stock,
+            # discount, date, import or export logic for the merchandise.
+            for index, row in enumerate(anzahlungen):
+                zeile = len(positionen) + index
+                table.setRowHidden(zeile, False)
+                table.setVerticalHeaderItem(zeile, QTableWidgetItem("€"))
+                name = str(row.get("bezeichnung") or "Anzahlung")
+                details = " | ".join(str(x) for x in (row.get("methode"), row.get("vermerk"),
+                    "Quittung" if row.get("quittung_anlegen") else None) if x)
+                try:
+                    amount = f"-{Decimal(str(row.get('betrag')).replace(',', '.')):.2f} EUR"
+                except Exception:
+                    amount = str(row.get("betrag") or "")
+                for col in range(table.columnCount()):
+                    value = ({0: "Anzahlung: " + name, 2 if mit_artikelnr else 1: details,
+                              base-1: amount, base: str(row.get("datum") or "")}).get(col, "")
+                    cell = QTableWidgetItem(value)
+                    cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    cell.setForeground(QColor("#60a5fa"))
+                    cell.setToolTip("Anzahlung: " + name + "\n" + str(row.get("datum") or "") + "\n" + details + "\n" + amount)
+                    if col == base-1:
+                        cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    table.setItem(zeile, col, cell)
             # Auch bei weniger Zeilen die bisherige Mehrfachauswahl erhalten.
             selection = table.selectionModel()
             selection.clearSelection()

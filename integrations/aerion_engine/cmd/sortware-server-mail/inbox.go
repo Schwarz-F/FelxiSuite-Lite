@@ -68,6 +68,26 @@ func inboxFrom(v []imap.Address) string {
 }
 
 func inbox(r Request, tlsConfig *tls.Config) Response {
+	mailbox := "INBOX"
+	switch r.Op {
+	case "imap_folder_list", "imap_folder_read":
+		// Only a literal, exact folder from the bound provider LIST cache is
+		// accepted by the HTTP caller. Here validate Unicode/length and pass
+		// it to the typed IMAP encoder, never format a command string.
+		if !validFolderName(r.Folder) || folderIdentity(r.Folder) != r.Folder || r.Seen != nil {
+			return Response{Code: "invalid_request"}
+		}
+		mailbox = r.Folder
+		if r.Op == "imap_folder_list" {
+			r.Op = "imap_list"
+		} else {
+			r.Op = "imap_read"
+		}
+	default:
+		if r.Folder != "" {
+			return Response{Code: "invalid_request"}
+		}
+	}
 	if r.Protocol != protocol || (r.Op != "imap_list" && r.Op != "imap_read" && r.Op != "imap_seen") ||
 		!safe(r.Host, 253) || strings.ContainsAny(r.Host, " /\\@?#\t\r\n") || r.Port < 1 || r.Port > 65535 ||
 		(r.Security != "tls" && r.Security != "starttls") || !safe(r.Username, 512) || !safe(r.Password, 8192) ||
@@ -98,7 +118,7 @@ func inbox(r Request, tlsConfig *tls.Config) Response {
 	if c.Login() != nil {
 		return Response{Code: "connection_or_auth"}
 	}
-	sel, e := c.RawClient().Select("INBOX", &imap.SelectOptions{ReadOnly: r.Op != "imap_seen"}).Wait()
+	sel, e := c.RawClient().Select(mailbox, &imap.SelectOptions{ReadOnly: r.Op != "imap_seen"}).Wait()
 	if e != nil || sel.UIDValidity == 0 {
 		return Response{Code: "inbox_unavailable"}
 	}

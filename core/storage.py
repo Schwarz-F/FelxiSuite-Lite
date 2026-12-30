@@ -231,9 +231,33 @@ def load_eigene_lieferanten():
             if not lieferant_ist_referenz(r)]
 
 
-def load_lieferanten():
+def load_lieferanten(profil=None):
+    """Eigene plus virtuelle Lieferanten; optional Kunden-Firmenkontext.
+
+    Historische Aufrufer ohne Firmenkontext (Stammdaten-Gesamtverwaltung)
+    erhalten die bestehende Gesamtansicht. Ein Belegpicker gibt bewusst sein
+    ausgewähltes Profil an und sieht nur freigegebene passende Kunden.
+    """
     eigene = load_eigene_lieferanten()
-    return eigene + _firmen_als_lieferanten(eigene)
+    rows = eigene + _firmen_als_lieferanten(eigene)
+    if profil is None:
+        return rows
+    from core.kunden_scope import profilname, sichtbar
+    firma = profilname(profil)
+    def passt(record):
+        if record.get('quelle_bereich') == 'kunden':
+            return sichtbar(record, aktives_profil=firma)
+        # Alte und explizit geteilte Lieferanten bleiben global. Bereits
+        # zugeordnete eigene Lieferanten bleiben in ihrem Firmenkontext.
+        owner = profilname(record.get('unternehmen_profil'))
+        return not owner or owner == firma or bool(record.get('unternehmensuebergreifend'))
+    return [r for r in rows if passt(r)]
+
+
+def load_lieferanten_auswahl(profil=None):
+    """Aktive Lieferantenauswahl; keine neuen Stammdatensatz-Kopien."""
+    return [r for r in load_lieferanten(profil) if not r.get('archiviert')
+            and str(r.get('status', 'Aktiv')).casefold() == 'aktiv']
 
 
 def _firmen_als_lieferanten(eigene):

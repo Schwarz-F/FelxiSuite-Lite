@@ -48,7 +48,8 @@ class VorschauDialog(QDialog):
         b_edit.clicked.connect(self._bearbeiten)
         if festes_pdf is not None and not self._pdf_aktionen.get("bearbeiten"):
             b_edit.setEnabled(False)
-            b_edit.setToolTip("Nur ein bearbeitbarer Vertragsentwurf kann hier geändert werden.")
+            b_edit.setToolTip("Archivierte Mahnungen sind nicht bearbeitbar." if rec.get("typ") == "Mahnung"
+                              else "Nur ein bearbeitbarer Vertragsentwurf kann hier geändert werden.")
         if rec.get("status") in ("storniert", "abgebrochen") \
                 or rec.get("typ") in ("Storno", "Abbruch"):
             b_edit.setEnabled(False)
@@ -57,6 +58,8 @@ class VorschauDialog(QDialog):
         from core.sammelrechnung import ist_sammelbeleg
         if ist_sammelbeleg(rec):
             b_edit.setEnabled(False);b_edit.setToolTip("Sammelbeleg – bitte Originalbelege bearbeiten.")
+        if rec.get("rueckzahlung_fuer_id"):
+            b_edit.setEnabled(False);b_edit.setToolTip("Rückzahlung in der Zahlungsverwaltung bearbeiten.")
         b_print = QPushButton("Drucken")
         b_print.setProperty("class", "secondary")
         b_print.clicked.connect(self._aktuelle_ansicht_drucken)
@@ -366,6 +369,9 @@ class VorschauDialog(QDialog):
 def beleg_bearbeiten(app, record, parent, *, vor_editor=None, editor_vorbereiten=None):
     from core.doktypen import doktyp
     from core.sammelrechnung import ist_sammelbeleg
+    if record.get("rueckzahlung_fuer_id"):
+        QMessageBox.information(parent, "Rückzahlung", "Interne Rückzahlungsbelege bitte in der Zahlungsverwaltung bearbeiten.")
+        return False
     if ist_sammelbeleg(record):
         QMessageBox.information(parent,"Sammelbeleg","Sammelbelege sind keine eigenständig bearbeitbaren Rechnungen. Bitte die Originalbelege verwenden.")
         return False

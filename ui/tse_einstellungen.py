@@ -1,14 +1,11 @@
-"""TSE-Dokumentregeln in Einstellungen; verwendet die Dokumenttypen-Registry."""
+"""TSE-Backend fuer Kassenvorgaenge."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox,
-    QAbstractItemView, QComboBox, QFileDialog, QGroupBox,
+    QMessageBox, QComboBox, QFileDialog, QGroupBox,
 )
-from core.doktypen import load_doktypen, save_doktypen
-from core.tse_regeln import POS_DOKUMENTTYPEN, tse_pflicht
 
 
 class TSEEinstellungen(QWidget):
@@ -19,12 +16,8 @@ class TSEEinstellungen(QWidget):
         self.app = app
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
-        hint = QLabel(
-            "TSE-Signierung je Dokumenttyp. Bei Kassenvorgängen ist sie immer erforderlich; "
-            "der Dokumenttyp-Schalter darf die POS-Signierung nicht umgehen. "
-            "Die derzeitige Sortware-TSE ist eine Simulation und keine zertifizierte TSE. "
-            "Bei TSE-pflichtigen Dokumenten wird eine Testsignatur erstellt und sichtbar "
-            "als SIMULATION gekennzeichnet; keine steuerliche Fiskalisierung.")
+        hint = QLabel("TSE nur fuer Dokumente aus der Kasse, unabhaengig vom Dokumenttyp. "
+                      "Die vorhandenen Testcontroller sind keine zertifizierte TSE.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         # Die Alt-Simulation wird nicht überschrieben. Ein Testcontroller
@@ -60,7 +53,7 @@ class TSEEinstellungen(QWidget):
         bereich.addLayout(modus_zeile)
         btnzeile = QHBoxLayout()
         self._native_aktionen = []
-        for text, methode in (("Initialisieren & Clients registrieren", self.demo_einrichten),
+        for text, methode in (("Initialisieren & POS-Client registrieren", self.demo_einrichten),
                               ("Status / Signaturen prüfen", self.demo_pruefen),
                               ("Testprotokolle als TAR exportieren", self.demo_export)):
             btn = QPushButton(text)
@@ -76,26 +69,14 @@ class TSEEinstellungen(QWidget):
         bereich.addWidget(self.demo_status)
         layout.addWidget(gruppe)
         self.demo_status_aktualisieren()
-        self.table = QTableWidget(0, 3, self)
-        self.table.setHorizontalHeaderLabels(["Dokumenttyp", "TSE erforderlich", "Hinweis"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        layout.addWidget(self.table, 1)
         buttons = QHBoxLayout()
         buttons.addStretch()
         compare = QPushButton("Simulator-Abgleich anzeigen")
         compare.setProperty("class", "secondary")
         compare.clicked.connect(self.vergleich_anzeigen)
         buttons.addWidget(compare)
-        save = QPushButton("TSE-Regeln speichern")
-        save.clicked.connect(self.speichern)
-        buttons.addWidget(save)
         layout.addLayout(buttons)
-        self._dirty = False
-        self.table.itemChanged.connect(self._aenderung)
-        self.laden()
+        layout.addStretch(1)
         self._timer = QTimer(self)
         self._timer.setInterval(1800)
         self._timer.timeout.connect(self.automatisch_aktualisieren)
@@ -109,58 +90,8 @@ class TSEEinstellungen(QWidget):
         self._timer.stop()
         super().hideEvent(event)
 
-    def _aenderung(self, item):
-        if item.column() == 1:
-            self._dirty = True
-
     def automatisch_aktualisieren(self):
-        """Aktualisiert Backend-Status und externe Typänderungen ohne Button.
-
-        Nicht gespeicherte Haken werden niemals durch den Timer verworfen.
-        """
         self.demo_status_aktualisieren()
-        if not self._dirty:
-            daten = load_doktypen()
-            snapshot = tuple(sorted((name, tse_pflicht(name, cfg)) for name, cfg in daten.items()))
-            if snapshot != getattr(self, "_snapshot", None):
-                self.laden(daten)
-
-    def laden(self, daten=None):
-        daten = load_doktypen() if daten is None else daten
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(daten))
-        for row, (name, cfg) in enumerate(sorted(daten.items())):
-            item = QTableWidgetItem(name)
-            item.setData(Qt.UserRole, name)
-            self.table.setItem(row, 0, item)
-            enabled = QTableWidgetItem()
-            enabled.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
-            if name in POS_DOKUMENTTYPEN:
-                enabled.setFlags(Qt.ItemIsEnabled)
-            enabled.setCheckState(Qt.Checked if tse_pflicht(name, cfg) else Qt.Unchecked)
-            self.table.setItem(row, 1, enabled)
-            self.table.setItem(row, 2, QTableWidgetItem(
-                "POS: verpflichtend, nicht abschaltbar" if name in POS_DOKUMENTTYPEN
-                else "Testsignierung bei Erstellung; keine zertifizierte TSE"))
-        self.table.blockSignals(False)
-        self._dirty = False
-        self._snapshot = tuple(sorted((name, tse_pflicht(name, cfg)) for name, cfg in daten.items()))
-
-    def speichern(self):
-        daten = load_doktypen()
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            flag = self.table.item(row, 1)
-            if item is None or flag is None:
-                continue
-            name = item.data(Qt.UserRole)
-            if name in daten:
-                daten[name]["tse_erforderlich"] = (
-                    name in POS_DOKUMENTTYPEN or flag.checkState() == Qt.Checked)
-        save_doktypen(daten)
-        self.laden()
-        QMessageBox.information(self, "TSE-Einstellungen",
-                                "Die TSE-Regeln der Dokumenttypen wurden gespeichert.")
 
     def vergleich_anzeigen(self):
         """Vergleich mit dem veröffentlichten SE-API-Simulator, nur lesend."""
@@ -235,15 +166,13 @@ class TSEEinstellungen(QWidget):
     def demo_einrichten(self):
         """Initialisierung erfordert Administratoranmeldung (Demo-Zugang)."""
         from core.tse_se_api import DEMO_ADMIN_ID, DEMO_ADMIN_PIN, CLIENT_POS
-        from core.tse_dokumente import CLIENT_DOKUMENTE
         try:
             controller = self._testcontroller()
             controller.authenticateUser(DEMO_ADMIN_ID, DEMO_ADMIN_PIN)
             controller.initialize()
             controller.registerClient(CLIENT_POS)
-            controller.registerClient(CLIENT_DOKUMENTE)
             QMessageBox.information(self, "SE-API-Testcontroller",
-                                    "Testcontroller initialisiert und POS- sowie Dokument-Client registriert. "
+                                    "Testcontroller initialisiert und POS-Client registriert. "
                                     "Keine zertifizierte TSE!")
         except Exception as exc:
             QMessageBox.critical(self,"TSE-Testcontroller",str(exc))

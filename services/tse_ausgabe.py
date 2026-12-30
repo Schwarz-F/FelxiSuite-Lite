@@ -1,4 +1,4 @@
-"""Darstellung gespeicherter TSE-TESTdaten auf Word- und PDF-Belegen.
+"""Historische TSE-TESTdaten lesend auswerten, nicht neu auf Dokumente drucken.
 
 Dieses Modul ändert weder die TSE-Simulation noch die signierten Daten.
 Nur vorhandene Felder werden ausgegeben; vom Testbackend nicht gelieferte
@@ -7,9 +7,6 @@ Keine Zertifizierung: Der Testhinweis muss sichtbar bleiben.
 """
 from __future__ import annotations
 
-import os
-from pathlib import Path
-import tempfile
 
 
 # Namen aus den bereits gespeicherten Signaturantworten bzw. optionalen
@@ -131,88 +128,11 @@ def _tse_hinweis(rec):
 
 
 def docx_tse_hinzufuegen(rec, docx_pfad):
-    """Schwarzen, zweispaltigen Nachweis ans DOCX anfügen (keine Heading2)."""
-    felder = _tse_felder(rec)
-    if not felder:
-        return docx_pfad
+    """Kompatibilitäts-No-op: neue DOCX nie mit historischen Top-Level-Daten versehen.
 
-    from docx import Document
-    from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
-    from docx.shared import Mm, Pt, RGBColor
-    from docx.oxml import OxmlElement
-    from docx.oxml.ns import qn
-
-    doc = Document(str(docx_pfad))
-    # Eine Vorlage kann bereits einen vollständig ausgefüllten TSE-Block
-    # enthalten. In diesem Fall wird kein zweiter erzeugt.
-    if any("TSE Details:" in p.text for p in doc.paragraphs) or any(
-            "TSE Details:" in p.text
-            for table in doc.tables for row in table.rows
-            for cell in row.cells for p in cell.paragraphs):
-        return docx_pfad
-    titel = doc.add_paragraph()
-    titel.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    titel.paragraph_format.space_before = Pt(5)
-    titel.paragraph_format.space_after = Pt(1)
-    titel.paragraph_format.keep_with_next = True
-    title_run = titel.add_run("TSE Details:")
-    title_run.bold = True
-    title_run.font.name = "Arial"
-    title_run.font.size = Pt(8)
-    title_run.font.color.rgb = RGBColor(0, 0, 0)
-
-    table = doc.add_table(rows=0, cols=2)
-    table.autofit = False
-    table.alignment = WD_TABLE_ALIGNMENT.LEFT
-    section = doc.sections[-1]
-    full_width = section.page_width - section.left_margin - section.right_margin
-    label_width = Mm(34)
-    value_width = full_width - label_width
-    table.columns[0].width = label_width
-    table.columns[1].width = value_width
-
-    # Ohne sichtbare Raster, Hintergrundfarben oder Word-Tabellenakzente.
-    borders = OxmlElement("w:tblBorders")
-    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
-        edge = OxmlElement("w:" + side)
-        edge.set(qn("w:val"), "nil")
-        borders.append(edge)
-    table._tbl.tblPr.append(borders)
-
-    for label, value in felder:
-        cells = table.add_row().cells
-        cells[0].width = label_width
-        cells[1].width = value_width
-        for index, content in enumerate((label, value)):
-            cell = cells[index]
-            # Keine Zellpolsterung, damit Text ohne Einrückung startet.
-            tc_mar = OxmlElement("w:tcMar")
-            for side in ("top", "left", "bottom", "right"):
-                edge = OxmlElement("w:" + side)
-                edge.set(qn("w:w"), "0")
-                edge.set(qn("w:type"), "dxa")
-                tc_mar.append(edge)
-            cell._tc.get_or_add_tcPr().append(tc_mar)
-            paragraph = cell.paragraphs[0]
-            paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            paragraph.paragraph_format.space_before = Pt(0)
-            paragraph.paragraph_format.space_after = Pt(0)
-            paragraph.paragraph_format.line_spacing = 1
-            run = paragraph.add_run(content)
-            run.font.name = "Arial"
-            run.font.size = Pt(8)
-            run.font.color.rgb = RGBColor(0, 0, 0)
-
-    nachweis = doc.add_paragraph()
-    nachweis.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    nachweis.paragraph_format.space_before = Pt(3)
-    nachweis.paragraph_format.space_after = Pt(0)
-    run = nachweis.add_run(_tse_hinweis(rec))
-    run.font.name = "Arial"
-    run.font.size = Pt(7)
-    run.font.color.rgb = RGBColor(0, 0, 0)
-    doc.save(str(docx_pfad))
+    Kassendokumente nutzen ihre eigenen Renderer aus kasse.tse.
+    Kein vorhandenes Archiv oder Dokument wird geöffnet/umgeschrieben.
+    """
     return docx_pfad
 
 
@@ -303,93 +223,5 @@ def _freie_tse_position(page, block_height, *, oben=45.0, unten=35.0):
 
 
 def pdf_tse_hinzufuegen(rec, pdf_pfad, *, raender=None):
-    """Denselben schlichten Zwei-Spalten-Block auf eine PDF-Freifläche setzen."""
-    felder = _tse_felder(rec)
-    if not felder or rec.get("kasse"):
-        return pdf_pfad  # POS besitzt eine unabhängige Ausgabe
-
-    import pymupdf
-
-    document = pymupdf.open(str(pdf_pfad))
-    try:
-        if not len(document):
-            return pdf_pfad
-
-        last = document[-1]
-        # Bereits eingebaute Nachweise (z.B. aus selbst gestalteten
-        # ReportLab-Vorlagen) nicht noch einmal unter das PDF hängen.
-        if any("TSE Details:" in page.get_text("text")
-               for page in document):
-            return pdf_pfad
-        page_width, page_height = last.rect.width, last.rect.height
-        left, right = raender or (35, 35)
-        if page_width - left - right < 120:
-            left = right = min(35, page_width * .1)
-        label_width = min(94, (page_width - left - right) * .35)
-        line_height = 10.4
-        font_size = 8
-        val_x = left + label_width
-        val_width = page_width - right - val_x
-        rows = [(label, _pdf_zeilen(value, val_width, font_size, pymupdf))
-                for label, value in felder]
-        # Titel, Felder und Simulationskennzeichnung ohne abgeschnittene
-        # Signatur. Ab einer vollständigen Zeile reicht der Platz nicht.
-        block_height = 18 + sum(len(lines) * line_height for _, lines in rows) + 17
-        # The last text block is often the page footer. Searching only below
-        # that block forced a new page although most of the first page was free.
-        start_y = _freie_tse_position(last, block_height)
-        if start_y is None:
-            page = document.new_page(width=page_width, height=page_height)
-            y = 53.0
-        else:
-            page = last
-            y = start_y
-
-        def neue_seite():
-            nonlocal page, y
-            page = document.new_page(width=page_width, height=page_height)
-            y = 53.0
-            page.insert_text((left, y), "TSE Details (Fortsetzung):",
-                             fontsize=font_size, fontname="hebo", color=(0, 0, 0))
-            y += 17
-
-        page.insert_text((left, y), "TSE Details:", fontsize=font_size,
-                         fontname="hebo", color=(0, 0, 0))
-        y += 17
-        for label, lines in rows:
-            # Kurze Zeilenblöcke zusammenhalten; besonders lange Codes
-            # bei Bedarf auch über mehrere Seiten vollständig ausgeben.
-            max_lines = int((page.rect.height - 70) // line_height)
-            if (len(lines) <= max_lines and
-                    y + line_height * len(lines) > page.rect.height - 35):
-                neue_seite()
-            for index, line in enumerate(lines):
-                if y + line_height > page.rect.height - 35:
-                    neue_seite()
-                if index == 0:
-                    page.insert_text((left, y), label, fontname="helv",
-                                     fontsize=font_size, color=(0, 0, 0))
-                page.insert_text((val_x, y), line, fontname="helv",
-                                 fontsize=font_size, color=(0, 0, 0))
-                y += line_height
-
-        if y + 13 > page.rect.height - 35:
-            neue_seite()
-        page.insert_text((left, y + 4), _tse_hinweis(rec).replace("–", "-"),
-                         fontsize=7, fontname="helv", color=(0, 0, 0))
-
-        dest = Path(pdf_pfad)
-        fd, tmp = tempfile.mkstemp(prefix=".tse-ausgabe-", suffix=".pdf",
-                                    dir=dest.parent)
-        os.close(fd)
-        try:
-            document.save(tmp, garbage=3, deflate=True)
-            document.close()
-            os.replace(tmp, dest)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        return pdf_pfad
-    finally:
-        if not document.is_closed:
-            document.close()
+    """Kompatibilitäts-No-op, auch für alte Vorlagen/Preview-Aufrufer."""
+    return pdf_pfad

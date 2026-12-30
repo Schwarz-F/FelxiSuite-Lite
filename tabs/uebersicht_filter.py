@@ -118,16 +118,23 @@ class UebersichtFilter:
                 name = firma_filter.removeprefix("firma:")
                 if name not in (zuordnung, beleg_unternehmen(rec)):
                     return False
+        stand = getattr(self, "_rueckzahlung_anzeige", {}).get(rec.get("id"))
+        filter_status = rec.get("status")
+        filter_faellig = rec.get("faellig")
+        if stand is not None:
+            name, _, _, filter_faellig = stand
+            filter_status = ("bezahlt" if name == "rueckgezahlt" else
+                             "teilweise" if name == "rueckzahlung_teilweise" else "zu bezahlen")
         if status_filter and status_filter != "Alle":
             if status_filter == "Offen":
                 # offen = ausstehend/teilweise (Restbetrag > 0)
-                if rec.get("status") not in ("ausstehend", "zu bezahlen", "teilweise"):
+                if filter_status not in ("ausstehend", "zu bezahlen", "teilweise"):
                     return False
             elif status_filter == "Überfällig":
-                if rec.get("status") not in ("ausstehend", "zu bezahlen", "teilweise"):
+                if filter_status not in ("ausstehend", "zu bezahlen", "teilweise"):
                     return False
                 try:
-                    d = datetime.strptime(rec.get("faellig") or "",
+                    d = datetime.strptime(filter_faellig or "",
                                           "%d.%m.%Y").date()
                 except ValueError:
                     return False
@@ -140,7 +147,7 @@ class UebersichtFilter:
                     return False
                 if angebots_status(rec) != status_filter.split(" ", 1)[1].lower():
                     return False
-            elif rec.get("status") != _status_key(status_filter):
+            elif filter_status != _status_key(status_filter):
                 return False
         if not q:
             return True

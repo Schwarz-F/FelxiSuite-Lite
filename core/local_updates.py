@@ -4,23 +4,21 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from core import github_updates as gh, update_retirement
+from core import github_updates as gh, update_retirement, update_paths
 from core.update_signatur import manifest_verifizieren
 
 MANIFEST = "felxisuite-update.json"
 MAX_PAKET = 300 * 1024 * 1024
 MAX_MANIFEST = 2 * 1024 * 1024
-_RESERVIERT = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])",
-                         re.IGNORECASE)
+
 
 
 def downloads():
@@ -98,19 +96,8 @@ def _manifest(archiv, *, pruefschluessel=None, basisversion=None):
         raise ValueError("Paketinhalt stimmt nicht mit dem Manifest überein")
     if not isinstance(daten.get("notes", ""), str):
         raise ValueError("Patch Notes müssen als Text vorliegen")
-    for name, digest in files.items():
-        path = PurePosixPath(name)
-        if (not path.parts or path.is_absolute() or path.as_posix() != name
-                or ".." in path.parts or not gh.allowed(path)):
-            raise ValueError("Unzulässiger Updatepfad")
-        for part in path.parts:
-            if (part.endswith((".", " "))
-                    or _RESERVIERT.fullmatch(part.split(".", 1)[0].rstrip())
-                    or any(ord(char) < 32 or char in '<>:"\\|?*' for char in part)):
-                raise ValueError("Unzulässiger Dateiname im Updatepaket")
-        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-            raise ValueError("Ungültige SHA-256-Angabe im Manifest")
-    update_retirement.validate(daten.get("retired", {}), files, allowed=gh.allowed)
+    update_retirement.validate(daten.get("retired", {}), files, allowed=update_paths.allowed)
+    update_paths.validate(daten, archiv.read)
     return daten
 
 
@@ -174,11 +161,14 @@ def prepare(path, erwartet=None, *, installationsordner=None, basisversion=None,
             if erwartet is not None and daten != erwartet:
                 raise ValueError("Updatepaket wurde seit der Bestätigung verändert")
             _pruefen_und_kopieren(archiv, daten, work / "payload")
+        for name in daten["files"]:
+            update_paths.protect_destination(root, name, profile)
         snapshot.unlink()
         shutil.copy2(Path(__file__).with_name("update_worker.py"), work / "worker.py")
         shutil.copy2(Path(__file__).with_name("update_sicherung.py"), work / "update_sicherung.py")
         shutil.copy2(Path(__file__).with_name("update_signatur.py"), work / "update_signatur.py")
         shutil.copy2(Path(__file__).with_name("update_retirement.py"), work / "update_retirement.py")
+        shutil.copy2(Path(__file__).with_name("update_paths.py"), work / "update_paths.py")
         shutil.copy2(Path(__file__).with_name("profilsperre.py"), work / "profilsperre.py")
         (work / "signed-manifest.json").write_text(json.dumps(daten), encoding="utf-8")
         plan = {

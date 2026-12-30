@@ -1,6 +1,7 @@
 """Mandantengebundene, rein lesende Benutzerliste für die vorhandene Rechteansicht."""
 from copy import deepcopy
 from uuid import UUID
+import re
 
 
 ROLES = frozenset({"owner", "admin", "editor", "viewer"})
@@ -27,6 +28,8 @@ class ServerUserDataSource:
         self._generation += 1
         self._scope = None
         self._users = []
+        self._roles = {}
+        self._permission_catalog = []
         self.truncated = False
 
     @property
@@ -49,7 +52,8 @@ class ServerUserDataSource:
     def receive(self, ticket, result):
         if self._scope is None or ticket != (self._generation, self._scope):
             return False
-        if (type(result) is not dict or set(result) != {"tenant_id", "company_id", "users", "truncated"}
+        base={"tenant_id", "company_id", "users", "truncated"}
+        if (type(result) is not dict or set(result) not in (base,base|{"roles","permission_catalog"})
                 or type(result["users"]) is not list or type(result["truncated"]) is not bool
                 or len(result["users"]) > 2000):
             raise ValueError("Ungültige Benutzerliste.")
@@ -72,9 +76,28 @@ class ServerUserDataSource:
             names.add(entry["username"])
             seen.add(ident)
             records.append({**entry, "id": ident})
+        roles={};catalog=[]
+        if "roles" in result:
+            raw=result["roles"]
+            if type(raw) is not dict or set(raw)!=ROLES:raise ValueError("Ungültige Serverrollen.")
+            for role,keys in raw.items():
+                if (type(keys) is not list or len(keys)>256 or any(type(k) is not str or len(k)>100 or not re.fullmatch(r"(?:\*|[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)",k) for k in keys)
+                    or keys!=sorted(set(keys)) or ("*" in keys)!=(role in ("owner","admin"))):raise ValueError("Ungültige Serverrechte.")
+                roles[role]=list(keys)
+            catalog=result["permission_catalog"]
+            if (type(catalog) is not list or not 1<=len(catalog)<=256 or any(type(k) is not str or len(k)>100 or not re.fullmatch(r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*",k) for k in catalog)
+                or catalog!=sorted(set(catalog)) or not {k for keys in roles.values() for k in keys if k!="*"}<=set(catalog)):raise ValueError("Ungültiger Serverrechtekatalog.")
         self._users = records
+        self._roles = roles
+        self._permission_catalog=list(catalog)
         self.truncated = result["truncated"]
         return True
 
     def users(self):
         return deepcopy(self._users)
+
+    def roles(self):
+        return deepcopy(self._roles)
+
+    def permissions_catalog(self):
+        return list(self._permission_catalog)

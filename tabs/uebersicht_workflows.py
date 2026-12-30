@@ -145,7 +145,7 @@ class UebersichtWorkflows:
                     betrag=quittungs_restbetrag(r0,self.app.belege_records)
                     if betrag>0:
                         ergebnis=self._erzeuge_quittung(r0,betrag)
-                        if ergebnis is not None:
+                        if ergebnis is not None and not ergebnis.get("quittung_zahlungsnachweis"):
                             ergebnis["unternehmen_profil"]=r0.get("unternehmen_profil")
         elif typ == "Angebot" and s_typ == "Bestellung":
             ergebnis = self.bestellung_aus_angebot_for(rec)
@@ -159,18 +159,25 @@ class UebersichtWorkflows:
             self.mark_paid()
         elif typ == "Rechnung":
             if s_typ == "Quittung":
-                betrag=quittungs_restbetrag(rec,self.app.belege_records)
+                ziel = rec
+                if zahlung_id := schritt.get("zahlung_fuer_id"):
+                    from core.beleg_regeln import zahlungsziele
+                    targets, unklar = zahlungsziele([rec],self.app.belege_records)
+                    if unklar or not targets or targets[0].get("id") != zahlung_id:
+                        return QMessageBox.warning(self, "Quittung", "Rückzahlungsbeleg inzwischen geändert.")
+                    ziel = targets[0]
+                betrag=quittungs_restbetrag(ziel,self.app.belege_records)
                 if betrag>0:
-                    ergebnis=self._erzeuge_quittung(rec,betrag)
-                    if ergebnis is not None:
-                        ergebnis["unternehmen_profil"]=rec.get("unternehmen_profil")
+                    ergebnis=self._erzeuge_quittung(ziel,betrag)
+                    if ergebnis is not None and not ergebnis.get("quittung_zahlungsnachweis") and ziel.get("unternehmen_profil"):
+                        ergebnis["unternehmen_profil"]=ziel.get("unternehmen_profil")
             elif s_typ == "Mahnung":
                 self.app.create_mahnung_for(rec)
                 ergebnis = None
-            elif s_typ == "Als bezahlt markieren":
+            elif schritt.get("aktion") == "bezahlt":
                 self.mark_paid()
                 ergebnis = None
-        if ergebnis is not None:
+        if ergebnis is not None and not (isinstance(ergebnis,dict) and ergebnis.get("quittung_zahlungsnachweis")):
             save_belege(self.app.belege_records)
         self.refresh()
 

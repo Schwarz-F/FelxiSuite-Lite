@@ -147,10 +147,12 @@ class NativeSession:
             from ..standard_layout import ist_standard_reiseplanung
             from documents.layouts import word_template_path
             if ist_standard_reiseplanung(word_template_path('reiseplanung')):
-                return systemvorlage('reiseplanung')
+                return beleginfos_in_dokument(systemvorlage('reiseplanung'))
         if entry["meta"].get("dokumenttyp") in (vertrags_demo.TYP, vertragsbausteine.REISE_TYP):
             return vertrags_demo.vorlage_mit_briefkopf(spec)
-        spec = stock_bearbeiter_field(spec) if unedited_system_doc(entry) else upgrade_header(spec)
+        from ..standard_layout import gesicherte_systemvorlage_aktualisieren
+        adapted = gesicherte_systemvorlage_aktualisieren(entry)
+        spec = stock_bearbeiter_field(adapted) if unedited_system_doc({**entry, 'spec': adapted}) else upgrade_header(adapted)
         return beleginfos_in_dokument(spec)
 
     def select_template(self, id, scope=None):

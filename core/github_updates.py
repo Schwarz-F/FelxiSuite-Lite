@@ -13,7 +13,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'Schwarz-F/FelxiSuite-Lite'
 API = 'https://api.github.com/repos/' + REPO
-VERSION = '0.3.3'
+VERSION = '0.3.4'
 DIRS = set('application assets bon compatibility core documents domain integrations pdfs pos repositories services tabs ui wws server'.split())
 # Fixed entry points and platform artifacts, never arbitrary executable or data files.
 RELEASE_TOOLS = frozenset({
@@ -143,11 +143,125 @@ def _pflichtdateien_pruefen(candidates):
     """Fail closed on missing runtime assets instead of silently publishing partial modules."""
     names = {path.relative_to(ROOT).as_posix() for path in candidates}
     required = set()
+    if (ROOT / "main.py").is_file() and "update_legacy_payload" in (ROOT / "main.py").read_text(encoding="utf-8"):
+        required.add("core/update_legacy_payload.py")
+    editor_ui = ROOT / "ui" / "dokument_editor_ui_parts.py"
+    if editor_ui.is_file() and "from ui.anzahlungen import" in editor_ui.read_text(encoding="utf-8"):
+        required.add("ui/anzahlungen.py")
+    diagnostics=ROOT / "core" / "fehlerbericht.py"
+    if diagnostics.is_file() and "core_fingerprint_v1" in diagnostics.read_text(encoding="utf-8"):
+        required.add("core/build_identity.py")
+    compatibility = ROOT / "compatibility" / "sqlite_v11"
+    if compatibility.is_dir():
+        required.update({"compatibility/sqlite_v11/build_patch.py","compatibility/sqlite_v11/install_patch.py","compatibility/sqlite_v11/verify_upgrade.py","compatibility/sqlite_v11/core/legacy_sqlite/__init__.py","compatibility/sqlite_v11/README.md"})
     server = ROOT / "server"
     if (server / "app.py").is_file():
         required.update({"server/schema.sql", "server/Dockerfile", "server/.dockerignore"})
         if (server / "payment_terms.py").is_file():
             required.update({"server/payment_terms.sql", "core/payment_terms.py", "core/__init__.py"})
+        if (server / "customer_contacts.py").is_file():
+            required.update({"server/customer_contacts.sql", "core/customer_contact_fields.py", "core/__init__.py"})
+        if (server / "customer_properties.py").is_file():
+            required.update({"server/customer_properties.sql", "core/customer_property_fields.py", "core/__init__.py"})
+        if (server / "invoice_drafts.py").is_file():
+            required.add("server/invoice_drafts.sql")
+        db_module = server / "db.py"
+        if db_module.is_file() and "customer_numbers.sql" in db_module.read_text(encoding="utf-8"):
+            required.add("server/customer_numbers.sql")
+        if db_module.is_file() and "invoice_archive.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/invoice_archive.sql", "server/invoice_archive.py"})
+        if db_module.is_file() and "cash_float_profiles.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_float_profiles.sql", "server/cash_float_profiles.py", "core/cash_float_profiles.py"})
+        if db_module.is_file() and "contract_drafts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/contract_drafts.sql", "server/contract_drafts.py", "core/contract_clause_fields.py", "core/contract_draft_fields.py", "core/vertragsangaben.py"})
+        if db_module.is_file() and "personal_master.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/personal_master.sql", "server/personal_master.py"})
+        if db_module.is_file() and "cash_lifecycle_rehearsal.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_lifecycle_rehearsal.sql", "server/cash_lifecycle_rehearsal.py","services/server_cash_lifecycle_rehearsal.py","pos/server_cash_lifecycle_rehearsal.py"})
+        if db_module.is_file() and "cash_lifecycle_candidate.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_lifecycle_candidate.sql", "server/cash_lifecycle_candidate.py", "core/cash_lifecycle_candidate.py"})
+        if db_module.is_file() and "travel_drafts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/travel_drafts.sql", "server/travel_drafts.py", "server/travel_contract_drafts.py", "services/server_travel_contract_drafts.py", "ui/server_travel_contract_draft.py", "core/travel_contract_draft_fields.py", "server/travel_contract_invoice_drafts.py", "services/server_travel_contract_invoices.py", "ui/server_travel_contract_invoice.py", "core/travel_contract_invoice_fields.py", "core/travel_draft_fields.py", "core/reiseoptionen.py", "core/reisezusatzleistungen.py", "core/reisegesamtpreis.py", "core/reisevergleich.py", "integrations/reportlab_designer/vendor/word_bindings.py"})
+        if db_module.is_file() and "travel_clarifications.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/travel_clarifications.sql","server/travel_clarifications.py","services/server_travel_clarifications.py","ui/server_travel_clarification_view.py","ui/server_travel_clarification_bell.py"})
+        if db_module.is_file() and "mail_inbox_moves.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/mail_inbox_moves.sql","server/central_mail_moves.py","services/server_mail_moves.py","ui/server_mail_move_binding.py"})
+        if db_module.is_file() and "mail_associations.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/mail_associations.sql", "server/mail_associations.py", "services/server_mail_associations.py", "ui/server_mail_association_binding.py"})
+        if db_module.is_file() and "cash_cart_drafts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_cart_drafts.sql", "server/cash_cart_drafts.py", "services/server_cash_cart_drafts.py"})
+        if db_module.is_file() and "invoice_settlement_rehearsal.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/invoice_settlement_rehearsal.sql","server/invoice_settlement_rehearsal.py","services/server_invoice_settlement_rehearsal.py","ui/server_invoice_settlement_rehearsal.py"})
+        if db_module.is_file() and "invoice_settlement_candidate.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/invoice_settlement_candidate.sql", "server/invoice_settlement_candidate.py", "core/invoice_settlement_candidate.py"})
+        if db_module.is_file() and "purchase_receipts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/purchase_receipts.sql", "server/purchase_receipts.py", "services/server_purchase_drafts.py"})
+        if db_module.is_file() and "inventory_counts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/inventory_counts.sql", "server/inventory_count_commit.py", "core/inventory_count_preview.py", "services/server_inventory_count_preview.py", "wws/server_count_preview_binding.py"})
+        if db_module.is_file() and "mail_compose_attachments.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/mail_compose_attachments.sql", "server/mail_compose_attachments.py", "services/server_compose_attachments.py"})
+        if db_module.is_file() and "invoice_issuance_rehearsal.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/invoice_issuance_rehearsal.sql", "server/invoice_issuance_rehearsal.py", "server/invoice_issuance_rehearsal_config.py","services/server_invoice_issuance_rehearsal.py","ui/server_invoice_issuance_rehearsal.py"})
+        if db_module.is_file() and "mail_compose_attachment_send_guard.sql" in db_module.read_text(encoding="utf-8"):
+            required.add("server/mail_compose_attachment_send_guard.sql")
+        if db_module.is_file() and "mail_compose_dispatch.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/mail_compose_dispatch.sql", "server/mail_compose_dispatch.py", "core/mail_compose_send.py", "services/server_compose_send.py"})
+        if db_module.is_file() and "mail_compose_drafts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/mail_compose_drafts.sql", "server/mail_compose_drafts.py", "core/mail_compose_draft.py", "services/server_compose_drafts.py", "ui/server_aerion_composer.py", "ui/server_compose_binding.py"})
+        if db_module.is_file() and "cash_shortcut_profiles.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_shortcut_profiles.sql", "server/cash_shortcut_profiles.py", "core/cash_shortcut_profiles.py", "services/server_cash_shortcut_profiles.py", "pos/server_cash_shortcut_ui.py", "pos/server_cash_shortcut_dispatch.py"})
+        if db_module.is_file() and "cash_sale_preparation.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_sale_preparation.sql", "server/cash_sale_preparation.py", "core/cash_sale_preparation.py"})
+        if db_module.is_file() and "cash_checkout_candidate.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/cash_checkout_candidate.sql", "server/cash_checkout_candidate.py", "core/cash_checkout_candidate.py"})
+        if db_module.is_file() and "creditor_invoice_drafts.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/creditor_invoice_drafts.sql", "server/creditor_invoice_drafts.py", "services/server_creditor_invoice_drafts.py", "core/creditor_invoice_fields.py", "server/creditor_design.py", "server/creditor_preview_render.py", "server/creditor_original_proofs.py", "server/creditor_original_pdf_worker.py", "services/server_creditor_originals.py", "ui/server_creditor_invoice.py", "server/document_designs.sql"})
+        if db_module.is_file() and "travel_provider_lists.sql" in db_module.read_text(encoding="utf-8"):
+            required.update({"server/travel_provider_lists.sql", "server/travel_provider_lists.py", "services/server_travel_provider_lists.py", "core/travel_provider_lists.py", "core/reise_anbieter.py", "ui/server_travel_provider_binding.py"})
+        company_module=server / "company_profiles.py"
+        if company_module.is_file() and "server.permission_catalog" in company_module.read_text(encoding="utf-8"):
+            required.add("server/permission_catalog.py")
+        if company_module.is_file() and "membership_role_preflight" in company_module.read_text(encoding="utf-8"):
+            required.add("services/server_role_preflight.py")
+        app_module = server / "app.py"
+        if app_module.is_file() and "membership_role_mutation_rehearsal" in app_module.read_text(encoding="utf-8"):
+            required.update({"server/role_mutation_rehearsal.py","server/role_mutation_rehearsal_config.py"})
+        if app_module.is_file() and "travel_mail_response_proposal" in app_module.read_text(encoding="utf-8"):
+            required.update({"core/travel_mail_response.py","server/travel_mail_response.py","services/server_travel_mail_response.py","ui/server_travel_mail_response.py"})
+        if app_module.is_file():
+            app_source=app_module.read_text(encoding="utf-8")
+            if "dashboard_stock_warnings" in app_source:
+                required.update({"server/dashboard.py","server/app.py","application/server_dashboard_data_source.py","services/server_client.py","ui/server_workspace.py","tabs/dashboard_tab.py"})
+            if "from .supplier_references import router" in app_source:
+                required.update({"server/supplier_references.py", "services/server_supplier_references.py"})
+            if "from .mail_public_pdf import router" in app_source:
+                required.update({"server/mail_public_pdf.py", "server/mail_public_pdf_render.py", "services/server_mail_public_pdf.py", "ui/server_mail_public_pdf.py"})
+            if "from .cash_tender_preview import router" in app_source:
+                required.update({"core/cash_tender_preview.py", "server/cash_tender_preview.py", "services/server_cash_tender_preview.py", "pos/server_tender_preview_dialog.py"})
+            if "from .inventory_api import router" in app_source:
+                required.update({"server/inventory_api.py", "server/inventory.sql", "server/db.py", "services/server_inventory_bulk.py", "wws/server_inventory_bulk_binding.py", "warenwirtschaft.py", "ui/server_workspace.py", "server/app.py", "application/inventory_reports_data_source.py", "services/server_inventory_reports.py"})
+            if "from .mail_contact_directory import router" in app_source:
+                required.update({"server/mail_contact_directory.py","services/server_mail_contacts.py","ui/server_contact_binding.py","ui/server_compose_binding.py","ui/server_aerion_composer.py","ui/aerion_composer.py","ui/aerion_kontaktpicker.py","ui/server_workspace.py","tabs/kunden_tab.py","ww_lieferanten.py"})
+            if "from .inventory_custom_reports import router" in app_source:
+                required.update({"server/inventory_custom_reports.sql","server/inventory_custom_reports.py","core/inventory_custom_reports.py","services/server_inventory_custom_reports.py","wws/server_custom_reports_binding.py","wws/server_report_export.py","wws/dialoge.py","server/config.py"})
+            if "from .inventory_count_preview import router" in app_source:
+                required.update({"core/inventory_count_preview.py", "server/inventory_count_preview.py", "services/server_inventory_count_preview.py", "wws/server_count_preview_binding.py"})
+            if "from .inventory_transfer import router" in app_source:
+                required.update({"server/inventory_transfer.py", "services/server_inventory_transfer.py", "wws/server_transfer_binding.py"})
+            if "from .purchase_drafts import router" in app_source:
+                required.update({"server/purchase_drafts.py", "server/inventory.sql"})
+            if "from .central_mail_history_browse import router" in app_source:
+                required.update({"server/central_mail_history_browse.py","server/config.py","server/mail_providers.py","server/administration.py","services/server_mail_history_browse.py","services/server_inbox.py","services/server_client.py","services/server_administration.py","ui/server_mail_history_browse_binding.py","ui/aerion_mail_tab.py","ui/aerion_server_binding.py","services/server_mail_workspace.py","ui/server_mail_move_binding.py","ui/server_mail_association_binding.py","ui/server_mail_public_pdf.py","ui/server_administration_panel.py","integrations/aerion_engine/cmd/sortware-server-mail/history.go","integrations/aerion_engine/cmd/sortware-server-mail/main.go"})
+            if "from .central_mail_folders import router" in app_source:
+                required.update({"server/central_mail_folders.py", "server/central_folder_messages.py", "services/server_sent_view.py", "services/server_mail_workspace.py", "ui/aerion_mail_tab.py", "ui/aerion_server_binding.py"})
+        if (server / "manual_migration.py").is_file() and "document_history_audit" in (server / "manual_migration.py").read_text(encoding="utf-8"):
+            required.update({"server/document_history_audit.py", "server/native_numbering_plan.py"})
+        if (server / "travel_preview_render.py").is_file():
+            required.update({"server/travel_preview_render.py", "server/travel_design.py", "pdfs/__init__.py", "pdfs/reisevergleich.py", "core/reiseplanung.py", "core/reisevertrag_formular.py"})
+        if (server / "cash_cart_prepare.py").is_file():
+            required.update({"server/cash_cart_prepare.py", "core/cash_cart_prepare.py", "core/cash_cart_snapshot.py", "services/server_cash_cart_prepare.py", "pos/server_kasse_prepare.py"})
+        if (server / "contract_preview_render.py").is_file():
+            required.update({"server/contract_preview_render.py", "server/document_designs.sql", "services/vertragsklauseln.py", "integrations/reportlab_designer/vendor/vertrags_demo.py"})
         if (server / "design_render_process.py").is_file():
             required.update({"server/Dockerfile.dockerignore", "server/requirements.txt",
                 "server/design_render.py", "server/design_render_process.py", "server/design_render_worker.py"})
@@ -156,6 +270,7 @@ def _pflichtdateien_pruefen(candidates):
                 'integrations/reportlab_designer/__init__.py',
                 'integrations/reportlab_designer/vendor/__init__.py',
                 'integrations/reportlab_designer/vendor/sortware_bindings.py',
+                'integrations/reportlab_designer/vendor/issuer.py',
                 'integrations/reportlab_designer/vendor/document_header.py',
                 'integrations/reportlab_designer/vendor/output_formats.py',
                 'integrations/reportlab_designer/vendor/sortware_library.py',
@@ -185,6 +300,9 @@ def _pflichtdateien_pruefen(candidates):
                          "integrations/aerion_engine/sortware-server-mail.exe",
                          "integrations/aerion_engine/sortware-server-mail-linux-amd64",
                          "integrations/aerion_engine/sortware-server-mail-linux-arm64"})
+    local_output = ROOT / "integrations/reportlab_designer/document_output.py"
+    if local_output.is_file() and "incoming_invoice_layout" in local_output.read_text(encoding="utf-8"):
+        required.add("integrations/reportlab_designer/incoming_invoice_layout.py")
     missing = sorted(required - names)
     if missing:
         raise ValueError("Release unvollständig – folgende erforderliche Laufzeitdateien fehlen "
@@ -200,6 +318,25 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
     _inhalt_pruefen('Patch Notes', notes)
     candidates = _quelldateien(bootstrap=not altinstaller_patch)
     _pflichtdateien_pruefen(candidates)
+    from core import update_legacy_payload as legacy
+    names = {p.relative_to(ROOT).as_posix():p for p in candidates}
+    compatibility = None
+    compatibility_catalog = None
+    # The original 0.3.2 updater cannot allow these five server-only paths.
+    # Move them into a signed continuation for stable cumulative releases;
+    # the complete source archive retains each regular asset unchanged.
+    if altinstaller_patch and '-' not in tag and set(names) & legacy.PATHS:
+        if set(names) & legacy.PATHS != legacy.PATHS or legacy.CATALOG not in names or legacy.BUNDLE in names:
+            raise ValueError('Unvollstaendige 0.3.2-Kompatibilitaetsgruppe')
+        original_catalog = names[legacy.CATALOG].read_bytes()
+        contents = {n:names[n].read_bytes() for n in legacy.PATHS}
+        for name,data in contents.items():
+            if Path(name).suffix.lower() in TEXTFORMATE or name.endswith('Dockerfile.dockerignore'):
+                _inhalt_pruefen(name,data.decode('utf-8-sig'))
+        compatibility = legacy.make_bundle(tag,contents,original_catalog,signierschluessel)
+        catalog = json.loads(original_catalog)
+        catalog[legacy.BUNDLE] = hashlib.sha256(compatibility).hexdigest()
+        compatibility_catalog = json.dumps(catalog,ensure_ascii=False,sort_keys=True).encode('utf-8')
     target = Path(target)
     files = {}
     with tempfile.TemporaryDirectory(prefix='.felxi-package-', dir=target.parent) as temp:
@@ -208,7 +345,9 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
             for i, p in enumerate(candidates, 1):
                 rel = p.relative_to(ROOT).as_posix()
                 progress('Paket erstellen', i, len(candidates), rel)
-                daten = p.read_bytes()
+                if compatibility is not None and rel in legacy.PATHS:
+                    continue
+                daten = compatibility_catalog if compatibility_catalog is not None and rel == legacy.CATALOG else p.read_bytes()
                 if p.suffix.lower() in TEXTFORMATE or p.name in {'Dockerfile','LICENSE','.dockerignore','Dockerfile.dockerignore'}:
                     inhalt = daten.decode('utf-8-sig')
                     if rel == 'README.md':
@@ -226,6 +365,12 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
                 info.create_system = 3  # portable Unix mode, also in Windows-built archives
                 info.external_attr = (0o100755 if pfad in retirement.EXECUTABLES else 0o100644) << 16
                 archiv.writestr(info, daten, compress_type=zipfile.ZIP_DEFLATED)
+            if compatibility is not None:
+                files[legacy.BUNDLE] = hashlib.sha256(compatibility).hexdigest()
+                info = zipfile.ZipInfo(legacy.BUNDLE)
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                archiv.writestr(info, compatibility, compress_type=zipfile.ZIP_DEFLATED)
             manifest = dict(
                 product='FelxiSuite-Lite', version=tag, minimum_version='0.2.9',
                 files=files, notes=notes)
@@ -243,6 +388,10 @@ def package(target, tag, progress=lambda *a: None, notes='', *, altinstaller_pat
         with zipfile.ZipFile(paket) as archiv:
             if archiv.testzip() is not None:
                 raise ValueError('Das erzeugte Releasepaket ist beschädigt')
+            # Publisher policy stays narrow; additionally guarantee that the
+            # already-produced package satisfies the stable consumer boundary.
+            from core import update_paths
+            update_paths.validate(manifest, archiv.read)
         with paket.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         os.replace(paket, target)

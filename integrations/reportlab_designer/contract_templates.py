@@ -27,6 +27,15 @@ def standardvertraege_sichern(bibliothek):
         if item is None:
             spec = factories[typ]()
             item = bibliothek.anlegen(name, dokumenttyp=typ, spec=spec, builtin_key=key)
+        elif typ == REISE and item.get("revision") == 1:
+            # Upgrade only the exact old generated layout, not any contract
+            # which has deliberately moved or removed its fields.
+            from copy import deepcopy
+            new = factories[typ]()
+            old = deepcopy(new)
+            old["story"] = [node for node in old["story"] if node.get("id") != "reisevertrag-issuer"]
+            if bibliothek.hole(item["id"])["spec"] == old:
+                item = bibliothek.speichern(item["id"], new, erwartet=1)
         result.append(item)
     return result
 

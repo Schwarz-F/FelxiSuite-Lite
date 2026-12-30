@@ -205,7 +205,7 @@ class AerionMailTab(QWidget):
     def __init__(self,owner,legacy,data_source=None):
         super().__init__(owner)
         self.owner,self.app,self.legacy=owner,owner.app,legacy
-        self._source=data_source;self._server_detail=None
+        self._source=data_source;self._server_detail=None;self._server_travel_projection=None;self._server_attachment_refs=[];self._server_attachment_busy=False
         self.ctx=None;self._generation=0;self._busy=False;self._busy_right=None
         self._actual_folder=None;self._actual_folder_title="Alle Posteingänge";self._category_items={}
         self._all_firms=False;self._entries={};self._customer_ref=None;self._record_ref=None;self._fach_nummer=''
@@ -286,10 +286,26 @@ class AerionMailTab(QWidget):
             for k in self._ribbon_actions:
                 self._ribbon_actions[k]=lambda *a,**kw:False
             self._ribbon_actions["mail.aktualisieren"]=self._refresh_messages
-            self._ribbon_actions["mail.can_read"]=lambda:self._source.active() and not self._list_active and not self._seen_active and not self.app._busy and bool(self._folder())
+            self._ribbon_actions["mail.can_read"]=lambda:self._source.active() and not self._list_active and not self._seen_active and not getattr(self,"_server_move_busy",False) and not self.app._busy and bool(self._folder())
             from ui.aerion_server_binding import can_mark, toggle_seen
             self._ribbon_actions["mail.gelesen"]=lambda:toggle_seen(self)
             self._ribbon_actions["mail.can_seen"]=lambda:can_mark(self,self._selected_rows())
+            from ui.server_mail_move_binding import can_move,move
+            self._ribbon_actions["mail.verschieben"]=lambda:move(self)
+            self._ribbon_actions["mail.papierkorb"]=lambda:move(self,"trash")
+            self._ribbon_actions["mail.can_move"]=lambda:can_move(self)
+            self._ribbon_actions["mail.can_trash"]=lambda:can_move(self,"trash")
+            from ui.server_mail_association_binding import can_link,assign
+            self._ribbon_actions["mail.zuordnen"]=lambda:assign(self)
+            self._ribbon_actions["mail.can_link"]=lambda:can_link(self)
+            from ui.server_mail_public_pdf import can_attach,attach
+            self._ribbon_actions["mail.als_anhang"]=lambda:attach(self)
+            self._ribbon_actions["mail.can_attach"]=lambda:can_attach(self)
+            from ui.server_compose_binding import can_new,can_edit,open_composer
+            self._ribbon_actions["mail.neu"]=lambda:open_composer(self)
+            self._ribbon_actions["mail.can_new"]=lambda:can_new(self)
+            self._ribbon_actions["mail.entwurf"]=lambda:open_composer(self,edit=True)
+            self._ribbon_actions["mail.can_edit"]=lambda:can_edit(self)
         spec=[("Verfassen","plus","mail.neu","mail.can_new"),("Aktualisieren","refresh","mail.aktualisieren","mail.can_read"),
               ("Antworten","undo","mail.antwort","mail.can_reply"),("Allen antworten","mail","mail.antwort_all","mail.can_reply"),
               ("Weiterleiten","send","mail.weiterleiten","mail.can_reply"),("Entwurf bearbeiten","edit","mail.entwurf","mail.can_edit"),
@@ -393,6 +409,10 @@ class AerionMailTab(QWidget):
             from settings import load_settings
             cfg=load_ribbon_config(load_settings(include_secrets=False))
         config=cfg if "Kommunikation: Mailclient" in cfg else self._config
+        if self._source is not None:
+            # Keep persisted local ribbon layout unchanged; use distinct guards
+            # for these two actions even in older customized ribbon configs.
+            config=dict(config);config["Kommunikation: Mailclient"]=[dict(spec,enabled_key={"mail.verschieben":"mail.can_move","mail.papierkorb":"mail.can_trash"}[spec["key"]]) if spec.get("key") in ("mail.verschieben","mail.papierkorb") else spec for spec in config["Kommunikation: Mailclient"]]
         signature=repr(config["Kommunikation: Mailclient"])
         with self._button_presentation():
             if signature!=self._ribbon_config_signature:
@@ -498,7 +518,9 @@ class AerionMailTab(QWidget):
         if hasattr(self,"messages"):
             for i in range(1,5):self.messages.setColumnHidden(i,True)
 
-    def _server_search(self,*_):self._show_headers(behalten=True)
+    def _server_search(self,*_):
+        from ui.server_mail_history_browse_binding import search
+        return search(self)
 
     def _show_search(self):
         self.search_panel.show();self.search_btn.setChecked(True);self.search.setFocus()
@@ -674,7 +696,7 @@ class AerionMailTab(QWidget):
         ref=self._folder();e=self._entry(ref.get("account")) if ref and ref.get("account") else None;return e.display() if e else None
     def _type(self,row):
         if not row:return ""
-        if self._source is not None:return "sent" if row.get("_server_history") else "inbox"
+        if self._source is not None:return "drafts" if row.get("_server_compose") else "sent" if row.get("_server_history") or row.get("_server_sent") else "inbox"
         return next((f["type"] for f in self._folders.get(row["account"],[]) if f["name"]==row["folder"]),"inbox" if row["folder"].upper()=="INBOX" else "")
     def _is_draft(self):return self._type(self._row())=="drafts"
 
@@ -686,7 +708,10 @@ class AerionMailTab(QWidget):
             self.account_btn.setEnabled(self._can("akt_mail_konten") or self._can("akt_mail_lesen"));self.all_firms_btn.setEnabled(self._can_switch_firms())
             if self._source is not None:
                 self.all_firms_btn.setToolTip("Im Servermodus nur das ausgewählte Unternehmen")
-                self.download.setEnabled(False);self.eml.setEnabled(False);self.formatted.setEnabled(False);self.more.hide();self.more.setEnabled(False)
+                from ui.aerion_server_binding import can_download
+                self.download.setEnabled(can_download(self));self.eml.setEnabled(False);self.formatted.setEnabled(False)
+                from ui.server_mail_history_browse_binding import can_more,available
+                self.more.setVisible(available(self));self.more.setEnabled(can_more(self))
                 self.link_open.setEnabled(self._server_detail is not None and self._source.active() and not self.app._busy)
                 return
             self.download.setEnabled(self._can("akt_mail_lesen") and self.attachments.currentRow()>=0 and self._message is not None)
@@ -699,7 +724,7 @@ class AerionMailTab(QWidget):
         self._prefetch_active=False;self._folder_loading.clear()
 
     def _clear_preview(self):
-        self._message=None;self._reference=None;self._server_detail=None
+        self._message=None;self._reference=None;self._server_detail=None;self._server_travel_projection=None;self._server_attachment_refs=[];self._server_attachment_busy=False
         self.subject.clear();self.details.clear();self.image_notice.hide();self.body.clear();self.attachments.clear();self.links.clear();self.link_open.hide();self.link_panel.hide();self.attachment_panel.hide();self.preview_stack.setCurrentIndex(0)
 
     def privacy_changed(self):
@@ -1051,14 +1076,25 @@ class AerionMailTab(QWidget):
                     if select==quick.data(0,ROLE):chosen=quick
                 if select=={"account":aid}:chosen=root
             if self._source is not None and self._source.bound:
+                from services.server_inbox import folders_allowed
+                if self._source.bound.inbox and folders_allowed(self._source.bound.client,self._source.bound.session):
+                    sent=QTreeWidgetItem(["Alle gesendeten (IMAP)"]);sref={"server_sent":True};sent.setData(0,ROLE,sref)
+                    sent.setToolTip(0,"Je Konto die neuesten bis zu 50 gespeicherten Nachrichten eines eindeutig erkannten Gesendet-Ordners. Nur lesend, kein Zustellnachweis.")
+                    sent.setIcon(0,svg_icon(ICONS["send"],ICON_AKZENT.get("send","#94a3b8"),16));self.folders.insertTopLevelItem(1,sent)
+                    if select==sref:chosen=sent
                 if self._source.bound.history:
-                    history=QTreeWidgetItem(["Ausgang"]);href={"server_history":True};history.setData(0,ROLE,href)
-                    history.setIcon(0,svg_icon(ICONS["send"],ICON_AKZENT.get("send","#94a3b8"),16));self.folders.addTopLevelItem(history);history.setExpanded(True)
+                    history=QTreeWidgetItem(["Versandverlauf"]);href={"server_history":True};history.setData(0,ROLE,href)
+                    history.setIcon(0,svg_icon(ICONS["send"],ICON_AKZENT.get("send","#94a3b8"),16));history.setToolTip(0,"Protokoll der Sortware-Versandversuche; kein IMAP-Ordner und kein Zustellnachweis.");self.folders.addTopLevelItem(history);history.setExpanded(True)
                     if select==href or not self._source.bound.inbox:chosen=history
                     from services.server_mail_workspace import STATES
                     for status,label in STATES.items():
                         node=QTreeWidgetItem([label]);ref={"server_history":True,"server_state":status};node.setData(0,ROLE,ref);history.addChild(node)
                         if select==ref:chosen=node
+                if getattr(self._source.bound,"compose",False):
+                    drafts=QTreeWidgetItem(["Meine Serverentwürfe"]);dref={"server_compose":True};drafts.setData(0,ROLE,dref)
+                    drafts.setToolTip(0,"Private zentrale Textentwürfe - nicht gesendet und kein IMAP-Entwurfsordner")
+                    drafts.setIcon(0,svg_icon(ICONS["edit"],ICON_AKZENT.get("edit","#94a3b8"),16));self.folders.addTopLevelItem(drafts)
+                    if select==dref or not self._source.bound.inbox and not self._source.bound.history:chosen=drafts
                 if not self._source.bound.inbox:allitem.setDisabled(True)
             if self._button_right("tab_kommunikation"):
                 ref={"business":"kunden"}
@@ -1199,6 +1235,9 @@ class AerionMailTab(QWidget):
             # Search only the loaded central snapshot; the explicit ribbon/F5
             # refresh is the only control that starts a provider-side IMAP read.
             from ui.aerion_server_binding import load
+            if more:
+                from ui.server_mail_history_browse_binding import more as history_more
+                return history_more(self)
             return load(self,True)
         ref=self._folder()
         if not ref or not self.ctx:return
@@ -1450,6 +1489,16 @@ class AerionMailTab(QWidget):
         title=self._actual_folder_title if ref else "Alle Posteingänge"
         self.folder_title.setText(title)
         self.folder_title.setToolTip(title+" · "+self.kategorie.currentText())
+        historical=getattr(self,"_server_history_view",None) if self._source is not None else None
+        if historical:
+            p=historical["last"]
+            self.count_label.setText(str(len(self._headers))+(" · Teil" if p["has_more"] or p["limit_reached"] else " geladen"))
+            self.count_label.setToolTip("Historische Lesesicht: begrenzte UID-Bereiche, maximal 8 Seiten à 50 Nachrichten. "+("Abrufgrenze erreicht." if p["limit_reached"] else "Weitere Bereiche möglich." if p["has_more"] else "Letzter UID-Bereich erreicht."))
+            return
+        if self._source is not None and ref and ref.get("server_sent"):
+            self.count_label.setText(f"{len(self._headers)}"+(" · Teil" if self._offline else " geladen"))
+            self.count_label.setToolTip("Geladene IMAP-Nachrichten. Maximal 50 je erkanntem Ordner; Teil bedeutet unvollständig oder veraltet.")
+            return
         unread=sum(not r.get("seen") for r in self._headers)
         self.count_label.setText((("≥" if self._offline or any(x[1] for x in self._pages.values()) else "")+str(unread)+" ungelesen") if unread else "")
         self.count_label.setToolTip("Ungelesene in den geladenen Nachrichten")
@@ -1598,7 +1647,10 @@ class AerionMailTab(QWidget):
             art=self._fach_kategorie(m)
             if self._source is not None:
                 query=self.search.text().strip().casefold()
-                if query and query not in " ".join(str(m.get(k,"")) for k in ("subject","from","to","_server_archive","_server_state")).casefold():continue
+                # Provider-filtered history can match To even though list headers
+                # intentionally do not contain the recipient. Do not lose true hits.
+                provider_match=m.get("_server_history_page") and m.get("_server_history_query","").casefold()==query
+                if query and not provider_match and query not in " ".join(str(m.get(k,"")) for k in ("subject","from","to","_server_archive","_server_state")).casefold():continue
             if self._fach_nummer:
                 fach=(m.get("_fach") or {}).get("nummer")
                 if fach and fach.casefold()!=self._fach_nummer:continue
@@ -1612,13 +1664,22 @@ class AerionMailTab(QWidget):
             try:date=datetime.fromisoformat(m["date"]).astimezone().strftime("%d.%m.%y %H:%M")
             except Exception:date=str(m.get("date",""))[:16]
             peer=m["to"] if self._type(m) in ("sent","drafts") else m["from"]
-            parsed=getaddresses([peer]);short=", ".join(name or addr for name,addr in parsed) or peer
+            if m.get("_server_sent") and not peer:
+                peer="Empfänger nicht im To-Kopf" if m.get("_server_recipient_checked") else "Empfänger in Vorschau"
+                parsed=[];short=peer
+            else:
+                parsed=getaddresses([peer]);short=", ".join(name or addr for name,addr in parsed) or peer
             row=QTreeWidgetItem([short,m["subject"] or "(Ohne Betreff)",short,date,names.get(m["account"],"")]);row.setData(0,ROLE,m)
             identity=(parsed[0][1] if parsed else short) or short
             initials="".join(word[0].upper() for word in short.split()[:2] if word) or "?"
             summary=self._snippets.get(self._row_key(m)) or (("Anhang · " if m.get("attach") else "")+names.get(m["account"],""))
             if m.get("_server_history"):summary=m["_server_state"]+" · "+m["_server_archive"]
+            elif m.get("_server_sent"):summary="Gesendet (IMAP) · "+summary
+            elif m.get("_server_compose"):summary="Privater Entwurf · nicht gesendet · "+m["from"]
             if m.get("_flags_unknown"):summary=("Lesestatus im Mailordner · "+summary).rstrip(" ·")
+            if self._source is not None:
+                move_state=getattr(self,"_server_move_blocked",{}).get((*self._row_key(m),m.get("_server_revision")))
+                if move_state:summary=("MOVE-Ausgang ungeklärt" if move_state=="unknown" else "Bereits verschoben")+" · "+summary
             kategorie=self._fach_label(m)
             if kategorie:summary=kategorie+(" · "+summary if summary else "")
             if self._all_firms:summary=m.get("firma","")+" · "+summary
@@ -1929,7 +1990,9 @@ class AerionMailTab(QWidget):
             except (OSError,ValueError):self.status.setText("Export fehlgeschlagen.")
 
     def _download(self,*_):
-        if self._source is not None:return
+        if self._source is not None:
+            from ui.aerion_server_binding import download
+            return download(self)
         if not self._can("akt_mail_lesen") or self._message is None:return
         i=self.attachments.currentRow()
         if i<0:return
@@ -1959,9 +2022,18 @@ class AerionMailTab(QWidget):
         if self._source is not None:
             if self._server_detail:
                 menu=QMenu(self);menu.addAction("Belegvorschau",self._open_linked_record);menu.exec(self.messages.viewport().mapToGlobal(pos))
+            elif self._row() and self._row().get("_server_compose"):
+                from ui.server_compose_binding import can_edit,open_composer
+                menu=QMenu(self);action=menu.addAction("Entwurf bearbeiten",lambda:open_composer(self,edit=True));action.setEnabled(can_edit(self));menu.exec(self.messages.viewport().mapToGlobal(pos))
             elif self._row():
                 from ui.aerion_server_binding import can_mark,toggle_seen
-                menu=QMenu(self);action=menu.addAction("Gelesen/Ungelesen",lambda:toggle_seen(self));action.setEnabled(can_mark(self,self._selected_rows()));menu.exec(self.messages.viewport().mapToGlobal(pos))
+                menu=QMenu(self);action=menu.addAction("Gelesen/Ungelesen",lambda:toggle_seen(self));action.setEnabled(can_mark(self,self._selected_rows()))
+                from ui.server_mail_move_binding import can_move,move
+                menu.addAction("Verschieben",lambda:move(self)).setEnabled(can_move(self))
+                menu.addAction("In Papierkorb",lambda:move(self,"trash")).setEnabled(can_move(self,"trash"))
+                from ui.server_mail_public_pdf import can_attach,attach
+                action=menu.addAction("Als Anhang",lambda:attach(self));action.setEnabled(can_attach(self))
+                menu.exec(self.messages.viewport().mapToGlobal(pos))
             return
         row=self._row()
         if not row:return
@@ -2363,6 +2435,9 @@ class AerionMailTab(QWidget):
         return True
 
     def _compose_new(self):
+        if self._source is not None:
+            from ui.server_compose_binding import open_composer
+            return open_composer(self)
         ref=self._folder() or {}
         if ref.get("customer"):
             if not self._can("akt_mail_senden"):return
@@ -2406,22 +2481,32 @@ class AerionMailTab(QWidget):
         self.compose(row["account"],subject="Fwd: "+m["subject"],body="\n\n--- Weitergeleitete Nachricht ---\nVon: "+m["from"]+"\nBetreff: "+m["subject"]+"\n\n"+m["body"],attachments=att,security_mode=(m.get("crypto_mode")+"_both") if m.get("decrypted") else "",security_lock=bool(m.get("decrypted")))
 
     def _edit_draft(self):
+        if self._source is not None:
+            from ui.server_compose_binding import open_composer
+            return open_composer(self,edit=True)
         m=self._message;row=self._row()
         if not m or not row or not self._is_draft() or m.get("encrypted"):return
         att=[{"filename":f["name"],"content_type":f["content_type"],"content_base64":base64.b64encode(f["data"]).decode()} for f in m["attachments"]]
         self.compose(row["account"],to=m["to"],cc=m["cc"],bcc=m.get("bcc",""),subject=m["subject"],body=m["body"],attachments=att,draft_mode=True)
 
     def _mail_can_attach(self):
-        if self._source is not None:return False
+        if self._source is not None:
+            from ui.server_mail_public_pdf import can_attach
+            return can_attach(self)
         from ui.mail_anhaenge import can_attach
         return can_attach(self)
 
     def _mail_als_anhang(self):
-        if self._source is not None:return False
+        if self._source is not None:
+            from ui.server_mail_public_pdf import attach
+            return attach(self)
         from ui.mail_anhaenge import attach_selected
         return attach_selected(self)
 
     def _link_record(self):
+        if self._source is not None:
+            from ui.server_mail_association_binding import assign
+            return assign(self)
         row=self._row()
         if row is None or not self._can_assign_record():return
         origin=self.ctx;generation=self._generation

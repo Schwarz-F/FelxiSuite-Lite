@@ -79,7 +79,7 @@ class DokumentAusgabeMixin:
         if b is None:
             return
         from core.doktypen import word_bearbeitbar
-        sichtbar = bool(word_bearbeitbar(self.typ)) and not (self.cfg or {}).get("bon_only")
+        sichtbar = bool(word_bearbeitbar(self.typ)) and not (self.cfg or {}).get("bon_only") and not self._rechnung_ist_eingang()
         if self.typ == "Bestellung" and getattr(self, "auftragsart", None) is not None:
             from core.auftragstypen import auftragsart_cfg
             art = self.auftragsart.currentText()
@@ -93,7 +93,7 @@ class DokumentAusgabeMixin:
         btn_doc = getattr(self, "b_reportlab_dokument", None)
         if btn_doc is not None:
             from services.pdf_service import _engine
-            is_reportlab = _engine({"typ":self.typ,
+            is_reportlab = _engine({"typ":self.typ,"beleg_richtung":"eingang" if self._rechnung_ist_eingang() else "ausgang",
                                     "auftragsart": self.auftragsart.currentText()
                                         if getattr(self, "auftragsart", None) is not None else None}) == "reportlab"
             btn_doc.setVisible(bool(is_reportlab and not (self.cfg or {}).get("bon_only")

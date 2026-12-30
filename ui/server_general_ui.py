@@ -8,12 +8,27 @@ def server_general_available_modules(self):
     result=set()
     if 'order-drafts' in self._shared_tickets:result.add('rechnungen')
     if set(self._shared_tickets)&{'products','suppliers','inventory'}:result.add('warenwirtschaft')
+    kv=getattr(self,'kassenverwaltung_tab',None)
+    kasse=getattr(self,'kasse_tab',None)
+    if (kv is not None and (kv.profile_panel.active() or kv._server_shortcuts.active())) or (kasse is not None and kasse.active()):result.add('kasse')
+    personal=getattr(self,'personal_tab',None)
+    if personal is not None and personal._personal_binding.active():result.add('personal')
     if self.mail_history_panel.active():result.add('kommunikation')
     if self.dokumente_tab._active():result.add('dokumentvorlagen')
     return result
 
 
 def server_general_module_visible(self,title):
+    if title=='Dokumente':
+        return self.server_order_view_split() and server_general_module_visible(self,'Aufträge')
+    if title=='Finanzen':
+        return self.server_order_view_split() and server_general_module_visible(self,'Aufträge')
+    if title in ('Kasse','Kassenverwaltung'):
+        p=getattr(self,'_general_preferences',None)
+        kv=getattr(self,'kassenverwaltung_tab',None)
+        panel=getattr(self,'kasse_tab',None) if title=='Kasse' else getattr(kv,'profile_panel',None)
+        active=bool(panel and panel.active()) or bool(title=='Kassenverwaltung' and kv and kv._server_shortcuts.active())
+        return bool(p is not None and p.bound_to(self.session) and active and p.load().get('kasse',True))
     key=next((k for k,t in MODULES.items() if t==title),None)
     if key is None:return True
     p=getattr(self,'_general_preferences',None)
@@ -27,6 +42,9 @@ def server_general_apply_visibility(self):
     for key,title in MODULES.items():
         i=next((i for i in range(self.tabs.count()) if self.tabs.tabText(i)==title),-1)
         if i>=0:self.tabs.setTabVisible(i,self.server_general_module_visible(title))
+    kasse=getattr(self,'kasse_tab',None)
+    if kasse is not None:self.tabs.setTabVisible(self.tabs.indexOf(kasse),self.server_general_module_visible('Kasse'))
+    self.server_apply_order_views()
     if not self._shared_binding:
         self.tastatur_manager.apply();self.tastatur.refresh()
         self.tabs.zustand_aktualisieren()

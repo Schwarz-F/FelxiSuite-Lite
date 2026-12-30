@@ -22,7 +22,7 @@ Untertabs:
 import os
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QTimer, QFileSystemWatcher, QThread, Signal, QSignalBlocker
+from PySide6.QtCore import Qt, QTimer, QFileSystemWatcher, QThread, Signal, Slot, QSignalBlocker, QProcess
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
                                QLabel, QLineEdit, QComboBox, QCheckBox,
@@ -98,25 +98,7 @@ AKZENT_FARBEN = ["#1e3d2f", "#217346", "#2d6f9e", "#7a2e2e", "#366c5a",
 
 # Anzeigetitel der Vorlagen (Preview + Beispiel-PDF); eigene Vorlagen
 # fallen auf den kapitalisierten Namen zurück.
-VORLAGE_TITEL = {"standard": "Rechnung", "rechnung_kompakt": "Rechnung", "lieferschein": "Lieferschein",
-                 "gutschein": "Gutschein", "quittung": "Quittung",
-                 "brief": "Brief", "uebersicht": "Bestellungsübersicht",
-                 "auftrag": "Auftrag", "abonnement": "Abonnement",
-                 "abbruch": "Abbruchbericht", "angebot": "Angebot"}
-
-# Demo-Belegnummern je Vorlage (Preview + Beispiel-PDF, echte Präfixe)
-PV_META = {"standard": ("Rechnungs-Nr.", "R-000042"),
-           "rechnung_kompakt": ("Rechnungs-Nr.", "R-000042"),
-           "lieferschein": ("Lieferschein-Nr.", "L-000017"),
-           "gutschein": ("Gutschein-Nr.", "G-2026-0042"),
-           "quittung": ("Quittungs-Nr.", "Q-000012"),
-           "brief": ("Nummer", "B-000007"),
-           "uebersicht": ("Bestell-Nr.", "B-2026-0005"),
-           "auftrag": ("Auftrags-Nr.", "A-000033"),
-           "abonnement": ("Abonnement-Nr.", "AB-000009"),
-           "abbruch": ("Bestell-Nr.", "B-2026-0005"),
-           "angebot": ("Angebots-Nr.", "AN-000031")}
-
+from services.vorlagen_preview import VORLAGE_TITEL, PV_META, _designer_vorlage_pdf_erzeugen
 
 def alle_vorlagen_namen():
     """Alle Word-Layoutn: bekannte System-Vorlagen + eigene Kopien
@@ -135,62 +117,6 @@ def alle_vorlagen_namen():
 from services.vorlagen_preview import _demo_record, _vorlage_pdf_erzeugen
 
 
-def _designer_vorlage_pdf_erzeugen(auftrag, ziel):
-    """Derselbe ReportLab-Renderer für Live-Vorschau und Beispiel-PDF.
-
-    Lädt ausschließlich die konkret ausgewählte JSON-Vorlage aus der
-    lokalen Vorlagenbibliothek, ohne Dokumentdatenbank-Zugriff.
-    """
-    from pathlib import Path
-    from integrations.reportlab_designer.vendor.sortware_library import Bibliothek, spec_pruefen
-    from integrations.reportlab_designer.vendor.sortware_bindings import beispieldaten, bind_spec, abonnement_demo
-    from integrations.reportlab_designer.vendor.app.spec import load_spec
-    from integrations.reportlab_designer.vendor.app.render import render_pdf
-
-    lib = Bibliothek(auftrag["bibliothek"])
-    eintrag = lib.hole(auftrag["template_id"])
-    from integrations.reportlab_designer.vendor.document_header import stock_bearbeiter_field, unedited_system_doc
-    spec = stock_bearbeiter_field(eintrag["spec"]) if unedited_system_doc(eintrag) else eintrag["spec"]
-    demo = beispieldaten()
-    typ = str(eintrag.get("meta", {}).get("dokumenttyp") or "").strip()
-    if typ:
-        titel = VORLAGE_TITEL.get(typ.lower(), typ.replace("_", " ").title())
-        demo["beleg"]["titel"] = titel
-        demo["beleg"]["typ"] = titel
-        # The designer previously always injected invoice demo fields, so a
-        # letter/offer could appear headed 'Rechnung' in its live preview.
-        demo["beleg"]["nummer_label"], demo["beleg"]["nummer"] = PV_META.get(
-            typ.lower(), ("Beleg-Nr.", "X-000001"))
-        abonnement_demo(demo, typ)
-    from integrations.reportlab_designer.contract_templates import DIENST, REISE
-    if typ in (DIENST, REISE):
-        from integrations.reportlab_designer.vendor import vertrags_demo
-        if typ == DIENST:
-            bound = vertrags_demo.ausgabe_spec(spec, vertrags_demo.beispielwerte(),
-                                              demo["firma"], empfaenger=demo["kunde"])
-        else:
-            bound = vertrags_demo.briefkopf_spec(spec_pruefen(spec), demo["firma"], demo["kunde"], {},
-                                                 custom=vertrags_demo.reise_beispielwerte())
-    else:
-        bound = bind_spec(spec_pruefen(spec), demo)
-    target = Path(ziel)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(render_pdf(load_spec(bound)))
-    return str(target)
-
-
-def _tse_testvorschau_einsetzen(pdf):
-    """Nur grafische Dummy-Daten; niemals ein TSE-Backend ansprechen."""
-    from services.tse_ausgabe import pdf_tse_hinzufuegen
-    pdf_tse_hinzufuegen({"tse": {
-        "simuliert": True, "fn": "NUR VORSCHAU",
-        "start_zeit": "VORSCHAU - kein TSE-Vorgang",
-        "ende_zeit": "VORSCHAU - kein TSE-Vorgang",
-        "tse_seriennummer": "DEMO", "signatur_zaehler": "DEMO",
-        "signatur": "Keine echte Signatur - Beispielblock",
-        "code": "VORSCHAU", "sq": "VORSCHAU",
-        "transaktionsnummer": "DEMO"}}, pdf)
-    return pdf
 
 
 class _VorlageRenderThread(QThread):
@@ -213,8 +139,6 @@ class _VorlageRenderThread(QThread):
             else:
                 pdf = _vorlage_pdf_erzeugen(self._auftrag, self._ziel,
                                             self._app)
-            if pdf and self._auftrag.get("tse_demo"):
-                _tse_testvorschau_einsetzen(pdf)
             if pdf:
                 self.fertig.emit(pdf)
             else:
@@ -465,13 +389,6 @@ class DokumenttypenPanel(QWidget):
 
         self.cb_lager = QCheckBox("Lagerbestand abziehen")
         fv.addRow(self.cb_lager)
-        self.cb_tse_erforderlich = QCheckBox("TSE-Signierung für diesen Dokumenttyp erforderlich")
-        self.cb_tse_erforderlich.setToolTip(
-            "Die Einstellung markiert die Signierungspflicht. Sie ersetzt keine zertifizierte TSE. "
-            "POS-Kassenvorgänge werden unabhängig davon signiert; für andere Dokumente "
-            "wird die Ausstellung ohne geeignete TSE-Signierung verhindert.")
-        self.workflow_form.addRow(self.cb_tse_erforderlich)
-
         self.cb_betrag = QCheckBox("Betrag zählt (Forderung / Verbindlichkeit)")
         self.cb_betrag.setChecked(True)
         fv.addRow(self.cb_betrag)
@@ -797,9 +714,6 @@ class DokumenttypenPanel(QWidget):
         self.cb_mit_auftrag.setChecked(cfg.get("mit_auftrag", True))
         self.cb_intern.setChecked(cfg.get("intern", False))
         self.cb_lager.setChecked(cfg.get("lagerabzug", False))
-        from core.tse_regeln import tse_pflicht, POS_DOKUMENTTYPEN
-        self.cb_tse_erforderlich.setChecked(tse_pflicht(name, cfg))
-        self.cb_tse_erforderlich.setEnabled(name not in POS_DOKUMENTTYPEN)
         self.cb_betrag.setChecked(cfg.get("zaehlt_betrag", True))
         self.cb_bezahlt.setChecked(cfg.get("gilt_als_bezahlt", False))
         self.cb_rabatt.setChecked(cfg.get("rabatt_erlaubt", False))
@@ -1174,8 +1088,6 @@ class DokumenttypenPanel(QWidget):
         self.cb_mit_auftrag.setChecked(True)
         self.cb_intern.setChecked(False)
         self.cb_lager.setChecked(False)
-        self.cb_tse_erforderlich.setChecked(False)
-        self.cb_tse_erforderlich.setEnabled(True)
         self.cb_betrag.setChecked(True)
         self.cb_bezahlt.setChecked(False)
         self.cb_rabatt.setChecked(False)
@@ -1298,7 +1210,6 @@ class DokumenttypenPanel(QWidget):
             "zahlung": self.zahlung.currentText(),
             "faellig_tage": faellig,
             "lagerabzug": self.cb_lager.isChecked(),
-            "tse_erforderlich": self.cb_tse_erforderlich.isChecked(),
             "zaehlt_betrag": self.cb_betrag.isChecked(),
             "gilt_als_bezahlt": self.cb_bezahlt.isChecked(),
             "status_neu": self.e_status.text().strip() or "ausgestellt",
@@ -2031,16 +1942,6 @@ class DesignVorlagenPanel(QWidget):
             self.b_word_rep.setVisible(False)
         row.addStretch(1)
         outer.addLayout(row)
-        # Der TSE-Nachweis ist nur auf signierten Belegen sichtbar. Für
-        # unkritische Designkontrolle kann die Vorschau klar markierte
-        # Testwerte einblenden; es wird KEINE Transaktion ausgelöst.
-        self.tse_vorschau = QCheckBox("TSE-Block in Vorschau anzeigen (Testdaten)")
-        self.tse_vorschau.setToolTip(
-            "Zeigt den bedingten TSE-Block an, ohne eine TSE-Signatur auszulösen.")
-        self.tse_vorschau.toggled.connect(self._vorschau_anstossen)
-        outer.addWidget(self.tse_vorschau)
-        if self._source is not None:
-            self.tse_vorschau.setEnabled(False)
         # Reine DOCX-Aktionen. In der ReportLab-Ansicht hat die dort
         # eingebettete Bibliothek ihre eigene, vollständige Werkzeugleiste.
         self.word_actions_host = QWidget(self)
@@ -2079,7 +1980,7 @@ class DesignVorlagenPanel(QWidget):
             return list_templates(self)
         self._liste_fuellt = True
         try:
-            from documents.layouts import registrierte_vorlagen
+            from documents.layouts import registrierte_vorlagen, vorlagen_anzeigename
             bibliothek = self._reportlab_bibliothek
             bibliothek.refresh()
             records = []
@@ -2094,18 +1995,28 @@ class DesignVorlagenPanel(QWidget):
             gegenstuecke = {m.get("word_counterpart") for m in eigene}
             for meta in eigene:
                 typ = meta.get("dokumenttyp") or "-"
+                status = meta.get("status") or "Eigene Vorlage"
+                key = meta.get("word_counterpart")
+                if key in __getattr__("KNOWN_VORLAGEN"):
+                    from integrations.reportlab_designer.standard_layout import TEMPLATES
+                    import hashlib
+                    builtin = TEMPLATES / (key + ".docx")
+                    if int(meta.get("revision", 1)) > int(meta.get("generated_revision", 1)):
+                        status = "Eigen bearbeitet"
+                    elif builtin.is_file() and meta.get("word_hash") != hashlib.sha256(builtin.read_bytes()).hexdigest():
+                        status = "Profilkopie (abweichend)"
                 records.append(("reportlab", meta["id"], meta.get("anzeigename") or meta.get("name") or meta["id"],
-                                "ReportLab", VERTRAGSTYPEN.get(typ, typ),
-                                meta.get("status") or "Eigene Vorlage"))
+                                "ReportLab", VERTRAGSTYPEN.get(typ, vorlagen_anzeigename(typ)), status))
             try:
                 for key, titel in registrierte_vorlagen("reportlab").items():
                     if key not in gegenstuecke:
-                        records.append(("reportlab_builtin", key, titel, "ReportLab", key,
+                        records.append(("reportlab_builtin", key, titel, "ReportLab", vorlagen_anzeigename(key),
                                         "System"))
             except Exception:
                 pass
             for key, titel in registrierte_vorlagen("word").items():
-                records.append(("word", key, titel, "Word", key, "System / Eigene"))
+                records.append(("word", key, titel, "Word", vorlagen_anzeigename(key), "System / Eigene"))
+            records.sort(key=lambda r: (str(r[2]).casefold(), 1 if r[0] == "word" else 0, str(r[1])))
             from core.beleg_kategorien import konfiguration, kategorie
             from PySide6.QtCore import QSignalBlocker
             selected_cat = self.vorlagen_kategorie_filter.currentData()
@@ -2259,6 +2170,7 @@ class DesignVorlagenPanel(QWidget):
                 ('Version wiederherstellen', lib.wiederherstellen),
                 ('Archivieren', lib.archivieren),
                 ('Standardvorlage nutzen', lib.standard_wiederherstellen),
+                ('Mitgeliefertes Systemlayout aktualisieren (mit Sicherung)', self._systemvorlage_aktualisieren),
                 ('JSON-Vorlage importieren', lib.importieren),
                 ('Aktualisieren', lib.refresh),
             ]
@@ -2508,10 +2420,6 @@ class DesignVorlagenPanel(QWidget):
         # ===== Gruppe: Fußzeile & Elemente =====
         gb_fuss = QGroupBox("Fußzeile & Elemente")
         fu = QFormLayout(gb_fuss)
-        self.cb_tse = QCheckBox("TSE-Hinweis anzeigen")
-        self.cb_tse.setChecked(True)
-        self.cb_tse.stateChanged.connect(self._dirty)
-        fu.addRow(self.cb_tse)
         self.cb_qr = QCheckBox("Girocode / QR")
         self.cb_qr.setChecked(True)
         self.cb_qr.stateChanged.connect(self._dirty)
@@ -2635,6 +2543,7 @@ class DesignVorlagenPanel(QWidget):
         self.vorlagen_filter.addItem("Alle", "alle")
         self.vorlagen_filter.addItem("Word", "word")
         self.vorlagen_filter.addItem("ReportLab", "reportlab")
+        self.vorlagen_filter.setCurrentIndex(self.vorlagen_filter.findData("reportlab"))
         self.vorlagen_filter.currentIndexChanged.connect(self._vorlagen_liste_aktualisieren)
         filter_bar.addWidget(self.vorlagen_filter)
         filter_bar.addWidget(QLabel("Kategorie:"))
@@ -2739,9 +2648,9 @@ class DesignVorlagenPanel(QWidget):
         # Central previews are received as bytes, not a local PDF file.
         # Reuse the native raster widget (the stock macOS/fallback viewer)
         # to avoid asynchronous QPdfDocument/QBuffer lifetime races.
-        if kann_rendern() and (self._source is not None or raster_vorschau_bevorzugt()):
+        if kann_rendern():
             self._pdf_raster = True
-            self._pdf_doc = PdfPreviewWidget(self)
+            self._pdf_doc = PdfPreviewWidget(self, prefer_pymupdf=True)
             self.pdf_view = self._pdf_doc
             pv.addWidget(self.pdf_view, 1)
             self.preview = None
@@ -2794,6 +2703,13 @@ class DesignVorlagenPanel(QWidget):
             self._render_key_aktiv = None
             self._render_key_anzeige = None
             self._render_thread = None
+            self._render_process = None
+            self._render_job_path = None
+            self._render_auswahl_aktiv = None
+            self._render_pngs = None
+            self._render_timeout = QTimer(self)
+            self._render_timeout.setSingleShot(True)
+            self._render_timeout.timeout.connect(self._designer_preview_timeout)
             self._vorlage_watcher_erneuern()
         else:
             self._central_preview_serial = 0
@@ -2927,7 +2843,6 @@ class DesignVorlagenPanel(QWidget):
         self.e_margin.setText(str(d.get("margin_mm", 20)))
         self.cb_zebra.setChecked(bool(d.get("zebra", True)))
         self.cb_grid.setChecked(bool(d.get("show_grid", True)))
-        self.cb_tse.setChecked(bool(d.get("tse_hinweis", True)))
         self.cb_qr.setChecked(bool(d.get("show_qr", True)))
         self.cb_zahlung.setChecked(bool(d.get("show_zahlung", True)))
         self.footer_align.setCurrentIndex(
@@ -2985,7 +2900,6 @@ class DesignVorlagenPanel(QWidget):
         ov["logo_pos"] = self.logo_pos.currentData()
         ov["zebra"] = self.cb_zebra.isChecked()
         ov["show_grid"] = self.cb_grid.isChecked()
-        ov["tse_hinweis"] = self.cb_tse.isChecked()
         ov["show_qr"] = self.cb_qr.isChecked()
         ov["show_zahlung"] = self.cb_zahlung.isChecked()
         ov["footer_align"] = self.footer_align.currentData()
@@ -3144,7 +3058,7 @@ class DesignVorlagenPanel(QWidget):
         else:
             self.lbl_preview.setText(
                 f"PDF-Vorschau (Beispieldaten, {weg}) – "
-                f"{getattr(self, '_vorlagen_auswahl', ('', 'Standard'))[1]}")
+                f"{self.vorlagen_tabelle.item(self.vorlagen_tabelle.currentRow(), 0).text() if self.vorlagen_tabelle.currentRow() >= 0 and self.vorlagen_tabelle.item(self.vorlagen_tabelle.currentRow(), 0) else 'Standard'}")
         try:
             # Die Eingaben sind bereits vor der Signaturpruefung gesammelt.
             fd, pfad = tempfile.mkstemp(suffix=".pdf",
@@ -3155,14 +3069,17 @@ class DesignVorlagenPanel(QWidget):
             return
         self._render_pdf_pfad_pending = pfad
         self._render_key_aktiv = signatur
+        self._render_auswahl_aktiv = getattr(self, "_vorlagen_auswahl", None)
         self._render_laeuft = True
         self._render_wiederholen = False
         try:
+            if auftrag.get("engine") == "designer":
+                self._designer_preview_start(auftrag, pfad)
+                return
             self._render_thread = _VorlageRenderThread(auftrag, pfad, self,
                                                        self.app)
-            self._render_thread.fertig.connect(
-                lambda pdf, p=pfad: self._vorschau_geladen(p))
-            self._render_thread.fehler.connect(self._vorschau_fehler)
+            self._render_thread.fertig.connect(self._vorschau_geladen, Qt.QueuedConnection)
+            self._render_thread.fehler.connect(self._vorschau_fehler, Qt.QueuedConnection)
             # QThread mit Parent bleibt ohne deleteLater() sonst auch nach
             # Abschluss aller Vorschauen im QObject-Baum erhalten.
             self._render_thread.finished.connect(self._render_thread.deleteLater)
@@ -3172,9 +3089,155 @@ class DesignVorlagenPanel(QWidget):
             # erneut gestartet werden koennen; keine leeren Tempdateien.
             self._vorschau_fehler(exc)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, "_source", None) is None and hasattr(self, "_prev_timer"):
+            self._vorschau_anstossen()
+
+    def hideEvent(self, event):
+        if getattr(self, "_source", None) is None and hasattr(self, "_render_timeout"):
+            self._prev_timer.stop()
+            self._watch_timer.stop()
+            self._render_wiederholen = False
+            process = self._render_process
+            if process is not None and process.state() != QProcess.NotRunning:
+                self._render_vorschau_abgebrochen = True
+                self._render_timeout.stop()
+                process.kill()
+        super().hideEvent(event)
+
+    def _designer_worker_argv(self, job, pdf):
+        return ["-B", "-m", "services.vorlagen_preview_worker", str(job), str(pdf)]
+
+    def _designer_preview_start(self, auftrag, pfad):
+        import json, sys
+        from pathlib import Path
+        job = Path(str(pfad) + ".job.json")
+        job.write_text(json.dumps(auftrag, ensure_ascii=False), encoding="utf-8")
+        self._render_job_path = str(job)
+        self._render_pngs = None
+        self._render_timed_out = False
+        self._render_vorschau_abgebrochen = False
+        process = QProcess(self)
+        self._render_process = process
+        process.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
+        executable = Path(sys.executable)
+        # Pythonw plus private sidecar protocol avoids visible console windows.
+        if os.name == "nt" and executable.with_name("pythonw.exe").is_file():
+            executable = executable.with_name("pythonw.exe")
+        process.setProgram(str(executable))
+        process.setArguments(self._designer_worker_argv(job, pfad))
+        process.finished.connect(self._designer_preview_finished)
+        process.errorOccurred.connect(self._designer_preview_process_error)
+        self._render_timeout.start(getattr(self, '_designer_timeout_ms', 25000))
+        process.start()
+
+    @Slot()
+    def _designer_preview_timeout(self):
+        process = self._render_process
+        if process is not None and process.state() != QProcess.NotRunning:
+            self._render_timed_out = True
+            process.kill()
+
+    def _designer_preview_cleanup(self, pdf):
+        from pathlib import Path
+        job = getattr(self, "_render_job_path", None)
+        if job:
+            for name in (job, job + ".error"):
+                try:
+                    Path(name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._render_job_path = None
+        raster = Path(str(pdf) + ".pages")
+        # Only the unique preview staging directory and expected worker files
+        # are reached; no recursive removal and no user document paths.
+        if raster.is_dir() and not raster.is_symlink():
+            for child in raster.iterdir():
+                if child.name == "manifest.json" or (child.suffix == ".png" and child.stem.isdigit()):
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+            try:
+                raster.rmdir()
+            except OSError:
+                pass
+        self._render_pngs = None
+
+    def _designer_preview_process_error(self, error):
+        if error == QProcess.FailedToStart and self._render_process is not None:
+            self._designer_preview_finished(-1, QProcess.CrashExit)
+
+    @Slot(int, QProcess.ExitStatus)
+    def _designer_preview_finished(self, exit_code, exit_status):
+        import json
+        from pathlib import Path
+        process = self._render_process
+        if process is None:
+            return
+        self._render_process = None
+        self._render_timeout.stop()
+        process.deleteLater()
+        pdf = getattr(self, "_render_pdf_pfad_pending", None)
+        if not pdf:
+            return
+        if getattr(self, "_render_vorschau_abgebrochen", False):
+            self._render_laeuft = False
+            self._render_pdf_pfad_pending = None
+            self._render_key_aktiv = None
+            self._render_wiederholen = False
+            self._designer_preview_cleanup(pdf)
+            try:
+                Path(pdf).unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self.isVisible():
+                self._vorschau_anstossen()
+            return
+        raster = Path(str(pdf) + ".pages")
+        try:
+            if getattr(self, "_render_timed_out", False):
+                raise ValueError("Vorlagenvorschau hat das Zeitlimit erreicht.")
+            if exit_code != 0 or exit_status != QProcess.NormalExit:
+                error = Path(str(self._render_job_path) + ".error")
+                detail = error.read_text(encoding="utf-8")[:500] if error.is_file() else "Renderer wurde beendet."
+                raise ValueError(detail)
+            manifest = json.loads((raster / "manifest.json").read_text(encoding="utf-8"))
+            count = manifest["pages"]
+            if type(count) is not int or not 1 <= count <= 20:
+                raise ValueError("Ungültige Vorschauseiten.")
+            images = [raster / f"{i:03d}.png" for i in range(count)]
+            if any(not p.is_file() or p.stat().st_size > 8_000_000 for p in images):
+                raise ValueError("Vorschauseite fehlt oder ist zu groß.")
+            self._render_pngs = images
+            if manifest.get("total", count) > count:
+                self.lbl_preview.setText(f"Vorschau: erste {count} von {manifest['total']} Seiten")
+            self._vorschau_geladen(pdf)
+        except Exception as exc:
+            self._vorschau_fehler(exc)
+        finally:
+            # _vorschau_geladen may synchronously start a pending render, so
+            # cleanup must never delete the next job's state.
+            if getattr(self, "_render_pdf_pfad_pending", None) in (None, pdf):
+                self._designer_preview_cleanup(pdf)
+
+    @Slot(str)
     def _vorschau_geladen(self, pfad):
         self._render_laeuft = False
         self._render_pdf_pfad_pending = None
+        stale = (getattr(self, "_render_auswahl_aktiv", None) != getattr(self, "_vorlagen_auswahl", None))
+        if stale or (self._render_wiederholen and getattr(self, '_render_job_path', None)):
+            try:
+                os.unlink(pfad)
+            except OSError:
+                pass
+            if getattr(self, "_render_job_path", None):
+                self._designer_preview_cleanup(pfad)
+            self._render_key_aktiv = None
+            self._render_wiederholen = False
+            QTimer.singleShot(0, self._render_pdf_preview)
+            return
         if not os.path.isfile(pfad) or os.path.getsize(pfad) < 500:
             # Ein unvollstaendiger Worker-Output darf weder als gueltiger
             # Cacheeintrag gelten noch den Vorschau-Fehler verschweigen.
@@ -3186,7 +3249,11 @@ class DesignVorlagenPanel(QWidget):
                 "PDF-Vorschau fehlt oder ist unvollstaendig"))
             return
         try:
-            fehler = self._pdf_doc.load(pfad)
+            if getattr(self, "_render_pngs", None) is not None:
+                self._pdf_doc.load_rasterbilder(self._render_pngs)
+                fehler = None
+            else:
+                fehler = self._pdf_doc.load(pfad)
             # QtPdf.load() meldet Formatfehler ueber einen Rueckgabewert
             # statt einer Exception. Kaputte Dateien nicht als erfolgreich
             # angezeigte Cachetreffer speichern.
@@ -3225,6 +3292,8 @@ class DesignVorlagenPanel(QWidget):
         offen = getattr(self, "_render_pdf_pfad_pending", None)
         self._render_pdf_pfad_pending = None
         if offen:
+            if getattr(self, "_render_job_path", None):
+                self._designer_preview_cleanup(offen)
             try:
                 os.unlink(offen)
             except OSError:
@@ -3346,13 +3415,24 @@ class DesignVorlagenPanel(QWidget):
 
     def _systemvorlage_aktualisieren(self):
         """Mitgelieferte DOCX aktivieren, alte Fassungen gesichert aufheben."""
+        if self._source is not None:
+            return
         if not self._system_bearbeitung:
             return QMessageBox.warning(self, "Berechtigung",
                 "Bitte zuerst den berechtigten Systemvorlagen-Modus im Ribbon aktivieren.")
-        if self.engine_combo.currentData() != "word":
-            QMessageBox.information(self, "Systemvorlage", "Bitte eine Word-Systemvorlage wählen.")
-            return
-        name = self._name()
+        selection = getattr(self, "_vorlagen_auswahl", None)
+        if selection and selection[0] == "reportlab":
+            try:
+                entry = self._reportlab_bibliothek.bibliothek_fuer(selection[1]).hole(selection[1])
+                name = entry["meta"].get("word_counterpart")
+            except (OSError, ValueError):
+                name = None
+        elif selection and selection[0] == "reportlab_builtin":
+            name = selection[1]
+        else:
+            name = self._name()
+        if not name:
+            return QMessageBox.information(self, "Systemvorlage", "Bitte eine mitgelieferte Systemvorlage wählen.")
         try:
             from core.systemvorlage_update import (systemvorlage_status,
                                                      systemvorlage_aktualisieren)
@@ -3373,13 +3453,15 @@ class DesignVorlagenPanel(QWidget):
             f"Vorrangige Typ-Vorlagen: {', '.join(typ_namen) if typ_namen else 'Keine'}\n\n"
             "Die bisherigen Word-Dateien werden vorher in einem datierten "
             "ZIP-Archiv gesichert. Vorhandene externe Dateien bleiben unverändert. "
-            "Die neue Systemversion wird anschließend für zukünftige Dokumente aktiv.\n\n"
+            "Die neue Systemversion wird anschließend für zukünftige Standarddokumente aktiv. "
+            "Individuell bearbeitete ReportLab-Vorlagen und bereits ausgestellte Dokumente bleiben erhalten.\n\n"
             "Jetzt aktualisieren?")
         if QMessageBox.question(self, "Systemvorlage aktualisieren", info,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
             result = systemvorlage_aktualisieren(name)
+            self._vorlagen_liste_aktualisieren()
             self._vorlage_watcher_erneuern()
             self._vorschau_anstossen()
         except Exception as exc:
@@ -3387,7 +3469,7 @@ class DesignVorlagenPanel(QWidget):
                                  f"Aktualisierung fehlgeschlagen:\n{exc}")
             return
         QMessageBox.information(self, "Systemvorlage aktualisiert",
-            "Die mitgelieferte Word-Vorlage ist jetzt aktiv.\n\n"
+            "Die mitgelieferte Vorlage ist jetzt als Standardquelle aktiv.\n\n"
             f"Sicherung: {result['sicherung']}\n"
             "Bereits individuell in Word bearbeitete Einzeldokumente "
             "bleiben unverändert.")
@@ -3591,26 +3673,21 @@ class DesignVorlagenPanel(QWidget):
                          if hasattr(self.app, "get_footer_text") else "")
         # Die ausgewählte benutzerdefinierte ReportLab-Spezifikation wird
         # genauso wie im unabhängigen Designer mit Demodaten gerendert.
-        # Render thread ergänzt den Block erst am fertigen PDF, ebenso wie
-        # beim echten Beleg. Das gilt für Word und ReportLab identisch.
-        tse_demo = bool(self.tse_vorschau.isChecked())
         if self._aktiv_engine(name) == "reportlab":
             bibliothek = getattr(self, "_reportlab_bibliothek", None)
             ident = (auswahl[1] if auswahl and auswahl[0] == "reportlab" else None)
             if ident:
                 return {"engine": "designer", "template_id": ident,
-                        "bibliothek": str(bibliothek.bibliothek_fuer(ident).root),
-                        "tse_demo": tse_demo}
+                        "bibliothek": str(bibliothek.bibliothek_fuer(ident).root)}
             return {"engine": "reportlab", "name": name,
                     "firma": firma, "empfaenger": empf, "items": items,
                     "meta": meta, "footer": global_footer, "design": d,
-                    "titel": titel, "tse_demo": tse_demo}
+                    "titel": titel}
         from documents.layouts import word_template_path
         vorlage_docx = word_template_path(name)
         if not vorlage_docx:
             raise FileNotFoundError(f"Word-Vorlage '{name}' fehlt")
         return {"engine": "word", "vorlage": vorlage_docx, "name": name,
-                "tse_demo": tse_demo,
                 "firma": firma, "empfaenger": empf, "items": items,
                 "meta": meta, "footer": global_footer, "design": d,
                 "titel": titel}
@@ -3629,8 +3706,6 @@ class DesignVorlagenPanel(QWidget):
                 "Keine PDF-Konvertierung verfügbar (Word/LibreOffice "
                 "fehlt oder Word-Verbindung defekt — im Tab 'Dokumente' "
                 "reparierbar).")
-        if auftrag.get("tse_demo"):
-            _tse_testvorschau_einsetzen(pdf)
         return pdf
 
 

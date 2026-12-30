@@ -826,7 +826,10 @@ def _sicht_pdf(data):
         summen.append(("Rundungsausgleich", "rounding"))
     summen.extend((("Bereits bezahlt", "paid"), ("Zahlbetrag", "due")))
     for label, key in summen:
-        story.append(para(f'{label} {data[key]:.2f} {data["currency"]}', strong if key == "due" else normal))
+        display = data[key]
+        if key == "due" and display < 0:
+            label, display = "R\u00fcckzahlung f\u00e4llig", -display
+        story.append(para(f'{label} {display:.2f} {data["currency"]}', strong if key == "due" else normal))
     if data["exemption"] and any(tax[0] == "E" for tax in data["taxes"]):
         story.append(para(data["exemption"]))
     if data["due_date"]:

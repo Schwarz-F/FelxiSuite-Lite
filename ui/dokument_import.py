@@ -116,6 +116,7 @@ class DokumentImportDialog(DokumentEditor):
         self._import_daten["beleg_richtung"] = self.import_richtung.currentData()
         self.cfg = {**self.cfg, "beleg_richtung": self.import_richtung.currentData()}
         richtung = self.import_richtung.currentData()
+        self._rechnung_richtung_geaendert()
         if self.daten and self.daten.get("e_rechnung") and richtung != getattr(self, "_partei_richtung", None):
             partei = self.daten["kaeufer" if richtung == "ausgang" else "aussteller"]
             self.name_combo.setEditText(partei["name"])
@@ -130,6 +131,10 @@ class DokumentImportDialog(DokumentEditor):
         if hasattr(self, "import_datum"):
             record["beleg_richtung"] = self.import_richtung.currentData()
             record["originalbelegnummer"] = self.import_nummer.text().strip()
+            if record["beleg_richtung"]=="eingang":
+                record["erfassung_fremdrechnung"]=True
+                record["originalbelegdatum"]=self.import_datum.text()
+                record["original_faellig"]=self.import_faellig.text()
             if self.import_datum.text():
                 record["datum"] = self.import_datum.text()
             if self.import_faellig.text():

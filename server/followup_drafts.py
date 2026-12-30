@@ -7,20 +7,21 @@ from fastapi.responses import JSONResponse,Response
 from hashlib import sha256
 from pydantic import BaseModel,ConfigDict,Field
 import json
-from server.followup_details import normalize_details
+from server.followup_details import normalize_details,invoice_amounts
 from psycopg.types.json import Jsonb
 from server.auth import AuthContext,require_context
 from server.resources import _authorize,_scope,_etag,lock_scope
 from server.orders import _event
+from server.document_issuer import capture,preserve
 
 router=APIRouter(prefix="/api/v1",tags=["follow-up drafts"])
-KINDS=("Bestellbestätigung","Lieferschein","Leistungsnachweis")
-KIND_CODES=dict(zip(KINDS,("confirmation","delivery","service")))
+KINDS=("Bestellbestätigung","Lieferschein","Leistungsnachweis","Rechnung")
+KIND_CODES=dict(zip(KINDS,("confirmation","delivery","service","invoice")))
 
 
 class FollowupCommand(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
-    kind:Literal["Bestellbestätigung","Lieferschein","Leistungsnachweis"]
+    kind:Literal["Bestellbestätigung","Lieferschein","Leistungsnachweis","Rechnung"]
     details:dict=Field(default_factory=dict)
 
 
@@ -60,6 +61,7 @@ def _groups(data):
     result={KINDS[0]:list(range(1,len(lines)+1))}
     unknown=sum(line.get("art") not in ("Ware","Dienstleistung") for line in lines)
     if not unknown:
+        result[KINDS[3]]=list(range(1,len(lines)+1))
         for kind,art in ((KINDS[1],"Ware"),(KINDS[2],"Dienstleistung")):
             indices=[i for i,line in enumerate(lines,1) if line["art"]==art]
             if indices:result[kind]=indices
@@ -74,13 +76,17 @@ def _snapshot(parent,kind,revision):
     snapshot.update(status="followup_draft",kind=kind,parent_id=str(parent["id"]),parent_revision=revision,
                     parent_number=parent["number"],line_indices=indices,
                     lines=[deepcopy(data["lines"][i-1]) for i in indices],external_issuance=False,stock_effect=False,
-                    note="",totals=deepcopy(data["totals"]) if kind==KINDS[0] else None)
+                    note="",totals=deepcopy(data["totals"]) if kind in (KINDS[0],KINDS[3]) else None)
     return snapshot
 
 
 def _dto(row):
-    return {"id":str(row["id"]),"revision":row.get("revision") or 1,
-            "data":{**row["snapshot"],"details":row.get("details") if row.get("details") is not None else row.get("initial_details",{})}}
+    details=row.get("details") if row.get("details") is not None else row.get("initial_details",{})
+    data={**row["snapshot"],"details":details}
+    if data["kind"]=="Rechnung":
+        try:data=invoice_amounts(data,details)
+        except (ValueError,TypeError,KeyError,ArithmeticError):raise HTTPException(409,"Invalid frozen invoice amounts") from None
+    return {"id":str(row["id"]),"revision":row.get("revision") or 1,"data":data}
 
 
 def _get_frozen(conn,ctx,ident):
@@ -90,7 +96,7 @@ def _get_frozen(conn,ctx,ident):
                     WHERE f.tenant_id=%s AND f.company_id=%s AND f.id=%s""",(*_scope(ctx),ident)).fetchone()
     if not row:raise HTTPException(404,"Follow-up unavailable")
     parent=_parent(conn,ctx,row["parent_id"],row["parent_revision"])
-    if row["snapshot"]!=_snapshot(parent,row["kind"],row["parent_revision"]):
+    if row["snapshot"]!=preserve(row["snapshot"],_snapshot(parent,row["kind"],row["parent_revision"])):
         raise HTTPException(409,"Invalid frozen follow-up snapshot")
     try:
         for details in (row["initial_details"],row["details"]):
@@ -146,13 +152,14 @@ def create_followup(ident:UUID,payload:FollowupCommand,request:Request,if_match:
             if (prior["parent_id"]!=ident or prior["parent_revision"]!=revision or prior["kind"]!=payload.kind
                 or str(prior["actor_id"])!=ctx.user_id or prior["initial_details"]!=details):
                 raise HTTPException(409,"Operation already used for a different follow-up")
-            if prior["snapshot"]!=_snapshot(parent,payload.kind,revision):raise HTTPException(409,"Invalid frozen follow-up snapshot")
+            if prior["snapshot"]!=preserve(prior["snapshot"],_snapshot(parent,payload.kind,revision)):raise HTTPException(409,"Invalid frozen follow-up snapshot")
             return JSONResponse(_dto(prior),status_code=201,headers={"Cache-Control":"no-store"})
         groups,unknown=_groups(parent["snapshot"])
         if payload.kind not in groups:raise HTTPException(409,"Explicit compatible position kinds required")
         if any(r["kind"]==payload.kind for r in _existing(conn,ctx,ident)):
             raise HTTPException(409,"Follow-up draft already exists")
         snapshot=_snapshot(parent,payload.kind,revision)
+        snapshot["issuer"]=capture(conn,ctx)
         child=uuid5(NAMESPACE_URL,f"sortware:followup:{ctx.tenant_id}:{ctx.company_id}:{ident}:{payload.kind}")
         if conn.execute("SELECT 1 FROM order_drafts WHERE tenant_id=%s AND company_id=%s AND id=%s",(*_scope(ctx),child)).fetchone():
             raise HTTPException(409,"Legacy order identity conflicts with follow-up")
@@ -222,7 +229,7 @@ def edit_followup(ident:UUID,payload:EditCommand,request:Request,if_match:str|No
             responses={200:{"content":{"application/pdf":{}}}})
 def preview(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:AuthContext=Depends(require_context)):
     from server.draft_preview import render_draft_preview,PreviewUnavailable
-    from server.company_profiles import CompanyData
+    from server.company_profiles import document_company_data
     revision=_etag(if_match)
     resolved=None
     central=request.app.state.db.config.document_design_pilot
@@ -233,7 +240,7 @@ def preview(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:AuthCo
         record=_dto(_get_frozen(conn,ctx,ident));data=record["data"]
         if revision!=record["revision"]:raise HTTPException(412,"Follow-up revision mismatch")
         try:
-            company=CompanyData.model_validate(data["company_profile_snapshot"]).model_dump()
+            company=document_company_data(data["company_profile_snapshot"])
             cr=data["company_profile_revision"]
             if not company["adresse_zeilen"] or type(cr) is not int or cr<1:raise ValueError
         except (ValueError,TypeError,KeyError):raise HTTPException(409,"Invalid company snapshot") from None
@@ -253,7 +260,7 @@ def preview(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:AuthCo
             if central:render_headers={"X-Preview-Render":"standard", "X-Design-Binding-Revision":"0"}
     except (PreviewUnavailable,ValueError,TypeError,KeyError,ArithmeticError):raise HTTPException(422,"Complete follow-up draft preview cannot be rendered") from None
     except ImportError:raise HTTPException(503,"Preview renderer unavailable") from None
-    if central:
+    if central or data["kind"]=="Rechnung":
         # Rendering happens outside the DB transaction. Recheck the live grant,
         # draft revision and selected binding before releasing the bytes.
         from server.document_designs import _binding_rows
@@ -263,9 +270,10 @@ def preview(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:AuthCo
             _require_unallocated(conn,ctx,ident)
             if _get_frozen(conn,ctx,ident)["revision"]!=revision:
                 raise HTTPException(412,"Follow-up revision changed while rendering")
-            binding=_binding_rows(conn,ctx).get(KIND_CODES[data["kind"]])
-            if (binding["revision"] if binding else 0)!=resolved["binding"]["revision"]:
-                raise HTTPException(412,"Design binding changed while rendering")
+            if central:
+                binding=_binding_rows(conn,ctx).get(KIND_CODES[data["kind"]])
+                if (binding["revision"] if binding else 0)!=resolved["binding"]["revision"]:
+                    raise HTTPException(412,"Design binding changed while rendering")
     return Response(pdf,media_type="application/pdf",headers={
         "Cache-Control":"no-store","ETag":f'"{revision}"',"X-Draft-Id":str(ident),"X-Company-Profile-Revision":str(cr),
         "X-Content-SHA256":sha256(pdf).hexdigest(),"X-Tenant-Id":ctx.tenant_id,"X-Company-Id":ctx.company_id,

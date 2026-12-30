@@ -57,16 +57,47 @@ def sichtbare_bereiche_in_tabs(tabs: list[dict], cfg: dict, typ_name: str = "",
     return result
 
 
+# Erst die nach dieser Korrektur im Designer gespeicherte Zuordnung ist
+# eindeutig eine bewusste Benutzerwahl. Alte Standardregistries konnten
+# "Weitere Angaben" durch den bisherigen Fallback automatisch speichern.
+RECHNUNGSANGABEN_POSITION_V2 = "formular_rechnungsangaben_position_v2"
+
+
 def rechnungsangaben_in_tabs(tabs, cfg, typ_name):
-    """Rechnungsformulare ohne gespeicherte Blockauswahl kompatibel ergänzen."""
-    if typ_name != "Rechnung" or not cfg.get("formular_rechnungsangaben_aktiv", True):
+    """Einheitliche Rechnungs-Standardansicht auch bei alten Datenprofilen.
+
+    Die aktuelle Ansicht ergänzt den Block direkt hinter der Dokumentgruppe
+    in Allgemein. Die frühere automatische Platzierung in Weitere Angaben
+    wird korrigiert, ohne andere Registerkarten oder Felder zu verändern.
+    Explizit deaktivierte Blöcke und benutzerdefinierte Registerkarten sowie
+    nach der Korrektur gespeicherte Benutzerwünsche bleiben erhalten.
+    Die Eingabe-Registry wird nicht verändert oder automatisch geschrieben.
+    """
+    if typ_name != "Rechnung":
         return tabs
-    if any("rechnungsangaben" in tab["bereiche"] for tab in tabs):
+    block = "rechnungsangaben"
+    cfg = cfg or {}
+    zugeordnet = next((tab for tab in tabs if block in tab.get("bereiche", [])), None)
+    if not cfg.get("formular_rechnungsangaben_aktiv", True):
+        # Auch eine widersprüchliche alte Registry darf die ausdrückliche
+        # Deaktivierung nicht durch die Liste wieder rückgängig machen.
+        if zugeordnet is None:
+            return tabs
+        result = deepcopy(tabs)
+        for tab in result:
+            tab["bereiche"] = [key for key in tab["bereiche"] if key != block]
+        return result
+    if zugeordnet is not None and (zugeordnet.get("titel") != "Weitere Angaben"
+            or cfg.get(RECHNUNGSANGABEN_POSITION_V2) is True):
         return tabs
     result = deepcopy(tabs)
-    tab = next((t for t in result if t["titel"] == "Weitere Angaben"), None)
-    if tab is None:
-        result.append({"titel": "Weitere Angaben", "bereiche": ["rechnungsangaben"]})
-    else:
-        tab["bereiche"].append("rechnungsangaben")
+    for tab in result:
+        tab["bereiche"] = [key for key in tab.get("bereiche", []) if key != block]
+    allgemein = next((tab for tab in result if tab.get("titel") == "Allgemein"), None)
+    if allgemein is None:
+        allgemein = {"titel": "Allgemein", "bereiche": ["kopf"]}
+        result.insert(0, allgemein)
+    bereiche = allgemein["bereiche"]
+    position = bereiche.index("kopf") + 1 if "kopf" in bereiche else 0
+    bereiche.insert(position, block)
     return result

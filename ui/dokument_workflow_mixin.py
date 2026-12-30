@@ -8,6 +8,56 @@ from core.storage import save_belege, next_lieferscheinnr
 from core.auftragstypen import wiederkehrend as _art_wiederkehrend
 
 
+def anzahlungsquittungen_aus_entwurf(app, rec, records):
+    from core.beleg_regeln import anzahlungsquittungen_fuer
+    from integrations.reportlab_designer.vendor.issuer import session_issuer
+    session = getattr(app,"session",None)
+    if any(r.get("quittung_anlegen") for r in rec.get("anzahlungen") or []):
+        if session is not None and not (session.darf("akt_auftraege_neu") and session.darf("akt_auftraege_status")):
+            raise ValueError("Zum Anlegen der Anzahlungsquittungen fehlen die Rechte.")
+    return anzahlungsquittungen_fuer(rec,records,app._make_belegnr,session_issuer(session))
+
+
+def rueckzahlung_abfragen(parent, app, rec, records):
+    from core.beleg_regeln import rueckzahlungsbetrag, rueckzahlungsbeleg
+    from core.beleg_hierarchie import gleiche_firma, firmenindex
+    from core.normalized_store import _digest
+    from application.beleg_batch_nummern import freie_stapelnummer
+    from types import SimpleNamespace
+    amount = rueckzahlungsbetrag(rec)
+    if amount <= 0:
+        return None
+    session = getattr(app, "session", None)
+    from core.storage import data_dir, load_last_profile_name
+    scope = (data_dir(), load_last_profile_name())
+    def erlaubt():
+        return (getattr(app, "session", None) is session
+                and (data_dir(), load_last_profile_name()) == scope
+                and not getattr(app, "_gesperrt", False)
+                and not getattr(app, "_logged_out", False)
+                and (session is None or (session.darf("akt_auftraege_neu")
+                                        and session.darf("akt_auftraege_status"))))
+    if not erlaubt():
+        return None
+    index = firmenindex()
+    if any(r.get("rueckzahlung_fuer_id") == rec["id"] and gleiche_firma(rec, r, index)
+           for r in records):
+        return None
+    baseline = _digest(app.belege_records)
+    answer = QMessageBox.question(parent, "Rückzahlung fällig",
+            f"Zu Rechnung {rec['rechnungsnummer']} sind {amount:.2f} EUR zurückzuzahlen.\n\n"
+            "Jetzt einen verknüpften internen Eingangsbeleg (Rückzahlung) anlegen? "
+            "Es wird kein Geld ausgezahlt.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    if not erlaubt() or _digest(app.belege_records) != baseline:
+        raise ValueError("Anmeldung oder Belegbestand geändert. Bitte erneut prüfen.")
+    if answer != QMessageBox.Yes:
+        return None
+    nummer = freie_stapelnummer(SimpleNamespace(eintraege=lambda: [*records, rec]),
+                                app._make_belegnr("Rechnung"))
+    return rueckzahlungsbeleg(rec, nummer)
+
+
 class DokumentWorkflowMixin:
 
     def _speichern_geschuetzt(self):
@@ -42,12 +92,16 @@ class DokumentWorkflowMixin:
 
 
     def _speichern(self):
+        if (self.rec or {}).get("rueckzahlung_fuer_id"):
+            return QMessageBox.warning(self, "Rückzahlung", "Interne Rückzahlungsbelege bitte in der Zahlungsverwaltung bearbeiten.")
         if getattr(self, "_vertragsmodus", False):
             if self._reisevertragsmodus:
                 return self._reisevertrag_oeffnen()
             if self._vertragsentwurf_speichern():
                 return self.accept()
             return
+        if getattr(self, "_anzahlungen", []) and not self._anzahlungen_passend():
+            return QMessageBox.warning(self, "Anzahlungen", "Bitte zuerst die Anzahlungen in der Ausgangsrechnung entfernen.")
         vertragsfolge = getattr(self, "_vertrags_folge", None)
         from ui.positions_dates import invalid_rows
         invalid = invalid_rows(self)
@@ -101,21 +155,37 @@ class DokumentWorkflowMixin:
             # solange ein Text (Bemerkung/Freitext) vorhanden ist.
             inhalt_zusatz = any(v not in ("", None, False, 0, 0.0) for v in
                                 self._formular_werte().values())
-            if not self.t_bemerkung.toPlainText().strip() and not inhalt_zusatz:
+            # A settlement-only invoice is not empty. Validate positive
+            # recorded deposits rather than bypassing all empty-document guards.
+            zahlungsinhalt = False
+            if getattr(self, "_anzahlungen", []) and self._anzahlungen_editierbar():
+                from core.beleg_regeln import anzahlungen_pruefen
+                try:
+                    _, bezahlt = anzahlungen_pruefen(self._anzahlungen, self._anzahlungen_brutto())
+                    zahlungsinhalt = bezahlt > 0
+                except ValueError as exc:
+                    return QMessageBox.warning(self, "Anzahlungen", str(exc))
+            if not self.t_bemerkung.toPlainText().strip() and not inhalt_zusatz and not zahlungsinhalt:
                 return QMessageBox.information(
                     self, "Positionen",
                     "Bitte mindestens eine Position hinzufügen ODER einen "
                     "Text (Bemerkung/Freitext) eingeben – sonst ist das "
                     "Dokument leer.")
-        zahlung = self._zahlung()
-        from core.paypal_zahlung import validierungsfehler
-        paypal_fehler=validierungsfehler(zahlung)
-        if paypal_fehler:return QMessageBox.warning(self,"PayPal",paypal_fehler)
+        if getattr(self,"_rechnung_ist_eingang",lambda:False)() and not getattr(self,"_import_modus",False):
+            for label,field in (("Original-Rechnungsdatum",self.rechnung_originaldatum),("Eingangsdatum",self.rechnung_eingangsdatum),("Fällig am",self.rechnung_faelligdatum)):
+                if any(c.isdigit() for c in field.auswahl.text()) and not field.text():
+                    return QMessageBox.warning(self,"Eingangsrechnung",f"Bitte ein gültiges Datum für {label} eingeben.")
         ist_kreditor = (self.typ == "Rechnung" and
                         ((getattr(self, "_import_modus", False) and
                           self.import_richtung.currentData() == "eingang") or
                          (not getattr(self, "_import_modus", False) and
                           self.rechnung_richtung.currentData() == "eingang")))
+        # Incoming invoice captures do not inherit our own card/PayPal/bank
+        # payment request. Historical payment metadata is retained on edits.
+        zahlung = (self.rec or {}).get("zahlung") if ist_kreditor else self._zahlung()
+        from core.paypal_zahlung import validierungsfehler
+        paypal_fehler=validierungsfehler(zahlung) if not ist_kreditor else ""
+        if paypal_fehler:return QMessageBox.warning(self,"PayPal",paypal_fehler)
         if (zahlung is not None and self.cfg.get("zahlung") == "pflicht"
                 and not ist_kreditor and not zahlung["methoden"]):
             return QMessageBox.information(
@@ -191,22 +261,22 @@ class DokumentWorkflowMixin:
                 return QMessageBox.warning(self, "Änderungsdokument", "Bitte in Dokumente & Vorlagen einen aktiven Änderungsdokumenttyp mit Vorlage wählen.")
 
         nummer = self.e_nummer.text().strip()
+        from core.entwurfsablage import ist_entwurf as ist_belegentwurf, entwurfsnummer, finale_entwurfsnummer
         eigener_entwurf_fertig = bool(
-            entwurf_bearbeiten and not ist_entwurf and self.typ != "Reiseplanung"
+            self.rec and ist_belegentwurf(self.rec) and not ist_entwurf
             and self.cfg.get("status_neu", "ausgestellt") != "entwurf")
-        if eigener_entwurf_fertig and nummer.endswith("-ENTWURF"):
-            basisnummer = nummer.removesuffix("-ENTWURF")
-            if not basisnummer or any(
-                    x.get("id") != original.get("id") and x.get("rechnungsnummer") == basisnummer
-                    for x in self.app.belege_records):
-                return QMessageBox.warning(self, "Belegnummer",
-                                           "Bitte eine freie Belegnummer für die Ausgabe eingeben.")
-            nummer = basisnummer
-        if ist_entwurf and not nummer.endswith("-ENTWURF"):
-            nummer += "-ENTWURF"
+        if eigener_entwurf_fertig:
+            try:
+                nummer = finale_entwurfsnummer(nummer, self.app.belege_records, self.rec)
+            except ValueError as exc:
+                return QMessageBox.warning(self, "Belegnummer", str(exc))
+        if ist_entwurf:
+            nummer = entwurfsnummer(nummer)
         try:
             rec = self._build_record(self.typ, nummer, zahlung)
         except ValueError as exc:
+            if getattr(self, "_anzahlungen", []):
+                return QMessageBox.warning(self, "Anzahlungen", str(exc))
             if not (vertragsfolge or (original or {}).get("vertragsbezug")):
                 raise
             return QMessageBox.warning(self, "Vertragsbezug", str(exc))
@@ -215,7 +285,8 @@ class DokumentWorkflowMixin:
             rec = {**original, **rec}
             for key in ("id", "rechnungsnummer", "datum", "uhrzeit", "faellig", "bezahlter_betrag", "mahnungen", "mahnstufe", "beleg_richtung", "buchungsart"):
                 if (key in original and not (eigener_entwurf_fertig and key == "rechnungsnummer")
-                        and not (entwurf_bearbeiten and key == "faellig")):
+                        and not (entwurf_bearbeiten and key == "faellig")
+                        and not (key == "bezahlter_betrag" and getattr(self, "_anzahlungen_editierbar", lambda: False)())):
                     rec[key] = deepcopy(original[key])
             if eigener_entwurf_fertig:
                 rec.pop("entwurf", None)
@@ -273,43 +344,79 @@ class DokumentWorkflowMixin:
                                         'muss vom Rechnungssteller angefordert werden.\n\n'
                                         + aenderung.get('bemerkung', ''))
                 aenderung['footer_notes'] = aenderung['bemerkung']
-        # Erst nach allen Validierungen signieren, dann gemeinsam speichern.
-        # Keine zertifizierte TSE; die Daten werden als Simulation markiert.
-        from core.tse_dokumente import signiere_dokument
-        try:
-            signiere_dokument(rec)
-            if aenderung is not None:
-                signiere_dokument(aenderung)
-        except Exception as exc:
-            return QMessageBox.warning(
-                self, "TSE-Simulation nicht bereit",
-                f"Die simulierte Signierung ist fehlgeschlagen: {exc}\n"
-                "Das Dokument wurde nicht gespeichert. "
-                "Bitte Einstellungen → TSE prüfen.")
+        # A fresh or genuinely finalized draft may create a linked liability.
+        # Both records are saved together, never on a draft or by a payout.
+        rueckzahlung = None
+        anzahlungsquittungen = []
+        if original and not entwurf_bearbeiten:
+            from core.beleg_regeln import rueckzahlungsbetrag
+            from core.beleg_hierarchie import gleiche_firma, firmenindex
+            if (rueckzahlungsbetrag(original) != rueckzahlungsbetrag(rec)
+                    and any(r.get("rueckzahlung_fuer_id") == original.get("id")
+                            and gleiche_firma(original, r, firmenindex())
+                            for r in self.app.belege_records)):
+                return QMessageBox.warning(self, "Rückzahlung",
+                    "Zu dieser Rechnung existiert bereits ein Rückzahlungsbeleg. "
+                    "Bitte den bestehenden Rückzahlungsfall vor einer Betragsänderung klären.")
+        if not ist_entwurf and (not original or eigener_entwurf_fertig):
+            rueckzahlung = rueckzahlung_abfragen(self, self.app, rec, self.app.belege_records)
+            try:
+                anzahlungsquittungen = anzahlungsquittungen_aus_entwurf(
+                    self.app, rec, [*self.app.belege_records, *([rueckzahlung] if rueckzahlung else [])])
+            except ValueError as exc:
+                return QMessageBox.warning(self, "Anzahlungsquittung", str(exc))
         # Original, Ersatz und Änderungsnachweis gemeinsam buchen.
         from core.storage import transaction
-        vorherige_liste = list(self.app.belege_records)
-        try:
-            with transaction():
-                if mit_storno:
-                    if not self.app._create_storno_record(self.rec, export_dialog=False):
-                        return
-                elif self.rec and self.rec in self.app.belege_records:
-                    self.app.belege_records.remove(self.rec)
-                    if self.cfg.get("lagerabzug") and not entwurf_bearbeiten and not ist_eingang(original):
-                        self.app._return_stock(original.get("items", []))
-                self.app.belege_records.append(rec)
-                if aenderung is not None:
-                    self.app.belege_records.append(aenderung)
-                save_belege(self.app.belege_records)
-                if self.cfg.get("lagerabzug") and not ist_entwurf and not ist_eingang(rec):
-                    self.app._deduct_stock(rec["items"])
-        except BaseException:
-            self.app.belege_records[:] = vorherige_liste
-            if self.rec is not None and original is not None:
-                self.rec.clear()
-                self.rec.update(original)
-            raise
+        if eigener_entwurf_fertig and self.rec and rec['rechnungsnummer'] != original['rechnungsnummer']:
+            from application.beleg_batch_service import BelegBatch
+            from application.auftrags_finalisierung_service import nummernbezuege_nachziehen
+            from core.beleg_hierarchie import gleiche_firma, firmenindex
+            index = firmenindex()
+            if sum(r.get('rechnungsnummer') == original['rechnungsnummer'] and gleiche_firma(self.rec, r, index)
+                   for r in self.app.belege_records) != 1:
+                return QMessageBox.warning(self, "Belegnummer", "Die bisherige Nummer ist nicht eindeutig.")
+            if any(original.get(k) for k in ('tse', 'tse_signatur', 'signed_at')):
+                return QMessageBox.warning(self, "Belegnummer", "Ein signierter Beleg darf nicht umnummeriert werden.")
+            batch = BelegBatch(self.app.belege_records)
+            staged = batch.bearbeiten(self.rec)
+            # The rebuilt record has explicitly removed the Entwurf flag.
+            # Updating via dict.update alone would retain stale keys.
+            staged.clear()
+            staged.update(rec)
+            nummernbezuege_nachziehen(batch, self.rec, {original['rechnungsnummer']: rec['rechnungsnummer']}, index=index)
+            stock = (lambda: self.app._deduct_stock(rec['items'])) if self.cfg.get('lagerabzug') and not ist_eingang(rec) else None
+            if rueckzahlung is not None:
+                batch.hinzufuegen(rueckzahlung)
+            for q in anzahlungsquittungen:
+                batch.hinzufuegen(q)
+            batch.commit(vor_commit=stock)
+            rec = self.rec
+        else:
+            vorherige_liste = list(self.app.belege_records)
+            try:
+                with transaction():
+                    if mit_storno:
+                        if not self.app._create_storno_record(self.rec, export_dialog=False):
+                            return
+                    elif self.rec and self.rec in self.app.belege_records:
+                        self.app.belege_records.remove(self.rec)
+                        if self.cfg.get("lagerabzug") and not entwurf_bearbeiten and not ist_eingang(original):
+                            self.app._return_stock(original.get("items", []))
+                    self.app.belege_records.append(rec)
+                    if rueckzahlung is not None:
+                        self.app.belege_records.append(rueckzahlung)
+                    self.app.belege_records.extend(anzahlungsquittungen)
+                    if aenderung is not None:
+                        self.app.belege_records.append(aenderung)
+                    save_belege(self.app.belege_records)
+                    if self.cfg.get("lagerabzug") and not ist_entwurf and not ist_eingang(rec):
+                        self.app._deduct_stock(rec["items"])
+            except BaseException:
+                self.app.belege_records[:] = vorherige_liste
+                if self.rec is not None and original is not None:
+                    self.rec.clear()
+                    self.rec.update(original)
+                raise
         self.app.bestellung_log(
             self.bestellnr,
             f"{self.typ} {nummer} "
@@ -371,8 +478,32 @@ class DokumentWorkflowMixin:
             "erstellt\nNein -> Auftrag wird als ENTWURF gespeichert",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes) == QMessageBox.Yes
-        if not vollstaendig and not nummer.endswith("-ENTWURF"):
-            nummer += "-ENTWURF"
+        from core.entwurfsablage import ist_entwurf, entwurfsnummer, finale_entwurfsnummer
+        vorhandener_entwurf = bool(self.rec and ist_entwurf(self.rec))
+        abschliessen = vollstaendig and vorhandener_entwurf
+        alte_nr = self.rec.get('rechnungsnummer') if vorhandener_entwurf else None
+        uebernehmen = True
+        if abschliessen:
+            from core.beleg_hierarchie import auftragskinder
+            try:
+                nummer = finale_entwurfsnummer(nummer, self.app.belege_records, self.rec)
+            except ValueError as exc:
+                return QMessageBox.warning(self, "Belegnummer", str(exc))
+            if alte_nr != nummer and QMessageBox.question(
+                    self, "Dokumentnummer ändern",
+                    f"Die Dokumentnummer ändert sich von {alte_nr} zu {nummer}. Unter der neuen Nummer speichern?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            alte_docs = [r for r in auftragskinder(self.rec, self.app.belege_records) if ist_entwurf(r)]
+            ueb = getattr(self.app, 'uebersicht_tab', None)
+            if alte_docs and ueb is not None and hasattr(ueb, '_entwurfsdokumente_fragen'):
+                uebernehmen = ueb._entwurfsdokumente_fragen(alte_nr, alte_docs)
+                if uebernehmen is None:
+                    return
+        elif not vollstaendig:
+            # Keep the draft's identity and assigned provisional number when
+            # saving it again, including collision suffixes.
+            nummer = alte_nr if vorhandener_entwurf else entwurfsnummer(nummer)
             self.e_nummer.setText(nummer)
         self.bestellnr = nummer
 
@@ -384,7 +515,7 @@ class DokumentWorkflowMixin:
             return QMessageBox.warning(self, "Anlagen speichern", str(exc))
         from application.beleg_batch_service import BelegBatch
         batch = BelegBatch(self.app.belege_records)
-        if self.rec and self.rec in self.app.belege_records:
+        if self.rec and self.rec in self.app.belege_records and not vorhandener_entwurf:
             batch.entfernen(self.rec)
 
         try:
@@ -419,7 +550,28 @@ class DokumentWorkflowMixin:
                     + ("erstellt (vollständig)" if vollstaendig
                        else "als Entwurf erstellt"),
         })
-        batch.hinzufuegen(best)
+        if abschliessen:
+            from application.auftrags_finalisierung_service import finalisiere_entwurf
+            from core.workflow import auto_dokumente
+            from core.storage import next_gutscheinnr
+            try:
+                finalisiere_entwurf(batch, self.rec, nummer,
+                    unterdokumente_uebernehmen=uebernehmen,
+                    automatische_typen=auto_dokumente(best['auftragsart']),
+                    konfiguration=self.cfg_fuer, nummer_erzeugen=self.app._make_belegnr,
+                    lieferschein_nummer=next_lieferscheinnr, gutschein_nummer=next_gutscheinnr,
+                    aktualisierte_daten=best,
+                    rueckzahlung_bestaetigen=lambda rec, stand: rueckzahlung_abfragen(self, self.app, rec, stand),
+                    anzahlungsquittungen_anlegen=lambda rec, stand: anzahlungsquittungen_aus_entwurf(self.app, rec, stand))
+            except ValueError as exc:
+                return QMessageBox.warning(self, "Auftrag nicht fertiggestellt", str(exc))
+            best = batch.bearbeiten(self.rec)
+        elif vorhandener_entwurf:
+            # Same draft, not a new order. Preserve existing links and ID.
+            batch.bearbeiten(self.rec).update(best, id=self.rec['id'])
+            best = batch.bearbeiten(self.rec)
+        else:
+            batch.hinzufuegen(best)
 
         # Eine eventuell bestehende Angebotsverknüpfung wird erst beim
         # erfolgreichen Commit sichtbar, nicht schon während der Signierung.
@@ -432,16 +584,14 @@ class DokumentWorkflowMixin:
         erzeugt = []
         if vollstaendig:
             from core.workflow import auto_dokumente as _wf_auto
-            from core.tse_dokumente import signiere_dokument
-            try:
-                signiere_dokument(best)
-            except Exception as exc:
-                return QMessageBox.warning(
-                    self, "TSE-Simulation nicht bereit",
-                    f"Auftrag konnte nicht signiert werden: {exc}")
+            from application.beleg_batch_nummern import freie_stapelnummer
+            from core.beleg_hierarchie import auftragskinder
             for auto_typ in _wf_auto(best.get("auftragsart", "Bestellung")):
+                if abschliessen and any(r.get('typ') == auto_typ and r.get('status') != 'storniert'
+                                       for r in auftragskinder(best, batch.eintraege())):
+                    continue
                 doc = self._build_record(
-                    auto_typ, self.app._make_belegnr(auto_typ), None,
+                    auto_typ, freie_stapelnummer(batch, self.app._make_belegnr(auto_typ)), None,
                     status_override="ausgestellt")
                 doc["bestellnr"] = nummer
                 if auto_typ == "Rechnung" and doc["beleg_richtung"] == "ausgang":
@@ -449,12 +599,6 @@ class DokumentWorkflowMixin:
                                kaeuferreferenz_automatisch=True)
                 if not self.cfg_fuer(auto_typ).get("zaehlt_betrag", True):
                     doc["gesamtbetrag"] = 0.0
-                try:
-                    signiere_dokument(doc)
-                except Exception as exc:
-                    return QMessageBox.warning(
-                        self, "TSE-Simulation nicht bereit",
-                        f"{auto_typ} konnte nicht signiert werden: {exc}")
                 batch.hinzufuegen(doc)
                 batch.verlauf(nummer, f"{auto_typ} {doc['rechnungsnummer']} "
                                     "automatisch erstellt", bezug=best)
@@ -470,7 +614,7 @@ class DokumentWorkflowMixin:
                         else "Automatisch (nach Positionen)")
             for aushang in vorbereiten_aushang_dokumente(
                     best, art_wahl, batch.eintraege(),
-                    lambda typ: (next_lieferscheinnr() if typ == "Lieferschein"
+                    lambda typ: freie_stapelnummer(batch, next_lieferscheinnr() if typ == "Lieferschein"
                                  else self.app._make_belegnr(typ))):
                 batch.hinzufuegen(aushang)
                 batch.verlauf(nummer,
@@ -481,6 +625,8 @@ class DokumentWorkflowMixin:
         # werden einmalig als EIN Geschäftsfall gespeichert. Bei SQL-Fehlern
         # bleibt die UI-Liste komplett unverändert.
         batch.commit()
+        if vorhandener_entwurf:
+            best = self.rec
         if not vollstaendig:
             self.created_record = best
             self.app.refresh_belege_view()

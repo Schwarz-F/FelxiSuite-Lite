@@ -122,6 +122,8 @@ def _engine(rec):
     try:
         from core.doktypen import pdf_engine_fuer, doktyp
         rec = rec or {}
+        from core.beleg_regeln import ist_eingang
+        if rec.get("typ") in ("Rechnung","Eingangsrechnung") and ist_eingang(rec):return "reportlab"
         from core.dokument_ausgabe_regeln import word_vorlage
         if rec.get('typ') == 'Bestellung' and rec.get('auftragsart'):
             from core.auftragstypen import auftragsart_cfg
@@ -311,9 +313,6 @@ class PdfService:
                 raise RuntimeError(
                     f"PDF-Erstellung fehlgeschlagen: {exc}") from exc
             self._letztes_docx = None
-            if raw_original is not None and rec.get("tse") and not rec.get("kasse"):
-                from services.tse_ausgabe import pdf_tse_hinzufuegen
-                pdf_tse_hinzufuegen(rec, path)
             self._anlagen_an_pdf(rec, path)
             return
         from documents.dispatcher import docx_fuer
@@ -367,9 +366,6 @@ class PdfService:
             brief_pdf_anpassen(path, rec, firma=rec.get('firma_snapshot')
                 or (self.app.get_company_data() if hasattr(self.app, 'get_company_data') else {}))
             self._letztes_docx = docx      # Quelle für 'In Word öffnen'
-            if rec.get('tse') and not rec.get('kasse'):
-                from services.tse_ausgabe import pdf_tse_hinzufuegen
-                pdf_tse_hinzufuegen(rec, path)
             self._anlagen_an_pdf(rec, path)
             return
         raise RuntimeError(konverter_hinweis() + "\n\nDOCX-Datei: " + docx)

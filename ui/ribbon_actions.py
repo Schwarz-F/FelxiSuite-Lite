@@ -301,10 +301,16 @@ class RibbonActionsMixin:
             kontext = ueb._bestellung_kontext
             belege = self.belege_records
 
+            def _zahlungsziele():
+                from core.beleg_regeln import zahlungsziele
+                targets, unklar = zahlungsziele(effektive(self._get_selected_belege(quiet=True)),
+                                                 self.belege_records)
+                return () if unklar else targets
+
             def _offen_vorhanden():
                 """Bezahlt/Teilzahlung: mind. eine effektive Rechnung
                 mit offENEM Restbetrag."""
-                for r in effektive(self._get_selected_belege(quiet=True)):
+                for r in _zahlungsziele():
                     if r.get("status") not in ("storniert", "entwurf") \
                             and r.get("gesamtbetrag", 0) \
                             - r.get("bezahlter_betrag", 0) > 0.005:
@@ -314,7 +320,7 @@ class RibbonActionsMixin:
             def _nicht_offen_vorhanden():
                 """'Offen setzen' nur zeigen, wenn etwas zu öffnen ist
                 (Restbetrag > 0 oder Status nicht ausstehend)."""
-                for r in effektive(self._get_selected_belege(quiet=True)):
+                for r in _zahlungsziele():
                     if r.get("status") != "storniert" and (
                             r.get("status") not in ("ausstehend", "zu bezahlen")
                             or r.get("bezahlter_betrag", 0) > 0):

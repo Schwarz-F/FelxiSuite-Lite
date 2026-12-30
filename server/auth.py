@@ -49,8 +49,8 @@ def capabilities(role):
     return {
         "owner": frozenset({"*", "resource.read", "resource.write", "order_draft.read", "order_draft.write", "inventory.read", "inventory.write"}),
         "admin": frozenset({"*", "resource.read", "resource.write", "order_draft.read", "order_draft.write", "inventory.read", "inventory.write"}),
-        "editor": frozenset({"resource.read", "resource.write", "order_draft.read", "order_draft.write","company_profile.read","dashboard.read","confirmed_order.read","payment_terms.read"}),
-        "viewer": frozenset({"resource.read", "order_draft.read","company_profile.read","dashboard.read","confirmed_order.read","payment_terms.read"}),
+        "editor": frozenset({"resource.read", "resource.write", "order_draft.read", "order_draft.write","company_profile.read","dashboard.read","confirmed_order.read","payment_terms.read","cash_float_profiles.read","cash_shortcut_profiles.read","cash_cart_prepare.read","cash_cart_draft.read","cash_cart_draft.write","contract_drafts.read","contract_drafts.write","travel_drafts.read","travel_drafts.write","travel_provider_lists.read","creditor_invoice_drafts.read","creditor_invoice_drafts.write"}),
+        "viewer": frozenset({"resource.read", "order_draft.read","company_profile.read","dashboard.read","confirmed_order.read","payment_terms.read","cash_float_profiles.read","cash_shortcut_profiles.read","contract_drafts.read","travel_drafts.read"}),
     }.get(role, frozenset())
 
 @dataclass(frozen=True)

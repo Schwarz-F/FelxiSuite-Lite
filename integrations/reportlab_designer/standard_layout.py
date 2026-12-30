@@ -44,14 +44,131 @@ def ist_standard_reiseplanung(source):
         return False
 
 
+# Distinct from the Word importer version: a style revision may change
+# while the approved stock DOCX bytes remain exactly identical.
+SYSTEM_STYLE_REVISION = 4
+
+
+def _plain(node):
+    return re.sub(r'<[^>]*>', '', str(node.get('props', {}).get('text', ''))).strip()
+
+
+def _has_marker(node, marker):
+    return (marker in str(node.get('props', {}).get('text', '')) or
+            any(_has_marker(child, marker) for child in node.get('children', [])))
+
+
 def _document_header(spec):
-    decorations = spec.setdefault('decorations', {}).setdefault('all', [])
-    header = next((node for node in decorations if node['type'] == 'document_header'), None)
+    groups = spec.setdefault('decorations', {})
+    all_nodes = groups.setdefault('all', [])
+    headers = [node for nodes in groups.values() for node in nodes
+               if node.get('type') == 'document_header']
+    header = next((node for node in all_nodes if node.get('type') == 'document_header'), None)
     if header is None:
-        header = {'id': 'system_document_header', 'type': 'document_header',
-                  'props': dict(DEFAULTS), 'children': []}
-        decorations.insert(0, header)
+        header = headers[0] if headers else {
+            'id': 'system_document_header', 'type': 'document_header',
+            'props': dict(DEFAULTS), 'children': []}
+    # This function is called exclusively for proven stock sources, never an
+    # individually authored design. The single editable automatic header owns
+    # the company/recipient graphics; imported footer bands remain untouched.
+    for nodes in groups.values():
+        nodes[:] = [node for node in nodes if node.get('type') != 'document_header'
+                    and not (node.get('type') == 'word_band'
+                             and not node.get('props', {}).get('footerAnchor')
+                             and (_has_marker(node, '{{firma.name}}')
+                                  or _has_marker(node, '{{empfaenger.name}}')))]
+    all_nodes.insert(0, header)
     return header['props']
+
+
+def _brief_body(story):
+    # The stock Word letter embeds the old envelope header as six body nodes.
+    # Require the markers as well as the shape; do not strip arbitrary tables.
+    if ([n['type'] for n in story[:6]] ==
+            ['table', 'spacer', 'table', 'table', 'spacer', 'paragraph']
+            and _has_marker(story[0], '{{firma.name}}')
+            and _has_marker(story[2], '{{umschlag_spacer}}')
+            and _has_marker(story[3], '{{empfaenger.name}}')
+            and _has_marker(story[5], '{{nummer}}')):
+        del story[:6]
+    # The previous style inserted a second title ahead of the original title.
+    # Keep the original editable block/identity and move it before the greeting.
+    titles = [node for node in story if node.get('type') == 'paragraph'
+              and _plain(node) == '{{titel}}']
+    title = next((n for n in titles if n.get('id') != 'system_compact_title'),
+                 titles[0] if titles else _title())
+    story[:] = [n for n in story if n not in titles]
+    story.insert(0, title)
+
+
+def stock_meta_fuer_layout(meta, record, key):
+    """Keep the explicit letter subject in the single editable title."""
+    if key != 'brief':
+        return meta
+    titel = str(meta.get('titel') or '').strip()
+    betreff = str(record.get('betreff') or meta.get('betreff') or '').strip()
+    if not betreff or betreff.casefold() in titel.casefold():
+        return meta
+    return {**meta, 'titel': f'{titel} - {betreff}' if titel else betreff}
+
+
+def stock_context_fuer_layout(context, record, key):
+    """Suppress only the known default sales farewell on stock reminders.
+
+    Explicit record-level footer overrides and individual texts remain intact.
+    """
+    if key != 'brief' or record.get('typ') != 'Mahnung' or record.get('global_footer_override'):
+        return context
+    values = context.get('word_values') or {}
+    footer = str(values.get('global_footer') or '').strip()
+    if footer.casefold().rstrip('.!') in {
+            'danke für ihren einkauf', 'vielen dank für ihren einkauf',
+            'vielen dank für ihren auftrag'}:
+        return {**context, 'word_values': {**values, 'global_footer': ''}}
+    return context
+
+
+def _modern_positions(data):
+    data['borders'] = 'none'
+    data['headerRow'] = False
+    data['commands'] = [
+        command for command in data.get('commands', [])
+        if command[0] not in ('GRID', 'BOX', 'INNERGRID', 'OUTLINE', 'LINEABOVE',
+                              'LINEBELOW', 'LINEBEFORE', 'LINEAFTER', 'BACKGROUND',
+                              'ROWBACKGROUNDS', 'COLBACKGROUNDS')
+    ] + [
+        ['LINEABOVE', [0, 0], [-1, 0], .45, '#9a9a9a'],
+        ['LINEBELOW', [0, 0], [-1, 0], .45, '#9a9a9a'],
+        ['LINEBELOW', [0, -1], [-1, -1], .45, '#9a9a9a'],
+    ]
+
+
+def gesicherte_systemvorlage_aktualisieren(entry):
+    """Adapt only the current, genuinely unedited generated stock revision.
+
+    A source hash from the library catalog must match the shipped file.
+    This is also safe for the native editor and previews before the catalog
+    migration runs; no user profile or DOCX override is consulted here.
+    """
+    from copy import deepcopy
+    from hashlib import sha256
+    spec = deepcopy(entry['spec'])
+    meta = entry.get('meta') or {}
+    key = meta.get('word_counterpart')
+    if (not key or key == 'reiseplanung' or key not in {
+            'abbruch','abonnement','angebot','auftrag','brief','gutschein',
+            'lieferschein','quittung','rechnung_kompakt','reisekostenabrechnung',
+            'standard','uebersicht'} or 'generated_revision' not in meta
+            or int(entry.get('revision', meta.get('revision', 1))) != int(meta['generated_revision'])
+            or int(spec.get('system_style_revision', 0)) >= SYSTEM_STYLE_REVISION):
+        return spec
+    try:
+        fingerprint = sha256((TEMPLATES / (key + '.docx')).read_bytes()).hexdigest()
+    except OSError:
+        return spec
+    if meta.get('word_hash') != fingerprint or not spec.get('word_import'):
+        return spec
+    return kompakter_systemstil(spec, key)
 
 
 def kompakter_systemstil(spec, key):
@@ -61,10 +178,8 @@ def kompakter_systemstil(spec, key):
     if key != 'rechnung_kompakt':
         # The original stock letter inserted a manual, envelope-specific
         # header as story rows. The fixed header now handles both formats.
-        if key == 'brief' and [n['type'] for n in story[:6]] == [
-                'table', 'spacer', 'table', 'table', 'spacer', 'paragraph']:
-            del story[:6]
-            story.insert(0, _title())
+        if key == 'brief':
+            _brief_body(story)
         elif key == 'reisekostenabrechnung':
             while story and '{{empfaenger.' in story[0]['props'].get('text', ''):
                 del story[0]
@@ -82,16 +197,10 @@ def kompakter_systemstil(spec, key):
             if node['type'] == 'paragraph' and re.sub(r'<[^>]*>', '', data.get('text', '')).strip() == '{{titel}}':
                 data.update(_title()['props'])
             if node['type'] == 'table' and data.get('wordPositionTable'):
-                data['commands'] = [
-                    command for command in data.get('commands', [])
-                    if command[0] not in ('GRID', 'BOX', 'INNERGRID', 'LINEABOVE', 'LINEBELOW',
-                                          'LINEBEFORE', 'LINEAFTER', 'BACKGROUND')
-                ] + [
-                    ['LINEABOVE', [0, 0], [-1, 0], .45, '#9a9a9a'],
-                    ['LINEBELOW', [0, 0], [-1, 0], .45, '#9a9a9a'],
-                    ['LINEBELOW', [0, -1], [-1, -1], .45, '#9a9a9a'],
-                ]
+                _modern_positions(data)
     else:
+        from .vendor.word_bindings import zahlungszeile_vorbereiten
+        zahlungszeile_vorbereiten(spec)
         story[:] = [node for node in story if not (
             node['type'] == 'paragraph'
             and ('{{footer_notes}}' in node['props'].get('text', '')
@@ -114,6 +223,7 @@ def kompakter_systemstil(spec, key):
             '{{#faellig}}<br/>Fällig am: {{faellig}}{{/faellig}}'
         )
     spec['system_layout'] = key
+    spec['system_style_revision'] = SYSTEM_STYLE_REVISION
     spec['styles']['system_compact_title'] = {
         'parent': 'Normal', 'fontName': 'Helvetica-Bold',
         'fontSize': 11, 'leading': 13, 'spaceBefore': 0, 'spaceAfter': 7,

@@ -61,48 +61,129 @@ class DokumentEditorUiMixin:
         from PySide6.QtWidgets import QAbstractItemView
         self._server_draft_context = context
         self.data = {}
-        self.setWindowTitle("Auftragsentwurf " + ("bearbeiten" if context.revision else "erstellen"))
+        invoice=bool(getattr(self,"_is_server_invoice",False))
+        creditor=bool(getattr(self,"_is_server_creditor",False))
+        extended=invoice and bool(getattr(context,"allow_free_positions",False))
+        self._server_invoice_extended=extended
+        if invoice and not extended and context.data.get("calculation_version")==2:
+            raise PermissionError("Erweiterte Rechnungspositionen nicht freigegeben.")
+        self.setWindowTitle(("Eingangsrechnung - Entwurf " if creditor else "Rechnung - Entwurf " if invoice else "Auftragsentwurf ") + ("bearbeiten" if context.revision else "erstellen"))
         self.setModal(True)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
         data = context.data
-        self.gb_e = QGroupBox("Empfänger")
+        self.gb_e = QGroupBox("Lieferant (Eingangsrechnung)" if creditor else "Empfänger")
         form = QFormLayout(self.gb_e)
-        self.customer = self.name_combo = self._server_picker(context.customers,
-            (data.get("customer_id"),data.get("customer_revision")),data.get("customer_snapshot"))
-        self.customer.setAccessibleName("Kunde für Auftragsentwurf")
-        form.addRow("Kunde", self.customer)
-        self.note = QPlainTextEdit(str(data.get("note", "")))
-        self.note.setMaximumHeight(90)
-        form.addRow("Notiz", self.note)
+        source=data.get("supplier_source",{})
+        selected=(source.get("source_kind"),source.get("source_id"),source.get("source_revision")) if creditor else (data.get("customer_id"),data.get("customer_revision"))
+        self.customer = self.name_combo = self._server_picker(context.customers,selected,data.get("supplier_snapshot") if creditor else data.get("customer_snapshot"))
+        self.customer.setAccessibleName("Lieferant für Eingangsrechnungsentwurf" if creditor else "Kunde für Rechnungsentwurf" if invoice else "Kunde für Auftragsentwurf")
+        from services.server_customer_creation import allowed as customer_creation_allowed
+        if not creditor and not getattr(context,"pinned_customer",False) and customer_creation_allowed(getattr(self.app,"client",None),context.session):
+            from ui.server_document_recipient import ServerDocumentRecipient
+            self._server_recipient_creation=ServerDocumentRecipient(self,context,form)
+        else:form.addRow("Lieferant" if creditor else "Kunde", self.customer)
+        if creditor:
+            self._server_recipient_label=QLabel();self._server_recipient_label.setTextFormat(Qt.PlainText);self._server_recipient_label.setWordWrap(True)
+            form.addRow("Anschrift:",self._server_recipient_label)
+            def update_supplier_address(*_):
+                ctx=self._server_draft_context
+                info=ctx.supplier_data.get(self.customer.currentData(),{}) if ctx else {}
+                lines=info.get("adresse_zeilen") or [info.get("name2"),info.get("adresszusatz"),info.get("strasse")," ".join(filter(None,(info.get("plz"),info.get("ort")))),info.get("land")]
+                self._server_recipient_label.setText("\n".join(filter(None,lines)))
+            self.customer.currentIndexChanged.connect(update_supplier_address);update_supplier_address()
+        self.note = QPlainTextEdit(str((data.get("details") or {}).get("note",data.get("note","")) if invoice else data.get("note", "")))
+        self.note.setMaximumHeight(65 if invoice else 90)
+        if invoice:
+            type_label=QLabel("Rechnung (Entwurf)");form.addRow("Dokumenttyp",type_label)
+            self.rechnung_richtung=QComboBox()
+            self.rechnung_richtung.addItem("Debitoren · Ausgang","ausgang");self.rechnung_richtung.addItem("Kreditoren · Eingang","eingang")
+            self.rechnung_richtung.setCurrentIndex(1 if creditor else 0)
+            switchable=bool(getattr(context,"allow_debitor_switch",False) if creditor else getattr(context,"allow_creditor_switch",False))
+            self.rechnung_richtung.setEnabled(switchable);form.addRow("Rechnungsrichtung:",self.rechnung_richtung)
+            def switch_direction():
+                target=self.rechnung_richtung.currentData()
+                if target==("eingang" if creditor else "ausgang"):return
+                if not switchable or not context.valid_host(self.app):return
+                from PySide6.QtWidgets import QMessageBox
+                dirty=bool(self.customer.currentData() or self.note.toPlainText().strip())
+                dirty=dirty or any((field.auswahl.text() if hasattr(field,"auswahl") else field.text()).strip() for key,field in self._invoice_fields.items() if key!="note")
+                for i in range(self.table.rowCount()):
+                    cell=self.table.cellWidget(i,0)
+                    dirty=dirty or bool(any(w.text().strip() for w in cell.findChildren(QLineEdit)) if cell.property("serverFreePosition") is True else cell.currentData())
+                    dirty=dirty or self.table.cellWidget(i,1).text().strip()!="1" or bool(self.table.cellWidget(i,2).currentData())
+                    if getattr(self,"_server_invoice_extended",False):
+                        dirty=dirty or any(self.table.cellWidget(i,c).text().strip() for c in (3,4)) or bool(self.table.cellWidget(i,5).findChild(QLineEdit,"invoiceLineDiscount").text().strip())
+                if dirty and QMessageBox.question(self,"Rechnungsrichtung","Rechnungsrichtung wechseln? Bisherige Eingaben werden nicht übernommen.",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                    with QSignalBlocker(self.rechnung_richtung):self.rechnung_richtung.setCurrentIndex(1 if creditor else 0)
+                    return
+                if context.valid_host(self.app):
+                    self.data={"switch_debitor" if creditor else "switch_creditor":True};QDialog.accept(self)
+            self.rechnung_richtung.currentIndexChanged.connect(switch_direction)
+        else:form.addRow("Notiz", self.note)
+        if not invoice and (getattr(context,"allow_contract_switch",False) or getattr(context,"allow_travel_switch",False)) and context.revision is None:
+            self.auftragsart=QComboBox();self.auftragsart.addItems(["Bestellung"]+(["Vertrag"] if context.allow_contract_switch else [])+(["Reiseplanung"] if getattr(context,"allow_travel_switch",False) else []));self.auftragsart.setAccessibleName("Auftragsart")
+            form.insertRow(0,"Auftragsart:",self.auftragsart)
+            def switch_contract():
+                target=self.auftragsart.currentText()
+                if target not in ("Vertrag","Reiseplanung"):return
+                if not context.valid_host(self.app):self.force_close_server_draft();return
+                # The ordinary selector may be changed after other fields have
+                # already been filled. Do not silently drop such a draft.
+                changed=bool(self.customer.currentData() or self.note.toPlainText().strip() or any(self.table.cellWidget(i,0).currentData() for i in range(self.table.rowCount())))
+                if changed:
+                    from PySide6.QtWidgets import QMessageBox
+                    if QMessageBox.question(self,target,f"Zu {target} wechseln? Die bisherigen Auftragsdaten werden nicht übernommen.")!=QMessageBox.Yes:
+                        with QSignalBlocker(self.auftragsart):self.auftragsart.setCurrentText("Bestellung")
+                        return
+                if not context.valid_host(self.app):self.force_close_server_draft();return
+                self.data={"switch_contract" if target=="Vertrag" else "switch_travel":True};QDialog.accept(self)
+            self.auftragsart.currentTextChanged.connect(switch_contract)
         outer.addWidget(self.gb_e)
+        if invoice:self._server_invoice_details_ui(context,outer,editable=True)
         self.gb_p = QGroupBox("Positionen")
         hp = QHBoxLayout(self.gb_p)
         hp.setSpacing(8)
         tools = QVBoxLayout()
-        positionen_werkzeug(tools, "+", "Artikel hinzufügen", lambda: self._server_add_line(), cls=None)
+        catalog_button=positionen_werkzeug(tools, "+", "Freie Rechnungsposition hinzufügen" if creditor else "Artikel hinzufügen", lambda: self._server_add_line({"position_type":"free"} if creditor else None), cls=None)
+        catalog_button.setEnabled(creditor or bool(context.products))
+        if extended and not creditor:
+            self._server_free_add_button=positionen_werkzeug(tools, "T", "Freie Rechnungsposition hinzufügen", lambda:self._server_add_line({"position_type":"free"}))
+            self._server_free_add_button.setAccessibleName("Freie Position hinzufügen")
         positionen_werkzeug(tools, "−", "Markierte Position entfernen", self._server_remove_line)
         tools.addStretch()
         hp.addLayout(tools)
         vp = QVBoxLayout()
         labels=["Artikel / Preis (brutto)", "Menge"]
         if context.allow_line_kind:labels.append("Art")
+        if extended:
+            labels[0]="Freie Position" if creditor else "Artikel / Freie Position"
+            self._server_invoice_input_col=len(labels)
+            labels.extend(("Einzelpreis brutto","MwSt (%)","Positionsrabatt"))
+        if invoice:
+            self._server_invoice_amount_col=len(labels)
+            labels.extend(("Brutto vorher","Rabatt gesamt","Brutto"))
         self.table = QTableWidget(0,len(labels))
         self.table.setHorizontalHeaderLabels(labels)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        if extended:
+            self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            for column,width in enumerate((250,65,112,112,74,134,106,108,102)):
+                if column>0:self.table.horizontalHeader().setSectionResizeMode(column,QHeaderView.Interactive)
+                self.table.setColumnWidth(column,width)
         self.table.setMinimumHeight(180)
         vp.addWidget(self.table, 1)
         for line in data.get("lines", []):
             self._server_add_line(line)
-        if not self.table.rowCount():
-            self._server_add_line()
+        if not self.table.rowCount() and not creditor:
+            self._server_add_line({"position_type":"free"} if extended and not context.products else None)
         totals=data.get("totals") or {}
         self.total = QLabel("Gespeicherte Serverberechnung: " + (fmt_eur(totals["gross"])+" brutto" if "gross" in totals else "noch nicht berechnet"))
         self.total.setWordWrap(True)
-        self.total.setToolTip("Die angezeigte Summe ist die zuletzt gespeicherte Serverberechnung, keine Live-Vorschau.")
+        self.total.setToolTip("Unverbindliche Berechnung aus den aktuell freigegebenen Artikelrevisionen; verbindlich fuer den Entwurf ist nur die gespeicherte Serverantwort." if invoice and callable(getattr(context,"preview_amounts",None)) else "Die angezeigte Summe ist die zuletzt gespeicherte Serverberechnung, keine Live-Vorschau.")
         vp.addWidget(self.total)
         hp.addLayout(vp, 1)
         outer.addWidget(self.gb_p, 1)
@@ -116,11 +197,159 @@ class DokumentEditorUiMixin:
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_ok = QPushButton("Entwurf speichern")
         self.btn_ok.clicked.connect(self.accept)
+        if invoice:
+            self._invoice_check_button=QPushButton("Daten prüfen");self._invoice_check_button.setProperty("class","secondary")
+            self._invoice_check_button.clicked.connect(self._server_invoice_check);footer.addWidget(self._invoice_check_button)
         footer.addWidget(QLabel("Unverbindlicher Entwurf · keine Dokumentausgabe"),1)
         footer.addWidget(self.btn_cancel)
         footer.addWidget(self.btn_ok)
         outer.addLayout(footer)
-        fit_to_screen(self,830,620,min_w=500,min_h=410)
+        if invoice:
+            self.customer.currentIndexChanged.connect(self._server_update_invoice_amounts)
+            self._invoice_fields["discount_percent"].textChanged.connect(self._server_update_invoice_amounts)
+            self._server_update_invoice_amounts()
+        fit_to_screen(self,1240 if invoice else 830,760 if invoice else 620,min_w=500,min_h=450 if invoice else 410)
+
+    def _server_invoice_details_ui(self,context,outer,*,editable):
+        from PySide6.QtWidgets import QTabWidget
+        from ui.formular_zeitfelder import VertragsDatumEingabe
+        from ui.sizing import wrap_in_scroll
+        from server.followup_details import COMMON,TYPED,DATE_FIELDS,LABELS
+        details=context.data.get("details") or {};creditor=bool(getattr(self,"_is_server_creditor",False))
+        if creditor:
+            from core.creditor_invoice_fields import ORIGINAL_FIELDS,OPTIONAL_FIELDS,DATE_FIELDS
+            from ui.formular_zeitfelder import DatumFeld
+            labels={"subject":"Betreff:","note":"Notiz:","originalbelegnummer":"Original-Rechnungsnr.:","originalbelegdatum":"Rechnungsdatum (Original):","eingangsdatum":"Eingangsdatum:","original_faellig":"Fällig am (Original):","kostenkategorie":"Kostenkategorie:","zahlungsreferenz":"Zahlungsreferenz:","discount_percent":"Belegrabatt (%)"}
+            limits={**ORIGINAL_FIELDS,**OPTIONAL_FIELDS};pages=(("Dokumentdaten",("subject","note")),("Rechnungsdaten",(*ORIGINAL_FIELDS,"discount_percent")))
+        else:labels=LABELS;limits={**COMMON,**TYPED["Rechnung"]};pages=(("Dokumentdaten",("subject","document_date","customer_reference","note")),("Rechnungsdaten",tuple(TYPED["Rechnung"])))
+        self._invoice_fields={};self._invoice_tabs=QTabWidget(self);outer.addWidget(self._invoice_tabs)
+        for title,keys in pages:
+            page=QWidget();form=QFormLayout(page);form.setContentsMargins(8,8,8,8)
+            for key in keys:
+                field=self.note if key=="note" else (DatumFeld(page) if creditor else VertragsDatumEingabe(page)) if key in DATE_FIELDS else QLineEdit(page)
+                if isinstance(field,QLineEdit):field.setMaxLength(limits[key])
+                if key=="note":field.setPlainText(details.get(key,context.data.get("note","")))
+                else:field.setText(details.get(key,""))
+                if creditor and key in DATE_FIELDS:
+                    field.auswahl.setReadOnly(not editable);field.kalender.setEnabled(editable)
+                else:field.setReadOnly(not editable)
+                if isinstance(field,QLineEdit):
+                    for action in field.actions():action.setEnabled(editable)
+                if key=="discount_percent":field.setPlaceholderText("0,00")
+                self._invoice_fields[key]=field;form.addRow(labels[key],field)
+            self._invoice_tabs.addTab(wrap_in_scroll(page),title)
+
+    @staticmethod
+    def _server_date_text(key,value):
+        # German manual input and calendar ISO input share the canonical API.
+        # Do not silently turn an invalid nonempty date into a missing field.
+        from server.followup_details import DATE_FIELDS
+        from datetime import datetime
+        import re
+        if key in DATE_FIELDS and re.fullmatch(r"[0-9]{2}\.[0-9]{2}\.[0-9]{4}",value.strip()):
+            try:return datetime.strptime(value.strip(),"%d.%m.%Y").date().isoformat()
+            except ValueError:pass
+        return value
+
+    def _server_invoice_details(self,*,preview=False):
+        from server.followup_details import normalize_details
+        values={}
+        for key,field in self._invoice_fields.items():
+            if preview and key!="discount_percent":continue
+            if key=="note":values[key]=field.toPlainText().strip()
+            elif getattr(self,"_is_server_creditor",False) and hasattr(field,"auswahl"):
+                raw=QLineEdit.text(field.auswahl).strip()
+                values[key]=raw if any(ch.isdigit() for ch in raw) else ""
+            else:values[key]=field.text()
+            if key=="discount_percent":values[key]=values[key].replace(",",".")
+            values[key]=self._server_date_text(key,values[key])
+        if getattr(self,"_is_server_creditor",False):
+            from core.creditor_invoice_fields import checked_details
+            return checked_details(values)
+        return normalize_details("Rechnung",values)
+
+    def _server_invoice_check(self):
+        from server.followup_details import missing_draft_details,LABELS
+        try:
+            details=self._server_invoice_details()
+            if getattr(self,"_is_server_creditor",False):
+                self._server_draft_context.prepare_save(self._server_draft_values())
+                missing=[label for k,label in (("originalbelegnummer","Original-Rechnungsnr."),("originalbelegdatum","Original-Rechnungsdatum"),("eingangsdatum","Eingangsdatum")) if not details[k]]
+                self.error.setText(("Fehlende Angaben: "+", ".join(missing)+". Entwurf bleibt speicherbar.") if missing else "Entwurfsdaten geprüft. Keine Buchung oder Zahlungsverpflichtung.")
+                self.error.show();return
+            missing=missing_draft_details("Rechnung",details)
+            if not missing:self._server_draft_context.prepare_save(self._server_draft_values())
+        except (ValueError,PermissionError) as exc:self.error.setText(str(exc));self.error.show();return
+        self.error.setText("Fehlende Angaben: "+", ".join(LABELS[k] for k in missing)+". Entwurf bleibt speicherbar." if missing else "Entwurfsdaten geprüft. Keine Freigabe zur verbindlichen Ausgabe.")
+        self.error.show()
+        if missing:
+            key=missing[0];self._invoice_tabs.setCurrentIndex(0 if key=="document_date" else 1);self._invoice_fields[key].setFocus()
+
+    @staticmethod
+    def _server_invoice_total_text(amount):
+        from ui.kit import fmt_eur
+        totals=amount["totals"]
+        discounts=("Positionsrabatte: - "+fmt_eur(amount["line_discount_gross"])+" | Beleg-Rabatt: - "+fmt_eur(amount["invoice_discount_gross"]) if "line_discount_gross" in amount else "Rabatt: - "+fmt_eur(amount["discount_gross"]))
+        return "Ausgangsbrutto: "+fmt_eur(amount["original_gross"])+" | "+discounts+" | Brutto: "+fmt_eur(totals["gross"])+"\nNetto: "+fmt_eur(totals["net"])+" | MwSt: "+fmt_eur(totals["vat"])
+
+    def _server_update_invoice_amounts(self,*_):
+        from PySide6.QtWidgets import QTableWidgetItem
+        from ui.kit import fmt_eur
+        context=getattr(self,"_server_draft_context",None)
+        if context is None or not hasattr(self,"total") or not hasattr(self,"_server_invoice_amount_col"):return
+        calculator=getattr(context,"preview_amounts",None);amount=None;stored=False
+        try:
+            raw=self._server_draft_values(preview=True)
+            if callable(calculator):amount=calculator(raw)
+            elif context.revision is not None and context.data.get("totals"):
+                # Only show the stored exact per-line amounts when the monetary
+                # inputs still equal the stored, revision-validated snapshot.
+                from decimal import Decimal
+                saved=context.data
+                def line_key(line):return (line["product_id"],line["product_revision"],Decimal(line["quantity"]),line.get("art"))
+                if (raw["customer_id"],raw["customer_revision"])==(saved["customer_id"],saved["customer_revision"]) and [line_key(line) for line in raw["lines"]]==[line_key(line) for line in saved["lines"]] and Decimal(raw["details"].get("discount_percent","0"))==Decimal(saved["details"].get("discount_percent","0")):
+                    amount=saved;stored=True
+        except (ValueError,TypeError,KeyError,PermissionError,ArithmeticError):amount=None
+        col=self._server_invoice_amount_col
+        for i in range(self.table.rowCount()):
+            values=["","",""]
+            if amount is not None:
+                line=amount["lines"][i]
+                values=[fmt_eur(line["original_gross"]),"- "+fmt_eur(line["discount_gross"]) if line["discount_gross"]!="0.00" else fmt_eur(line["discount_gross"]),fmt_eur(line["gross"])]
+            for j,value in enumerate(values):
+                item=QTableWidgetItem(value);item.setFlags(item.flags() & ~Qt.ItemIsEditable);self.table.setItem(i,col+j,item)
+        if amount is not None:self.total.setText(("Gespeicherte Serverberechnung: " if stored else "Unverbindliche Berechnung: ")+self._server_invoice_total_text(amount))
+        elif not callable(calculator) and context.data.get("totals"):
+            self.total.setText("Zuletzt gespeicherte Serverberechnung (nicht aktuelle Eingabe): "+self._server_invoice_total_text(context.data))
+        elif not callable(calculator):self.total.setText("Entwurfssummen werden beim Speichern zentral berechnet.")
+        else:self.total.setText("Vorschau der Beträge erst bei gültigen Lieferanten-/Positionsangaben, Mengen und Rabatt." if getattr(self,"_is_server_creditor",False) else "Vorschau der Beträge erst bei gültigen Kunden-/Artikelangaben, Mengen und Rabatt.")
+
+    def _baue_server_eigenrechnung_lesen(self,context):
+        from PySide6.QtWidgets import QAbstractItemView,QTableWidgetItem
+        from ui.sizing import fit_to_screen
+        from ui.kit import fmt_eur
+        self._server_draft_context=context;self.data={};self.setWindowTitle("Rechnung - Entwurf lesen");self.setModal(True)
+        data=context.data;outer=QVBoxLayout(self);outer.setContentsMargins(8,8,8,8)
+        self.gb_e=QGroupBox("Empfänger");form=QFormLayout(self.gb_e)
+        self._server_company_label=QLabel(data["company_profile_snapshot"]["name"]);self._server_company_label.setTextFormat(Qt.PlainText);form.addRow("Firma",self._server_company_label)
+        customer=data["customer_snapshot"]
+        self.customer=self.name_combo=QComboBox();self.customer.addItem(customer["kundennr"]+" | "+customer["name"]);self.customer.setEnabled(False);form.addRow("Kunde",self.customer)
+        form.addRow("Dokumenttyp",QLabel("Rechnung (Entwurf)"));outer.addWidget(self.gb_e)
+        self.note=QPlainTextEdit();self.note.setReadOnly(True);self.note.setMaximumHeight(65)
+        self._server_invoice_details_ui(context,outer,editable=False)
+        self.gb_p=QGroupBox("Positionen");layout=QVBoxLayout(self.gb_p)
+        self.table=QTableWidget(len(data["lines"]),9);self.table.setHorizontalHeaderLabels(["Artikel / Freie Position","Menge","Art","Einzelpreis brutto","MwSt (%)","Positionsrabatt","Brutto vorher","Rabatt gesamt","Brutto"])
+        self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch);self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for i,line in enumerate(data["lines"]):
+            prod=line["product_snapshot"]
+            label=(" | ".join(x for x in (prod.get("artikelnr"),prod["name"],prod.get("description") or prod.get("beschreibung"),prod.get("unit") or prod.get("einheit")) if x))
+            discount=(line["discount_percent"].replace(".",",")+" %" if "discount_percent" in line else fmt_eur(line["discount_amount"]) if "discount_amount" in line else "")
+            values=(label,line["quantity"],line.get("art","Nicht zugeordnet"),str(prod["unit_gross"]).replace(".",",")+" €",str(prod["tax_rate"]).replace(".",","),discount,fmt_eur(line["original_gross"]),"- "+fmt_eur(line["discount_gross"]) if line["discount_gross"]!="0.00" else fmt_eur(line["discount_gross"]),fmt_eur(line["gross"]))
+            for j,value in enumerate(values):self.table.setItem(i,j,QTableWidgetItem(value))
+        layout.addWidget(self.table,1);self.total=QLabel(self._server_invoice_total_text(data));self.total.setWordWrap(True);layout.addWidget(self.total);outer.addWidget(self.gb_p,1)
+        self.error=QLabel("Gespeicherter unverbindlicher Rechnungsentwurf. Keine Ausstellung, Buchung oder Zahlung.");self.error.setWordWrap(True);outer.addWidget(self.error)
+        footer=QHBoxLayout();footer.addStretch();close=QPushButton("Schließen");close.setProperty("class","secondary");close.clicked.connect(self.reject);footer.addWidget(close);outer.addLayout(footer)
+        fit_to_screen(self,1240,760,min_w=500,min_h=450)
 
     def _baue_server_bestaetigten_auftrag(self,context):
         """Derselbe native Auftragsdialog, unveränderlicher interner Snapshot."""
@@ -189,7 +418,7 @@ class DokumentEditorUiMixin:
         self._server_recipient_label.setWordWrap(True);form.addRow("Empfänger",self._server_recipient_label)
         self.note=QPlainTextEdit();self.note.setReadOnly(not context.editable);self.note.setMaximumHeight(65)
         outer.addWidget(self.gb_e)
-        self._followup_fields={};self._followup_pages={}
+        self._followup_fields={};self._followup_pages={};self._followup_common_fields={};self._followup_type_fields={}
         if context.allow_details:
             from PySide6.QtWidgets import QTabWidget
             from ui.formular_zeitfelder import VertragsDatumEingabe
@@ -198,7 +427,7 @@ class DokumentEditorUiMixin:
             limits=dict(COMMON)
             for typed in TYPED.values():limits.update(typed)
             self._followup_tabs=QTabWidget(self);outer.addWidget(self._followup_tabs)
-            def fields(keys,parent):
+            def fields(keys,parent,registry):
                 form=QFormLayout(parent);form.setContentsMargins(8,8,8,8)
                 for key in keys:
                     if key=="note":field=self.note
@@ -211,7 +440,10 @@ class DokumentEditorUiMixin:
                     field.setReadOnly(not context.editable)
                     if isinstance(field,QLineEdit):
                         for action in field.actions():action.setEnabled(context.editable)
-                    self._followup_fields[key]=field
+                    if key=="discount_percent":
+                        field.setPlaceholderText("0,00")
+                        field.setToolTip("Gesamtrabatt auf die eingefrorene Bruttosumme; 0 bis 100 %, maximal zwei Nachkommastellen.")
+                    registry[key]=field
                     if key=="delivery_name":
                         address_label=QLabel("Abweichende Lieferadresse")
                         address_label.setProperty("class","title")
@@ -219,17 +451,18 @@ class DokumentEditorUiMixin:
                     if key=="delivery_postcode":continue
                     if key=="delivery_city":
                         place=QWidget(parent);row=QHBoxLayout(place);row.setContentsMargins(0,0,0,0);row.setSpacing(6)
-                        postal=self._followup_fields["delivery_postcode"];postal.setMaximumWidth(110)
+                        postal=registry["delivery_postcode"];postal.setMaximumWidth(110)
                         postal.setPlaceholderText("PLZ");field.setPlaceholderText("Ort")
                         row.addWidget(postal);row.addWidget(field,1);form.addRow("PLZ / Ort",place)
                     else:form.addRow(LABELS[key],field)
                 return form
-            general=QWidget();fields(("subject","document_date","customer_reference","note"),general)
+            general=QWidget();fields(("subject","document_date","customer_reference","note"),general,self._followup_common_fields)
             self._followup_tabs.addTab(wrap_in_scroll(general),"Dokumentdaten")
             # Construct separate type-specific pages; only the selected type is visible/serialized.
             for kind,keys in TYPED.items():
                 if kind not in context.options:continue
-                page=QWidget();fields(tuple(keys),page)
+                page=QWidget();registry={};fields(tuple(keys),page,registry)
+                self._followup_type_fields[kind]=registry
                 self._followup_pages[kind]=wrap_in_scroll(page)
         else:self.note.setVisible(False)
         self.gb_p=QGroupBox("Positionen");layout=QVBoxLayout(self.gb_p)
@@ -237,7 +470,7 @@ class DokumentEditorUiMixin:
         self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         layout.addWidget(self.table,1);outer.addWidget(self.gb_p,1)
-        self.total=QLabel();layout.addWidget(self.total)
+        self.total=QLabel();self.total.setWordWrap(True);layout.addWidget(self.total)
         self._followup_default_status="Nur unverbindlicher Entwurf. Keine Ausstellung, Bestandsbuchung oder Zahlung."
         if context.unknown:self._followup_default_status+=" Für Lieferschein/Leistungsnachweis fehlt die Positionsart bei "+str(context.unknown)+" Position(en)."
         self.error=QLabel(self._followup_default_status)
@@ -245,22 +478,51 @@ class DokumentEditorUiMixin:
         def reset_check(*_):
             if self._server_draft_context is not None and self.error.text()!=self._followup_default_status:
                 self.error.setText(self._followup_default_status)
-        for field in self._followup_fields.values():field.textChanged.connect(reset_check)
+        all_fields=[*self._followup_common_fields.values(),*(field for registry in self._followup_type_fields.values() for field in registry.values())]
+        for field in all_fields:field.textChanged.connect(reset_check)
+        def render_positions():
+            if self._server_draft_context is None:return
+            kind=self.typ_combo.currentData()
+            if kind not in context.options:return
+            invoice=kind=="Rechnung"
+            lines=[data["lines"][i-1] for i in context.options[kind]] if context.create else data["lines"]
+            amount=None
+            if invoice:
+                from server.followup_details import invoice_amounts
+                field=self._followup_fields.get("discount_percent")
+                raw=(field.text() if field is not None else context.details.get("discount_percent","" )).strip().replace(",",".")
+                try:amount=invoice_amounts(data,{"discount_percent":raw});lines=amount["lines"]
+                except (ValueError,TypeError,KeyError,ArithmeticError):amount=None
+            headers=["Artikel","Menge","Art","Brutto vorher","Rabatt","Brutto"] if invoice else ["Artikel","Menge","Art"]
+            if self.table.columnCount()!=len(headers):self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+            self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+            self.table.setRowCount(len(lines))
+            for i,line in enumerate(lines):
+                prod=line["product_snapshot"]
+                cells=[prod["artikelnr"]+" | "+prod["name"],line["quantity"],line.get("art","Nicht zugeordnet")]
+                if invoice:
+                    cells += [fmt_eur(line["original_gross"]),"- "+fmt_eur(line["discount_gross"]) if line["discount_gross"]!="0.00" else fmt_eur(line["discount_gross"]),fmt_eur(line["gross"])] if amount else ["","",""]
+                for col,value in enumerate(cells):self.table.setItem(i,col,QTableWidgetItem(value))
+            if invoice:
+                if amount is None:self.total.setText("Rabatt oder Berechnungsdaten ungültig; keine gültige Entwurfssumme.")
+                else:
+                    totals=amount["totals"]
+                    self.total.setText("Ausgangsbrutto: "+fmt_eur(amount["original_gross"])+" | Rabatt: - "+fmt_eur(amount["discount_gross"])+" | Brutto: "+fmt_eur(totals["gross"])+"\nNetto: "+fmt_eur(totals["net"])+" | MwSt: "+fmt_eur(totals["vat"]))
+            else:self.total.setText(fmt_eur(data["totals"]["gross"])+" brutto" if kind=="Bestellbestätigung" else "")
         def render():
             if self._server_draft_context is None:return
             kind=self.typ_combo.currentData()
             if context.allow_details:
+                self._followup_fields={**self._followup_common_fields,**self._followup_type_fields.get(kind,{})}
                 reset_check()
                 if self._followup_tabs.count()>1:self._followup_tabs.removeTab(1)
                 page=self._followup_pages.get(kind)
-                if page is not None:self._followup_tabs.addTab(page,{"Bestellbestätigung":"Termin","Lieferschein":"Lieferdaten","Leistungsnachweis":"Leistungsdaten"}[kind])
-            lines=[data["lines"][i-1] for i in context.options[kind]] if context.create else data["lines"]
-            self.table.setRowCount(len(lines))
-            for i,line in enumerate(lines):
-                prod=line["product_snapshot"]
-                for col,value in enumerate((prod["artikelnr"]+" | "+prod["name"],line["quantity"],line.get("art","Nicht zugeordnet"))):
-                    self.table.setItem(i,col,QTableWidgetItem(value))
-            self.total.setText(fmt_eur(data["totals"]["gross"])+" brutto" if kind=="Bestellbestätigung" else "")
+                if page is not None:self._followup_tabs.addTab(page,{"Bestellbestätigung":"Termin","Lieferschein":"Lieferdaten","Leistungsnachweis":"Leistungsdaten","Rechnung":"Rechnungsdaten"}[kind])
+            render_positions()
+        invoice_fields=self._followup_type_fields.get("Rechnung",{})
+        if "discount_percent" in invoice_fields:
+            invoice_fields["discount_percent"].textChanged.connect(render_positions)
         self.typ_combo.currentIndexChanged.connect(render);render()
         footer=QHBoxLayout()
         if context.allow_details:
@@ -302,7 +564,13 @@ class DokumentEditorUiMixin:
         for key in (*COMMON,*TYPED[kind]):
             field=self._followup_fields[key]
             values[key]=field.toPlainText() if key=="note" else field.text()
-        return normalize_details(kind,values)
+            if key=="discount_percent":values[key]=values[key].replace(",",".")
+            values[key]=self._server_date_text(key,values[key])
+        normalized=normalize_details(kind,values)
+        if kind=="Rechnung":
+            from server.followup_details import invoice_amounts
+            invoice_amounts(self._server_draft_context.data,normalized)
+        return normalized
 
     @staticmethod
     def _server_picker(records, selected, snapshot=None):
@@ -329,9 +597,22 @@ class DokumentEditorUiMixin:
         line = line or {}
         i = self.table.rowCount()
         self.table.insertRow(i)
-        product = self._server_picker(self._server_draft_context.products,
-            (line.get("product_id"),line.get("product_revision")),line.get("product_snapshot"))
-        product.setAccessibleName("Artikel")
+        invoice=bool(getattr(self,"_is_server_invoice",False))
+        free=invoice and line.get("position_type")=="free"
+        if free:
+            product=QWidget()
+            product.setProperty("serverFreePosition",True)
+            stack=QVBoxLayout(product);stack.setContentsMargins(2,2,2,2);stack.setSpacing(2)
+            snapshot=line.get("product_snapshot") or {}
+            for key,caption in (("name","Bezeichnung"),("description","Bemerkung"),("unit","Einheit")):
+                field=QLineEdit(str(line.get(key,snapshot.get(key,snapshot.get({"description":"beschreibung","unit":"einheit"}.get(key,key),"")))));field.setObjectName("invoiceFree_"+key)
+                field.setPlaceholderText(caption);field.setAccessibleName(caption)
+                field.textChanged.connect(self._server_update_invoice_amounts);stack.addWidget(field)
+            self.table.setRowHeight(i,94)
+        else:
+            product = self._server_picker(self._server_draft_context.products,
+                (line.get("product_id"),line.get("product_revision")),line.get("product_snapshot"))
+            product.setAccessibleName("Artikel")
         quantity = QLineEdit(str(line.get("quantity","1")))
         quantity.setAccessibleName("Menge")
         self.table.setCellWidget(i,0,product)
@@ -342,52 +623,124 @@ class DokumentEditorUiMixin:
             for value in ("Ware","Dienstleistung"):art.addItem(value,value)
             art.setCurrentIndex(max(0,art.findData(line.get("art"))))
             self.table.setCellWidget(i,2,art)
+        if getattr(self,"_server_invoice_extended",False):
+            column=self._server_invoice_input_col
+            price=QLineEdit(str(line.get("unit_gross","")));price.setAccessibleName("Einzelpreis brutto")
+            tax=QLineEdit(str(line.get("tax_rate","")));tax.setAccessibleName("MwSt Prozent")
+            self.table.setCellWidget(i,column,price);self.table.setCellWidget(i,column+1,tax)
+            discount=QWidget();layout=QHBoxLayout(discount);layout.setContentsMargins(1,1,1,1);layout.setSpacing(2)
+            value=QLineEdit(str(line.get("discount_amount",line.get("discount_percent",""))))
+            value.setObjectName("invoiceLineDiscount");value.setAccessibleName("Positionsrabatt");value.setPlaceholderText("0")
+            mode=QComboBox();mode.setObjectName("invoiceLineDiscountMode");mode.setAccessibleName("Rabattart")
+            mode.addItem("%","discount_percent");mode.addItem("€","discount_amount")
+            mode.setCurrentIndex(1 if "discount_amount" in line else 0);mode.setFixedWidth(54)
+            mode.setToolTip("Prozent oder absoluter EUR-Rabatt der gesamten Position")
+            layout.addWidget(value,1);layout.addWidget(mode)
+            self.table.setCellWidget(i,column+2,discount)
+            def placeholders(*_):
+                if free:
+                    price.setPlaceholderText("Preis");tax.setPlaceholderText("Steuer")
+                else:
+                    label=self._server_draft_context.products.get(product.currentData(),()) if self._server_draft_context else ()
+                    price.setPlaceholderText(str(label[-2]).replace(".",",") if len(label)>3 else "Katalog")
+                    tax.setPlaceholderText(str(label[-1]).replace(".",",") if len(label)>3 else "Katalog")
+            placeholders()
+            if not free:
+                price.setToolTip("Leer: Katalogpreis. Eingabe: individueller Brutto-Einzelpreis.")
+                tax.setToolTip("Leer: Katalogsteuersatz. Eingabe: individueller Steuersatz.")
+                product.currentIndexChanged.connect(placeholders)
+                product.currentIndexChanged.connect(self._server_update_invoice_amounts)
+            for field in (quantity,price,tax,value):field.textChanged.connect(self._server_update_invoice_amounts)
+            mode.currentIndexChanged.connect(self._server_update_invoice_amounts)
+            if self._server_draft_context.allow_line_kind:art.currentIndexChanged.connect(self._server_update_invoice_amounts)
+            self._server_update_invoice_amounts()
+        elif invoice:
+            product.currentIndexChanged.connect(self._server_update_invoice_amounts)
+            quantity.textChanged.connect(self._server_update_invoice_amounts)
+            if self._server_draft_context.allow_line_kind:art.currentIndexChanged.connect(self._server_update_invoice_amounts)
+            self._server_update_invoice_amounts()
 
     def _server_remove_line(self):
         if self.table.currentRow()>=0:
             self.table.removeRow(self.table.currentRow())
+            if getattr(self,"_is_server_invoice",False):self._server_update_invoice_amounts()
+
+    def _server_draft_values(self,*,preview=False):
+        context=self._server_draft_context;customer=self.customer.currentData()
+        recipient=getattr(self,"_server_recipient_creation",None)
+        if recipient is not None and recipient.widget.isVisible():
+            raise ValueError("Bitte Kundendaten zuerst speichern oder die Bearbeitung abbrechen.")
+        if not customer:raise ValueError("Bitte aktuell freigegebenen Lieferanten auswählen." if getattr(self,"_is_server_creditor",False) else "Bitte aktuell freigegebenen Kunden auswählen.")
+        lines=[]
+        for i in range(self.table.rowCount()):
+            widget=self.table.cellWidget(i,0)
+            invoice=bool(getattr(self,"_is_server_invoice",False))
+            free=invoice and widget.property("serverFreePosition") is True
+            if free:
+                line={"position_type":"free",**{key:widget.findChild(QLineEdit,"invoiceFree_"+key).text().strip() for key in ("name","description","unit")}}
+            else:
+                product=widget.currentData()
+                if not product:raise ValueError(f"Position {i+1}: aktuellen Artikel auswählen.")
+                line={"product_id":product[0],"product_revision":product[1]}
+            line["quantity"]=self.table.cellWidget(i,1).text().strip().replace(",",".")
+            if getattr(self,"_server_invoice_extended",False):
+                column=self._server_invoice_input_col
+                for off,key in enumerate(("unit_gross","tax_rate")):
+                    value=self.table.cellWidget(i,column+off).text().strip().replace(",",".")
+                    if value or free:line[key]=value
+                discount=self.table.cellWidget(i,column+2)
+                value=discount.findChild(QLineEdit,"invoiceLineDiscount").text().strip().replace(",",".")
+                if value:line[discount.findChild(QComboBox,"invoiceLineDiscountMode").currentData()]=value
+            if context.allow_line_kind:
+                art=self.table.cellWidget(i,2).currentData()
+                if art is not None:line["art"]=art
+            lines.append(line)
+        if getattr(self,"_is_server_creditor",False):
+            return {"supplier_source":{"source_kind":customer[0],"source_id":customer[1],"source_revision":customer[2]},"lines":lines,"details":self._server_invoice_details(preview=preview)}
+        values={"customer_id":customer[0],"customer_revision":customer[1],"lines":lines,"note":self.note.toPlainText().strip()}
+        if getattr(self,"_is_server_invoice",False):
+            values["note"]="";values["details"]=self._server_invoice_details(preview=preview)
+        return values
 
     def _server_entwurf_uebernehmen(self):
-        context = self._server_draft_context
-        if context is None or not context.valid_host(self.app):
-            self.force_close_server_draft()
-            return False
-        customer = self.customer.currentData()
+        context=self._server_draft_context
+        if context is None or not context.valid_host(self.app):self.force_close_server_draft();return False
         try:
-            if not customer:
-                raise ValueError("Bitte aktuell freigegebenen Kunden auswählen.")
-            lines = []
-            for i in range(self.table.rowCount()):
-                product = self.table.cellWidget(i,0).currentData()
-                if not product:
-                    raise ValueError(f"Position {i+1}: aktuellen Artikel auswählen.")
-                line={"product_id":product[0],"product_revision":product[1],
-                      "quantity":self.table.cellWidget(i,1).text().strip().replace(",",".")}
-                if context.allow_line_kind:
-                    art=self.table.cellWidget(i,2).currentData()
-                    if art is not None:line["art"]=art
-                lines.append(line)
-            values = {"customer_id":customer[0], "customer_revision":customer[1],
-                      "lines":lines, "note":self.note.toPlainText().strip()}
-            context.prepare_save(values) # Allowlist und Referenzen prüfen.
-            self.data = values
-        except (ValueError, PermissionError) as exc:
-            self.error.setText(str(exc)); self.error.show()
-            return False
+            values=self._server_draft_values();context.prepare_save(values)
+            self.data=values
+        except (ValueError,PermissionError) as exc:self.error.setText(str(exc));self.error.show();return False
         return True
 
     def force_close_server_draft(self):
         """Bei Lock/Ablauf auch Kataloge und bereits eingegebene Daten löschen."""
         if not getattr(self,"_is_server_draft",False) or self._server_draft_context is None:
             return
+        if getattr(self,"_is_server_travel",False):
+            from ui.server_travel_draft import clear
+            clear(self);return
+        if getattr(self,"_is_server_contract",False):
+            from ui.server_contract_draft import clear
+            clear(self);return
         self.data.clear()
         self._server_draft_context = None
-        if hasattr(self,"_followup_fields"):
+        recipient=getattr(self,"_server_recipient_creation",None)
+        if recipient is not None:recipient.clear()
+        if hasattr(self,"_followup_fields") or getattr(self,"_is_server_creditor",False):
             for dialog in self.findChildren(QDialog):
                 if dialog.isVisible():QDialog.reject(dialog)
+        if getattr(self,"_is_server_invoice",False):
+            # Cell editors are destroyed asynchronously by Qt. Clear protected
+            # row text immediately, before the owning dialog is disposed.
+            for field in self.table.findChildren(QLineEdit):
+                with QSignalBlocker(field):field.clear()
+            for box in self.table.findChildren(QComboBox):
+                with QSignalBlocker(box):box.clear()
         self.customer.clear(); self.note.clear(); self.table.setRowCount(0)
         if hasattr(self,"typ_combo"):self.typ_combo.clear()
-        for field in getattr(self,"_followup_fields",{}).values():field.clear()
+        fields=[*getattr(self,"_followup_common_fields",{}).values(),*(field for registry in getattr(self,"_followup_type_fields",{}).values() for field in registry.values())]
+        for field in [*fields,*getattr(self,"_invoice_fields",{}).values()]:
+            if hasattr(field,"clear"):field.clear()
+            else:field.setText("")
         self.total.clear(); self.error.clear()
         for name in ("_server_order_number_label","_server_company_label","_server_type_label","_server_recipient_label"):
             label=getattr(self,name,None)
@@ -587,6 +940,21 @@ class DokumentEditorUiMixin:
         self.rechnung_originalnr.setPlaceholderText("Rechnungsnummer des Lieferanten")
         self.rechnung_originalnr_label = QLabel("Original-Rechnungsnr.:")
         fk.addRow(self.rechnung_originalnr_label, self.rechnung_originalnr)
+        from ui.formular_zeitfelder import DatumFeld
+        self.rechnung_originaldatum=DatumFeld(self)
+        self.rechnung_eingangsdatum=DatumFeld(self)
+        self.rechnung_faelligdatum=DatumFeld(self)
+        self.rechnung_kostenkategorie=QLineEdit(self)
+        self.rechnung_zahlungsreferenz=QLineEdit(self)
+        self._kreditor_felder=[]
+        for titel,feld in (("Original-Rechnungsdatum:",self.rechnung_originaldatum),
+                            ("Eingangsdatum:",self.rechnung_eingangsdatum),
+                            ("Fällig am (Original):",self.rechnung_faelligdatum),
+                            ("Kostenkategorie:",self.rechnung_kostenkategorie),
+                            ("Zahlungsreferenz:",self.rechnung_zahlungsreferenz)):
+            label=QLabel(titel);fk.addRow(label,feld);self._kreditor_felder.append((label,feld))
+            (feld.changed if isinstance(feld,DatumFeld) else feld.textChanged).connect(lambda *_: self._update_preview() if getattr(self,"_init_done",False) else None)
+
         self.rechnung_richtung.currentIndexChanged.connect(self._rechnung_richtung_geaendert)
         self.rechnung_originalnr.textChanged.connect(
             lambda *_: self._update_preview() if getattr(self, '_init_done', False) else None)
@@ -712,27 +1080,41 @@ class DokumentEditorUiMixin:
         # ---------------- Positionen ----------------
         gb_p = QGroupBox("Positionen")
         hp = QHBoxLayout(gb_p)
-        hp.setSpacing(8)
+        hp.setContentsMargins(10, 10, 10, 10)
+        hp.setSpacing(10)
 
         tools = QVBoxLayout()
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(6)
 
-        def _tool(text, tip, slot, cls="secondary"):
-            return positionen_werkzeug(tools, text, tip, slot, cls=cls)
+        from ui.aerion_layout import mail_icon_button
+        def _tool(icon, tip, slot):
+            button = mail_icon_button(icon, tip, gb_p, slot)
+            button.setFixedSize(28, 28)
+            tools.addWidget(button, 0, Qt.AlignHCenter)
+            return button
 
-        _tool("+", "Artikel hinzufügen...", self._add_item_dialog, cls=None)
-        _tool("T", "Text-/Leerzeile in den Positionen hinzufügen", self._add_freitext)
-        _tool("−", "Markierte Position entfernen", self._remove_item)
-        _tool("▲", "Position nach oben", lambda: self._move_item(-1))
-        _tool("▼", "Position nach unten", lambda: self._move_item(1))
-        _tool("⛶", "Großer Positions-Editor (Excel-Import/Export, ...)",
-              self._positions_editor)
-        # Rabatt-Button an der früheren Text-Button-Stelle (die Rabatt-
-        # Sektion unten ist in den Positions-Editor/Dialog gezogen).
-        tools.addWidget(self._rabatt_button())
+        _tool("plus", "Artikel hinzufügen", self._add_item_dialog)
+        _tool("list", "Text-/Leerzeile hinzufügen", self._add_freitext)
+        _tool("trash", "Markierte Position entfernen", self._remove_item)
+        _tool("up", "Position nach oben", lambda: self._move_item(-1))
+        _tool("down", "Position nach unten", lambda: self._move_item(1))
+        _tool("edit", "Großer Positions-Editor (Excel-Import/Export)", self._positions_editor)
+        self.btn_position_datum = _tool("calendar", "Datum der markierten Position", self._positionsdatum_dialog)
+        self.btn_position_datum.setObjectName("positions_datum_button")
+        self.btn_position_datum.setStyleSheet(self.btn_position_datum.styleSheet().replace("mailInlineAction","positions_datum_button"))
+        self.btn_rabatt = _tool("percent", "Rabatt", self._rabatt_dialog)
+        self.btn_anzahlungen = _tool("euro", "Anzahlung hinzufügen / bearbeiten", lambda *_: self._anzahlung_position_bearbeiten())
+        self.btn_anzahlungen.setAccessibleName("Anzahlungen")
+        self.btn_anzahlungen.setObjectName("anzahlungen_button")
+        self.btn_anzahlungen.setStyleSheet(self.btn_anzahlungen.styleSheet().replace("mailInlineAction","anzahlungen_button"))
         tools.addStretch()
         hp.addLayout(tools)
 
         vp = QVBoxLayout()
+        vp.setContentsMargins(0, 0, 0, 0)
+        vp.setSpacing(6)
+        self._positions_date_mode = "hidden"
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Artikel", "Bemerkung", "Menge", "Preis", "MwSt", "Summe"])
@@ -748,6 +1130,7 @@ class DokumentEditorUiMixin:
         # Freitext und Leerzeilen gehören als editierbare Positionen
         # in diese Tabelle; es gibt kein zusätzliches Textfeld.
         self._pos_setup_table(mit_freitext=True,rabattspalte=True)
+        self.table.itemDoubleClicked.connect(self._anzahlung_doppelklick)
         vp.addWidget(self.table, 1)
 
         prow = QHBoxLayout()
@@ -872,6 +1255,12 @@ class DokumentEditorUiMixin:
         details_form.addRow("PayPal.Me-Link:",self.zahlungs_paypal_link)
         details_form.addRow("",self.zahlungs_paypal_qr)
         zahlung_spalte.addWidget(self.zahlungs_details)
+        from ui.anzahlungen import AnzahlungenListe
+        self.anzahlungen_liste = AnzahlungenListe(
+            self.gb_z, self._anzahlungen_brutto, lambda: self._anzahlungen_editierbar(), kompakt=True)
+        self.anzahlungen_liste.changed.connect(self._anzahlungen_uebernehmen)
+        zahlung_spalte.addWidget(self.anzahlungen_liste)
+        self._anzahlungen_ui()
         self._zahlungsdetails_konten_laden()
         self._zahlungsdetails_aktualisieren()
         left.addWidget(self.gb_z)

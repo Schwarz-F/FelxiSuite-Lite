@@ -1,6 +1,7 @@
 """Validierter scope- und periodenbezogener Snapshot des zentralen WWS-Reports."""
 from copy import deepcopy
-from decimal import Decimal,InvalidOperation
+import re
+from decimal import Decimal,InvalidOperation,localcontext
 from datetime import datetime
 from uuid import UUID
 from application.inventory_data_source import _id,_quantity
@@ -28,7 +29,7 @@ class ServerInventoryReportsDataSource:
 
     def __init__(self):self._generation=0;self.clear()
     def clear(self):
-        self._generation+=1;self._scope=None;self._period='all';self._revision=0;self._snapshot=None
+        self._generation+=1;self._scope=None;self._period='all';self._revision=0;self._snapshot=None;self._valuation_allowed=False
     @property
     def authorized(self):return self._scope is not None
     @property
@@ -38,16 +39,19 @@ class ServerInventoryReportsDataSource:
         if not session or not session.company_id or 'inventory.read' not in session.permissions:raise PermissionError('WWS-Berichte nicht freigegeben.')
         scope=(_id(session.tenant_id),_id(session.company_id))
         if sum((m.get('tenant_id'),m.get('company_id'))==scope for m in session.memberships)!=1:raise ValueError('Unternehmenskontext nicht eindeutig.')
-        self._scope=scope;return self._generation,scope
+        self._scope=scope;self._valuation_allowed='resource.read' in session.permissions;return self._generation,scope
     def set_period(self,period):
         if period not in PERIODS.values():raise ValueError('Ungültiger Berichtszeitraum.')
         if self._period!=period:self._period=period;self._revision+=1;self._snapshot=None
+        return self._revision
+    def invalidate(self):
+        self._revision+=1;self._snapshot=None
         return self._revision
     def request(self):return self._revision,self._period
     def snapshot(self):return deepcopy(self._snapshot)
     def receive(self,ticket,revision,result):
         if self._scope is None or ticket!=(self._generation,self._scope) or revision!=self._revision:return False
-        if (type(result) is not dict or set(result)!={'tenant_id','company_id','period','latest','low','sites',*COUNTS}
+        if (type(result) is not dict or set(result)-{'valuation'}!={'tenant_id','company_id','period','latest','low','sites',*COUNTS}
             or (result['tenant_id'],result['company_id'])!=self._scope or result['period']!=self._period):raise ValueError('Fremder WWS-Bericht.')
         if any(type(result[k]) is not int or result[k]<0 or result[k]>2**63-1 for k in COUNTS):raise ValueError('Ungültige Reportstatistik.')
         if not result['low_count']<=result['tracked_count']<=result['product_count']:raise ValueError('Inkonsistente Bestandsstatistik.')
@@ -80,4 +84,45 @@ class ServerInventoryReportsDataSource:
             sid=_id(row['id']);_text(row['name'],160)
             if sid in seen:raise ValueError('Lagerort nicht eindeutig.')
             seen.add(sid)
+        if 'valuation' in result:
+            if not self._valuation_allowed:raise ValueError('Lagerwert nicht freigegeben.')
+            _check_valuation(result['valuation'],result)
         self._snapshot=deepcopy(result);return True
+
+
+def _check_valuation(valuation,result):
+    if (type(valuation) is not dict or set(valuation)!={'basis','currency','recorded','missing','amount','sites'}
+        or valuation['basis']!='current-ek-v1' or valuation['currency']!='EUR'
+        or type(valuation['sites']) is not list):raise ValueError('Ungültiger Lagerwert.')
+    def check_counts(row,maximum):
+        recorded,missing=row['recorded'],row['missing']
+        if type(recorded) is not int or type(missing) is not int or not 0<=missing<=recorded<=maximum:
+            raise ValueError('Ungültige Preisabdeckung.')
+        amount=row['amount']
+        if not recorded or missing:
+            if amount is not None:raise ValueError('Unvollständiger Lagerwert.')
+        elif type(amount) is not str or not re.fullmatch(r'[0-9]{1,40}\.[0-9]{2}',amount):
+            raise ValueError('Ungültiger Lagerwert.')
+    check_counts(valuation,result['tracked_count'])
+    if valuation['recorded']!=result['tracked_count']:raise ValueError('Abweichende Lagerwertbasis.')
+    ids=set();expected={r['id'] for r in result['sites']}
+    for row in valuation['sites']:
+        if type(row) is not dict or set(row)!={'id','recorded','missing','amount'} or type(row['id']) is not str or row['id'] not in expected or row['id'] in ids:
+            raise ValueError('Fremder Lagerort im Lagerwert.')
+        ids.add(row['id']);check_counts(row,valuation['recorded'])
+        if row['missing']>valuation['missing']:raise ValueError('Abweichende Preisabdeckung.')
+    if ids!=expected:raise ValueError('Unvollständige Lagerort-Liste.')
+    if len(ids)==result['site_count']:
+        parts=valuation['sites']
+        if not max((r['recorded'] for r in parts),default=0)<=valuation['recorded']<=sum(r['recorded'] for r in parts):
+            raise ValueError('Abweichende Lagerwertbasis.')
+        if not max((r['missing'] for r in parts),default=0)<=valuation['missing']<=sum(r['missing'] for r in parts):
+            raise ValueError('Abweichende Preisabdeckung.')
+        if valuation['amount'] is not None:
+            # Each location and the overall value are rounded independently once.
+            with localcontext() as ctx:
+                ctx.prec=100
+                total=sum((Decimal(r['amount']) for r in parts if r['amount'] is not None),Decimal(0))
+                if abs(total-Decimal(valuation['amount']))>Decimal('0.01')*len(parts):
+                    raise ValueError('Inkonsistenter Lagerwert.')
+

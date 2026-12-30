@@ -14,14 +14,20 @@ def parse(value):
     return None
 
 
-def period(host):
+def service_fields(host):
     while host is not None:
         fields = getattr(host, 'rechnungsangaben', None)
         if fields is not None:
-            if fields.modus.currentData() != 'zeitraum': return None
-            return tuple(parse(fields.felder[k].text()) for k in ('leistungszeitraum_von','leistungszeitraum_bis'))
+            return fields
         host = host.parentWidget()
     return None
+
+
+def period(host):
+    fields = service_fields(host)
+    if fields is None or fields.modus.currentData() != 'zeitraum':
+        return None
+    return tuple(parse(fields.felder[k].text()) for k in ('leistungszeitraum_von','leistungszeitraum_bis'))
 
 
 def valid(bounds, value):
@@ -179,20 +185,22 @@ class DateDelegate(PositionDelegate):
 def render_dates(host, base):
     table = host.table
     bounds = period(host)
+    mode = getattr(host, "_positions_date_mode", "auto")
+    visible = mode == "always" or (mode == "auto" and bounds is not None)
     configure_table(table, base)
     table._allow_outside_period = existing(host)
     with QSignalBlocker(table):
         if table.columnCount() == base:
-            if bounds is None: return
+            if not visible: return
             table.setColumnCount(base+1)
             table.setHorizontalHeaderItem(base,QTableWidgetItem('Datum'))
         if getattr(table,"_date_delegate",None) is None:
             table._date_delegate=DateDelegate(table)
             table.setItemDelegateForColumn(base,table._date_delegate)
 
-        table.setColumnHidden(base, bounds is None)
+        table.setColumnHidden(base, not visible)
         header = table.horizontalHeader()
-        if bounds is not None:
+        if visible:
             header.moveSection(header.visualIndex(base), 1)
             if base == 7:
                 header.moveSection(header.visualIndex(2), 2)
@@ -200,21 +208,68 @@ def render_dates(host, base):
             header.moveSection(header.visualIndex(1), 1)
         table._column_fit.schedule()
         table._position_date_bounds = bounds
-        if bounds is None: return
+        fields = service_fields(host)
+        single_field = fields.felder.get('leistungsdatum') if fields is not None else None
+        single = single_field.text() if single_field is not None and bounds is None else ''
         for row, item in enumerate(host.items):
-            if table.isRowHidden(row):continue
+            if table.isRowHidden(row): continue
             if ist_textposition(item):
                 cell = QTableWidgetItem('')
                 cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
                 table.setItem(row,base,cell)
                 continue
-            if not item.get('leistungsdatum') and bounds[0] and not existing(host):
+            if bounds is not None and not item.get('leistungsdatum') and bounds[0] and not existing(host):
                 item['leistungsdatum'] = bounds[0].strftime('%d.%m.%Y')
-            cell = QTableWidgetItem(str(item.get('leistungsdatum','')))
-            if not valid(bounds, cell.text()):
+            value = item.get('leistungsdatum','') if bounds is not None else single or (item.get('leistungsdatum','') if fields is None else '')
+            cell = QTableWidgetItem(str(value))
+            if bounds is None:
+                cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
+                if single: cell.setToolTip('Gemeinsames Liefer-/Leistungsdatum des Dokuments.')
+            elif not valid(bounds, cell.text()):
                 cell.setForeground(QColor('#e5a84c' if existing(host) else '#e36b6b'))
                 cell.setToolTip('Datum liegt außerhalb des gültigen Leistungszeitraums.')
             table.setItem(row,base,cell)
+            if mode == "hidden" and value and table.item(row,0):
+                table.item(row,0).setToolTip("Liefer-/Leistungsdatum: " + str(value))
+
+
+def editable_date_row(item):
+    return not (ist_textposition(item) or item.get("doc_rabatt_ziel") or item.get("doc_belegrabatt_id"))
+
+
+def pick_position_date(host, row, refresh, *, allow_common=False):
+    """Native calendar; do not silently change a shared service date."""
+    from copy import deepcopy
+    from PySide6.QtWidgets import QMessageBox
+    from ui.formular_zeitfelder import datum_im_kalender_waehlen
+    if not 0 <= row < len(host.items) or not editable_date_row(host.items[row]):
+        return
+    before = deepcopy(host.items)
+    bounds = period(host)
+    fields = service_fields(host)
+    if bounds is None:
+        if not allow_common or fields is None:
+            return QMessageBox.information(host, "Leistungsdatum", "Einzelne Leistungsdaten sind im Leistungszeitraum bearbeitbar. Das gemeinsame Datum steht im Dokument.")
+        field = fields.felder["leistungsdatum"]
+        old = field.text()
+        chosen = datum_im_kalender_waehlen(host, old, titel="Gemeinsames Leistungsdatum (alle Positionen)")
+        if (chosen is not None and chosen.isValid() and host.items == before
+                and service_fields(host) is fields and period(host) is None and field.text() == old):
+            field.setText(chosen.toString("dd.MM.yyyy"))
+        return
+    if not all(bounds) or bounds[0] > bounds[1]:
+        return QMessageBox.warning(host, "Leistungszeitraum", "Bitte zuerst einen gültigen Leistungszeitraum angeben.")
+    min_date, max_date = (QDate(d.year,d.month,d.day) for d in bounds)
+    value = str(before[row].get("leistungsdatum") or bounds[0].strftime("%d.%m.%Y"))
+    chosen = datum_im_kalender_waehlen(host, value,
+        min_date=None if existing(host) else min_date, max_date=None if existing(host) else max_date,
+        titel="Leistungsdatum der Position")
+    if chosen is None or not chosen.isValid() or before != host.items or period(host) != bounds:
+        return
+    neu = chosen.toString("dd.MM.yyyy")
+    if (valid(bounds, neu) or existing(host)) and neu != before[row].get("leistungsdatum"):
+        host.items[row]["leistungsdatum"] = neu
+        refresh()
 
 
 def change_date(host, cell, base):

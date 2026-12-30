@@ -16,9 +16,11 @@ def render(record,path):
     def p(value,st=style):return Paragraph(escape(str(value or "")).replace("\n","<br/>"),st)
     def euro(wert):return f"{Decimal(str(wert)):.2f}".replace(".",",")+" EUR"
     firma=record.get("firma_snapshot") or {};emp=record.get("empfaenger") or {}
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
     story=[p("Sammelübersicht",title),p("Keine zusätzliche Rechnung · keine zusätzliche Zahlungsforderung",bold),Spacer(1,10),
            p(f"Übersicht {record.get('rechnungsnummer','')} · Stand {record.get('datum','')}"),
            p(f"Aussteller: {firma.get('name') or record.get('unternehmen_profil') or ''}"),
+           p("Issuer: " + dokument_issuer(record)),
            p(f"Empfänger: {emp.get('name','')}")]
     for zeile in emp.get("adresse_zeilen") or []:story.append(p(zeile))
     story.extend([Spacer(1,12),p("Nur die unten genannten Originalbelege bleiben einzeln zahlbar. Die Übersicht gibt deren Beträge und Steueraufteilung zum Erstellungszeitpunkt wieder.",bold),Spacer(1,8)])

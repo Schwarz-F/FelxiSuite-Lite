@@ -1,4 +1,16 @@
 {
+  "compatibility/sqlite_v8/build_patch.py": [
+    "aaaac9a5fec76b6ad87a147be802d4cc760f67372af27c4239ce4b83def0d973"
+  ],
+  "compatibility/sqlite_v8/core/legacy_sqlite/__init__.py": [
+    "47de55e9e6fc12e70d9185ab2a9ca527310d5af72d45041689c369f4df84b9e8"
+  ],
+  "compatibility/sqlite_v8/install_patch.py": [
+    "3c9ca69894ca21a5d5f752099ac5a1d96cc5d198c84bfe52aa951ca8af16fd22"
+  ],
+  "compatibility/sqlite_v8/verify_patch.py": [
+    "9470aa052fcc3215062a912efe327a2352dc6f520ea9398a37b7ea60efd1ecd8"
+  ],
   "core/anpassbarkeit_registry.py": [
     "92f4544ab11352a9956ab1955a36c6c43e7906690050374d3ccea1573f1ca29b"
   ],

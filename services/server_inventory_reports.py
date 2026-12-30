@@ -10,4 +10,6 @@ def allowed(client,session):
 def fetch(client,session,period):
     if not allowed(client,session):raise ServerError('WWS-Berichte nicht freigegeben.',403)
     if period not in PERIODS.values():raise ValueError('Ungültiger Berichtszeitraum.')
-    return client._request('GET','/inventory/reports',session=session,params={'period':period})
+    params={'period':period}
+    if 'inventory_reports_current_ek' in client.features and 'resource.read' in session.permissions:params['valuation']='current-ek-v1'
+    return client._request('GET','/inventory/reports',session=session,params=params)

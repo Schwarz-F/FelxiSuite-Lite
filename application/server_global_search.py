@@ -45,7 +45,10 @@ def search(client, session, query):
         source=ServerOrderDraftDataSource();ticket=source.begin(session)
         if client.internal_order_read_allowed(session):
             source.enable_confirmed_read(session)
-            if client.followup_allowed(session):source.enable_followup_read(session)
+            if client.followup_allowed(session):
+                source.enable_followup_read(session)
+                if "invoice_drafts" in client.features:source.enable_invoice_read(session)
+                if "standalone_invoice_drafts" in client.features:source.enable_standalone_invoice_read(session)
             from services.server_confirmation_archive import allowed
             if allowed(client,session):source.enable_archive_read(session)
             result=client.order_overview(session)
@@ -56,7 +59,7 @@ def search(client, session, query):
             kind=row.get("kind") or ("Interner Serverauftrag" if row["status"]=="confirmed_internal" else "Auftragsentwurfsstand")
             number=row.get("number") or ""
             date=row.get("document_date") or row.get("confirmed_at","")
-            state={"draft":"Entwurfsstand","confirmed_internal":"Intern bestätigt","followup_draft":"Intern archiviert" if row.get("archive_number") else "Entwurf"}[row["status"]]
+            state={"draft":"Entwurfsstand","confirmed_internal":"Intern bestätigt","followup_draft":"Intern archiviert" if row.get("archive_number") else "Entwurf","invoice_draft":"Rechnungsentwurf"}[row["status"]]
             if _matches(q,kind,number,row.get("parent_number"),row["name"],row["kundennr"],date,state):
                 extra=f"{Decimal(row['gross']):.2f} EUR" if row["gross"] else ""
                 add("Beleg",f"{kind} {number}".strip(),f"{row['name']} · {date} · {state}",extra,"order-drafts",row["id"],row["revision"])

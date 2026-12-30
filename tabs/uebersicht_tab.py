@@ -274,6 +274,9 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         if data_source is None:
             self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
             self.tree.customContextMenuRequested.connect(self._context_menu)
+        else:
+            self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+            self.tree.customContextMenuRequested.connect(self._server_clarification_menu)
         self.tree.setColumnCount(12)
         self.tree.setHeaderLabels(
             ["Nummer", "Typ", "Empfänger/Info", "Unternehmen", "Datum",
@@ -338,8 +341,14 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         self._server_draft_source = source
         self.refresh()
 
+    def _server_order_view_active(self):
+        """Hidden sibling or another task page cannot supply a command target."""
+        if not callable(getattr(self.app,'_active_order_view',None)):return True
+        shell=getattr(self.app,'tabs',None)
+        return shell is not None and shell.currentWidget() is self
+
     def server_draft_selection(self):
-        if self._server_draft_source is None:
+        if self._server_draft_source is None or not self._server_order_view_active():
             return None
         selected = self.tree.selectedItems()
         if len(selected)!=1:
@@ -347,37 +356,69 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         return self._server_draft_source.row(selected[0].data(0,Qt.UserRole))
 
     def server_confirmed_selection(self):
-        if self._server_draft_source is None:return None
+        if self._server_draft_source is None or not self._server_order_view_active():return None
         selected=self.tree.selectedItems()
         return self._server_draft_source.confirmed_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
 
     def server_followup_selection(self):
-        if self._server_draft_source is None:return None
+        if self._server_draft_source is None or not self._server_order_view_active():return None
         selected=self.tree.selectedItems()
         return self._server_draft_source.followup_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
 
+    def server_invoice_selection(self):
+        if self._server_draft_source is None or not self._server_order_view_active():return None
+        selected=self.tree.selectedItems()
+        return self._server_draft_source.invoice_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
+
+    def server_creditor_selection(self):
+        if self._server_draft_source is None or not self._server_order_view_active():return None
+        selected=self.tree.selectedItems()
+        return self._server_draft_source.creditor_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
+
+    def server_travel_contract_invoice_selection(self):
+        if self._server_draft_source is None or not self._server_order_view_active():return None
+        selected=self.tree.selectedItems()
+        return self._server_draft_source.travel_contract_invoice_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
+
+    def server_travel_contract_selection(self):
+        if self._server_draft_source is None or not self._server_order_view_active():return None
+        selected=self.tree.selectedItems()
+        return self._server_draft_source.travel_contract_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
+
+    def server_travel_selection(self):
+        if self._server_draft_source is None or not self._server_order_view_active():return None
+        selected=self.tree.selectedItems()
+        return self._server_draft_source.travel_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
+
+    def server_contract_selection(self):
+        if self._server_draft_source is None or not self._server_order_view_active():return None
+        selected=self.tree.selectedItems()
+        return self._server_draft_source.contract_row(selected[0].data(0,Qt.UserRole)) if len(selected)==1 else None
+
     def server_draft_edit(self):
-        action = getattr(self.app,"_shared_show_followup" if self.server_followup_selection() else
+        if not self._server_order_view_active():return
+        action = getattr(self.app,"_shared_show_travel_contract_invoice" if self.server_travel_contract_invoice_selection() else "_shared_show_travel_contract" if self.server_travel_contract_selection() else "_shared_show_creditor" if self.server_creditor_selection() else "_shared_show_travel" if self.server_travel_selection() else "_shared_show_contract" if self.server_contract_selection() else "_shared_show_standalone_invoice" if self.server_invoice_selection() else "_shared_show_followup" if self.server_followup_selection() else
                          "_shared_show_confirmed_order" if self.server_confirmed_selection() else "_shared_edit_order",None)
         if self._server_draft_source is not None and callable(action):
             action()
 
     def select_server_draft(self, ident):
         if ((self._server_draft_source.confirmed_row(ident) and self.konto_filter.currentData()=="draft")
-                or ((self._server_draft_source.row(ident) or self._server_draft_source.followup_row(ident)) and self.konto_filter.currentData()=="confirmed_internal")):
+                or ((self._server_draft_source.row(ident) or self._server_draft_source.followup_row(ident) or self._server_draft_source.invoice_row(ident) or self._server_draft_source.contract_row(ident) or self._server_draft_source.creditor_row(ident) or self._server_draft_source.travel_contract_row(ident) or self._server_draft_source.travel_contract_invoice_row(ident)) and self.konto_filter.currentData()=="confirmed_internal")):
             self.konto_filter.setCurrentIndex(0)
+        if self.konto_filter.currentData()=="creditor_invoice_draft" and not self._server_draft_source.creditor_row(ident):self.konto_filter.setCurrentIndex(0)
+        if self.konto_filter.currentData()=="debitor_invoice_draft" and not (self._server_draft_source.invoice_row(ident) or self._server_draft_source.travel_contract_invoice_row(ident) or (self._server_draft_source.followup_row(ident) or {}).get("kind")=="Rechnung"):self.konto_filter.setCurrentIndex(0)
+        if self.konto_filter.currentData()=="contract_draft" and not (self._server_draft_source.contract_row(ident) or self._server_draft_source.travel_contract_row(ident)):self.konto_filter.setCurrentIndex(0)
+        if self.konto_filter.currentData()=="travel_draft" and not self._server_draft_source.travel_row(ident):self.konto_filter.setCurrentIndex(0)
+        if self._server_draft_source.travel_row(ident) and self.konto_filter.currentData() in ("contract_draft","confirmed_internal"):self.konto_filter.setCurrentIndex(0)
         self.refresh()
-        for i in range(self.tree.topLevelItemCount()):
-            node=self.tree.topLevelItem(i)
+        def select(node,ancestors=()):
             if node.data(0,Qt.UserRole)==ident:
-                self.tree.setCurrentItem(node)
-                break
-            for j in range(node.childCount()):
-                child=node.child(j)
-                if child.data(0,Qt.UserRole)==ident:
-                    self.tree.expand(self.tree.model().index_for_item(node))
-                    self.tree.setCurrentItem(child)
-                    return
+                for parent in ancestors:self.tree.expand(self.tree.model().index_for_item(parent))
+                self.tree.setCurrentItem(node);return True
+            return any(select(node.child(j),ancestors+(node,)) for j in range(node.childCount()))
+        for i in range(self.tree.topLevelItemCount()):
+            if select(self.tree.topLevelItem(i)):break
 
     def _refresh_server_drafts(self):
         if not hasattr(self, "tree"):
@@ -402,22 +443,48 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
             self.firma_combo.clear()
             if source.company():
                 self.firma_combo.addItem(source.company())
+        split=getattr(self.app,'server_order_view_split',lambda:False)()
+        finance=split and self.bereich=='finanzen'
+        invoices=bool(getattr(source,'allow_invoice',False) or getattr(source,'allow_standalone_invoice',False) or getattr(source,'allow_creditor',False))
         with QSignalBlocker(self.konto_filter):
             target=[("Alle Serveraufträge","all"),("Entwurfsstände","draft"),("Intern bestätigt","confirmed_internal")] if source.allow_confirmed else [("Server-Entwurfsstände","draft")]
+            if getattr(source,"allow_contracts",False) and not finance:
+                if not source.allow_confirmed:target=[("Alle Serveraufträge","all"),("Entwurfsstände","draft")]
+                target.append(("Verträge","contract_draft"))
+            if getattr(source,"allow_travel",False) and not finance:
+                if not source.allow_confirmed and not getattr(source,"allow_contracts",False):target=[("Alle Serveraufträge","all"),("Entwurfsstände","draft")]
+                target.append(("Reiseplanungen","travel_draft"))
+            if getattr(source,"allow_creditor",False) and not split:
+                if target[0][1]!="all":target.insert(0,("Alle Belegstände","all"))
+                if source.allow_invoice or source.allow_standalone_invoice:target.append(("Debitoren (Entwürfe)","debitor_invoice_draft"))
+                target.append(("Kreditoren (Entwürfe)","creditor_invoice_draft"))
+            if finance:
+                target=[("Rechnungsentwürfe","all")] if invoices else [("Finanzbelege noch nicht angebunden","unavailable")]
+                if getattr(source,"allow_creditor",False):
+                    if source.allow_invoice or source.allow_standalone_invoice:target.append(("Debitoren (Entwürfe)","debitor_invoice_draft"))
+                    target.append(("Kreditoren (Entwürfe)","creditor_invoice_draft"))
+            elif invoices and not split and source.allow_confirmed:target[0]=("Alle Belegstände","all")
             if [self.konto_filter.itemData(i) for i in range(self.konto_filter.count())]!=[v for _,v in target]:
                 self.konto_filter.clear()
                 for label,value in target:self.konto_filter.addItem(label,value)
             self.konto_filter.setEnabled(source.allow_confirmed)
         with QSignalBlocker(self.e_status):
             self.e_status.setItemText(0,"Alle" if source.allow_confirmed else "Entwurfsstand")
+        self.konto_filter.setEnabled((source.allow_confirmed or getattr(source,"allow_contracts",False) or getattr(source,"allow_travel",False) or getattr(source,"allow_creditor",False)) and (not finance or getattr(source,"allow_creditor",False)))
         query = self.e_search.text().strip().casefold()
         status = self.konto_filter.currentData()
         with _baum_gebuendelt(self.tree, reset=True):
             self.tree.clear()
             parents={}
-            for row in sorted(source.rows(),key=lambda r:r["status"]=="followup_draft"):
-                if status not in ("all",row["status"]) and not (status=="draft" and row["status"]=="followup_draft"):continue
-                if query and query not in " ".join((row["name"],row["kundennr"],row["company"],row.get("number",""),row.get("parent_number",""),row.get("kind",""))).casefold():
+            # Only actual, validated draft invoices belong in the split
+            # finance view. Order and confirmation amounts are NOT revenue.
+            rows=source.rows() if split or self.bereich=='finanzen' else []
+            def invoice(row):return row.get("status") in ("followup_draft","invoice_draft","creditor_invoice_draft","travel_contract_invoice_draft") and row.get("kind")=="Rechnung"
+            if finance:rows=[row for row in rows if invoices and invoice(row)]
+            elif split:rows=[row for row in rows if not invoice(row)]
+            for row in sorted(rows,key=lambda r:2 if r["status"]=="travel_contract_invoice_draft" else int(r["status"] in ("followup_draft","contract_draft","travel_contract_draft"))):
+                if status not in ("all",row["status"]) and not (status=="draft" and row["status"] in ("followup_draft","invoice_draft","contract_draft","travel_draft","creditor_invoice_draft","travel_contract_draft","travel_contract_invoice_draft")) and not (status=="contract_draft" and row["status"]=="travel_contract_draft") and not (status=="debitor_invoice_draft" and invoice(row) and row["status"]!="creditor_invoice_draft"):continue
+                if query and query not in " ".join((row["name"],row["kundennr"],row["company"],row.get("number",""),row.get("parent_number",""),row.get("kind",""),row.get("typ",""),row.get("original_number",""),row.get("destination",""))).casefold():
                     continue
                 from decimal import Decimal
                 from ui.kit import fmt_eur
@@ -428,28 +495,70 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
                     stamp=datetime.fromisoformat(row["confirmed_at"]).astimezone(timezone.utc)
                     node=BelegBaumKnoten([row["number"],"Interner Serverauftrag",row["name"],row["company"],
                         stamp.strftime("%d.%m.%Y"),stamp.strftime("%H:%M UTC"),"",gross,"","","Intern bestätigt",""])
+                elif row["status"]=="travel_draft":
+                    state="Entwurf"
+                    summary=source.clarification_summary(row['id'],row['revision']) if source.allow_clarifications else None
+                    if source.allow_clarifications:
+                        if summary is None:state+=" | Klärungen nicht verfügbar"
+                        else:
+                            if summary['matching_open']:state+=f" | {summary['matching_open']} offen"
+                            if summary['stale_open']:state+=f" | {summary['stale_open']} offen (älterer Planstand)"
+                    node=BelegBaumKnoten(["","Reiseplanung (Entwurf)",row["name"]+(" | "+row["typ"] if row["typ"] else ""),row["company"],"","","","","","",state,""])
+                    if summary and summary['matching_open']:
+                        node.setData(0,Qt.AccessibleDescriptionRole,"Offene firmeninterne Klärung zum aktuellen Planstand")
+                elif row["status"]=="travel_contract_draft":
+                    info=f'{row["name"]} | {row["destination"]} | Planungsrevision {row["parent_revision"]} | Schätzung {row["estimated_total"]}'
+                    node=BelegBaumKnoten(["","Reisevertrag (Entwurf)",info,row["company"],"","","","","","","Unverbindlicher Entwurf",""])
+                elif row["status"]=="contract_draft":
+                    info=row["name"]+ (" | Auftrag "+row["parent_number"] if row["parent_number"] and row["parent_id"] not in parents else "")
+                    node=BelegBaumKnoten(["",row["typ"]+" (Entwurf)",info,row["company"],"","","","","","","Entwurf",""])
+                elif row["status"]=="creditor_invoice_draft":
+                    from datetime import date
+                    stamp=date.fromisoformat(row["document_date"]).strftime("%d.%m.%Y") if row["document_date"] else ""
+                    node=BelegBaumKnoten([row["original_number"],"Eingangsrechnung (Entwurf)",row["name"],row["company"],stamp,"","",gross,"","","Entwurf",""])
+                elif row["status"]=="travel_contract_invoice_draft":
+                    from datetime import date
+                    stamp=date.fromisoformat(row["document_date"]).strftime("%d.%m.%Y") if row["document_date"] else ""
+                    info=row["name"]+" | Reisevertragsentwurf"
+                    node=BelegBaumKnoten(["","Rechnung (Entwurf)",info,row["company"],stamp,"","",gross,"","","Entwurf",""])
+                elif row["status"]=="invoice_draft":
+                    from datetime import date
+                    stamp=date.fromisoformat(row["document_date"]).strftime("%d.%m.%Y") if row.get("document_date") else ""
+                    test_no=row.get("rehearsal_number","")
+                    node=BelegBaumKnoten([test_no,"Rechnung (Ausstellungstest)" if test_no else "Rechnung (Entwurf)",row["name"],row["company"],stamp,"","",gross,"","","Nicht zahlbarer Test" if test_no else "Entwurf",""])
                 elif row["status"]=="followup_draft":
                     info=row["name"] if row["parent_id"] in parents else row["name"]+" | Auftrag "+row["parent_number"]
                     from datetime import date
                     stamp=date.fromisoformat(row["document_date"]).strftime("%d.%m.%Y") if row.get("document_date") else ""
                     archive_no=row.get("archive_number", "")
-                    node=BelegBaumKnoten([archive_no,row["kind"]+ ("" if archive_no else " (Entwurf)"),info,row["company"],
-                                        stamp,"","",gross,"","","Intern archiviert" if archive_no else "Entwurf",""])
+                    test_no=row.get("rehearsal_number","")
+                    node=BelegBaumKnoten([test_no or archive_no,row["kind"]+ (" (Ausstellungstest)" if test_no else "" if archive_no else " (Entwurf)"),info,row["company"],
+                                        stamp,"","",gross,"","","Nicht zahlbarer Test" if test_no else "Intern archiviert" if archive_no else "Entwurf",""])
                 else:
                     node = BelegBaumKnoten(["", "Auftragsentwurfsstand", row["name"], row["company"],
                                             "", "", "", gross, "", "", "Entwurfsstand", ""])
                 node.setData(0,Qt.UserRole,row["id"])
-                parent=parents.get(row.get("parent_id")) if row["status"]=="followup_draft" else None
+                parent=parents.get(row.get("parent_id")) if row["status"] in ("followup_draft","contract_draft","travel_contract_draft","travel_contract_invoice_draft") else None
                 if parent is not None:parent.addChild(node)
                 else:self.tree.addTopLevelItem(node)
-                if row["status"]=="confirmed_internal":parents[row["id"]]=node
+                if row["status"] in ("confirmed_internal","travel_draft","travel_contract_draft"):parents[row["id"]]=node
                 if selected_id is not None and row["id"]==selected_id:restored=node
+        self.tree.model().reise_hinweise_setzen({r['id'] for r in rows if r['status']=='travel_draft' and source.allow_clarifications and
+            (source.clarification_summary(r['id'],r['revision']) or {}).get('matching_open',0)>0} if rows else set())
         for identity in expanded:
             parent=parents.get(identity)
             if parent is not None and parent.childCount():self.tree.expand(self.tree.model().index_for_item(parent))
         if restored is not None:
             if restored.parent() is not None:self.tree.expand(self.tree.model().index_for_item(restored.parent()))
             self.tree.setCurrentItem(restored)
+        if finance:
+            if invoices:
+                self.lbl_offen.setText("Rechnungsentwürfe | Keine Forderungs- oder Zahlungssalden angebunden"+(" | Liste begrenzt" if source.truncated else ""))
+                self.tree.setToolTip("Gespeicherte Rechnungsentwürfe, ohne verbindliche Ausstellung, Nummer, Zahlung oder Buchung.")
+            else:
+                self.lbl_offen.setText("Zentrale Finanzbelege noch nicht angebunden.")
+                self.tree.setToolTip("Keine ausgestellten Finanzbelege oder Zahlungen in dieser zentralen Datenquelle.")
+            return
         self.lbl_offen.setText(("Entwürfe / intern bestätigte Aufträge · " if source.allow_confirmed else "Nur Entwurfsstände · ") + ("Lesen" if source.read_only else "Entwürfe bearbeiten") +
                                (" · Liste begrenzt" if source.truncated else ""))
         self.tree.setToolTip("Gespeicherte Serverstände; intern bestätigte Aufträge ohne externe Ausstellung, Zahlung oder Lagerwirkung." if source.allow_confirmed else "Nur gespeicherte Server-Entwurfsstände; keine ausgestellten Aufträge.")
@@ -481,6 +590,17 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         timer.start()
 
     # ================================================== Neu-Aktionen
+    def _server_clarification_menu(self,pos):
+        source=self._server_draft_source
+        if not source or not source.allow_clarifications or not self._server_order_view_active():return
+        item=self.tree.itemAt(pos)
+        if not item or not source.travel_row(item.data(0,Qt.UserRole)):return
+        if item not in self.tree.selectedItems():self.tree.setCurrentItem(item)
+        if self.server_travel_selection() is None:return
+        from ui.server_travel_clarification_view import open_shared
+        menu=QMenu(self);menu.addAction("Firmeninterne Rückmeldungen / Klärungen …",lambda:open_shared(self.app))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
     def _context_menu(self, pos):
         item = self.tree.itemAt(pos)
         menu = QMenu(self)
@@ -505,6 +625,13 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
             menu.addSeparator()
             menu.addAction("Neuer Auftrag", self.neue_bestellung)
             menu.addAction("Neues Dokument", self.neues_dokument)
+        elif item is not None and item.data(0, Qt.UserRole + 1) is not None:
+            if item not in self.tree.selectedItems():
+                self.tree.setCurrentItem(item)
+            menu.addAction("Vorschau öffnen", self._doppelklick_aktuell)
+            menu.addAction("Als PDF exportieren", self._pdf_export_aktuell)
+            menu.addAction("Drucken", self.drucken_action)
+            menu.addAction("Per E-Mail senden", self.email_action)
         elif item is None or not item.data(0, Qt.UserRole):
             menu.addAction("Neues Dokument", self.neues_dokument)
             menu.addAction("Neuer Auftrag", self.neue_bestellung)
@@ -665,6 +792,91 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
                 return gefunden[0]
         return next((r for r in records if r.get("id") == identifier), None)
 
+    def _mahnungszeile(self):
+        item = getattr(self, "_kontext_item", None)
+        if item is not None:
+            return item if item.data(0, Qt.UserRole + 1) is not None else None
+        items = self.tree.selectedItems()
+        if len(items) == 1 and items[0].data(0, Qt.UserRole + 1) is not None:
+            return items[0]
+        return None
+
+    def _mahnung_archiv(self, item):
+        from pathlib import Path
+        from ui.belegbaum_auswahl import mahnungsidentitaet
+        rid, stufe = item.data(0, Qt.UserRole), item.data(0, Qt.UserRole + 1)
+        fassung = item.data(0, Qt.UserRole + 25)
+        records = [r for r in self.app.belege_records if r.get("id") == rid]
+        if len(records) != 1:
+            raise ValueError("Die zugehörige Rechnung ist nicht eindeutig verfügbar.")
+        record = records[0]
+        kandidaten = [m for m in record.get("mahnungen", ()) if str(m.get("stufe")) == str(stufe)
+                      and (fassung is None or mahnungsidentitaet(m) == tuple(fassung))]
+        if len(kandidaten) != 1:
+            raise ValueError("Die ausgewählte Mahnungsfassung ist nicht eindeutig verfügbar.")
+        mahnung = kandidaten[0]
+        nummer = mahnung.get("nummer") or f"M-{stufe}{record.get('rechnungsnummer', '')}"
+        if not mahnung.get("pdf_pfad"):
+            raise ValueError(f"Für {nummer} wurde keine PDF-Datei archiviert.")
+        pfad = Path(mahnung["pdf_pfad"])
+        if not pfad.is_file() or pfad.stat().st_size == 0:
+            raise ValueError(f"Die archivierte PDF-Datei zu {nummer} fehlt.")
+        with pfad.open("rb") as f:
+            if f.read(5) != b"%PDF-":
+                raise ValueError(f"Die archivierte Datei zu {nummer} ist keine PDF.")
+        return nummer, pfad
+
+    def _mahnung_ausgabe(self, item, aktion, erwartet=None):
+        recht = "auftraege.drucken" if aktion == "drucken" else "auftraege.pdf_export"
+        if not getattr(self.app, "_aktion_erlaubt", lambda _key: True)(recht):
+            return
+        if getattr(self.app, "_gesperrt", False) or getattr(self.app, "_logged_out", False):
+            return
+        try:
+            nummer, pfad = self._mahnung_archiv(item)
+            if erwartet is not None and (nummer, pfad) != erwartet:
+                raise ValueError("Die Mahnungsfassung wurde geändert. Bitte erneut öffnen.")
+            if aktion == "drucken":
+                return self.app.druck_service._print_pdf_native(str(pfad))
+            from pathlib import Path
+            from PySide6.QtWidgets import QFileDialog
+            from PySide6.QtCore import QSaveFile, QIODevice
+            ziel, _ = QFileDialog.getSaveFileName(self, "Mahnung als PDF exportieren",
+                                                   f"{nummer}.pdf", "PDF (*.pdf)")
+            if not ziel:
+                return
+            if (self._mahnung_archiv(item) != (nummer, pfad)
+                    or getattr(self.app, "_gesperrt", False)
+                    or getattr(self.app, "_logged_out", False)
+                    or not getattr(self.app, "_aktion_erlaubt", lambda _key: True)(recht)):
+                raise ValueError("Die Auswahl oder Berechtigung hat sich geändert.")
+            datei = Path(ziel)
+            if datei.resolve() == pfad.resolve() or (datei.exists() and datei.samefile(pfad)):
+                raise ValueError("Das archivierte Original darf nicht überschrieben werden.")
+            daten = pfad.read_bytes()
+            out = QSaveFile(str(datei))
+            if not out.open(QIODevice.WriteOnly) or out.write(daten) != len(daten) or not out.commit():
+                raise OSError("Die PDF-Datei konnte nicht gespeichert werden.")
+            return str(datei)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Mahnung", str(exc))
+
+    def _mahnung_vorschau(self, item):
+        try:
+            nummer, pfad = self._mahnung_archiv(item)
+        except (ValueError, OSError) as exc:
+            return QMessageBox.warning(self, "Mahnung", str(exc))
+        from ui.vorschau_dialog import VorschauDialog
+        aktionen = {}
+        darf = getattr(self.app, "_aktion_erlaubt", lambda _key: True)
+        for aktion, recht in (("drucken", "auftraege.drucken"), ("exportieren", "auftraege.pdf_export")):
+            if darf(recht):
+                aktionen[aktion] = lambda a=aktion: self._mahnung_ausgabe(item, a, (nummer, pfad))
+        dlg = VorschauDialog(self.app, {"typ": "Mahnung"}, self, festes_pdf=str(pfad),
+                             pdf_aktionen=aktionen, titel=f"Mahnung {nummer} – Vorschau")
+        dlg.exec()
+        dlg.deleteLater()
+
     def _doppelklick_aktuell(self):
         item = getattr(self, "_kontext_item", None)
         if item is None:
@@ -674,6 +886,10 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
             self._doppelklick(item, 0)
 
     def _pdf_export_aktuell(self):
+        if (item := self._mahnungszeile()) is not None:
+            return self._mahnung_ausgabe(item, "exportieren")
+        if any(i.data(0, Qt.UserRole + 1) is not None for i in self.tree.selectedItems()):
+            return
         record = self._kontext_record()
         if record is None:
             recs = self._get_selected_belege(quiet=True)
@@ -684,6 +900,8 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
     def _word_oeffnen_aktuell(self):
         """Markierten Beleg als .docx exportieren und in Word öffnen
         (nur wenn der Dokumenttyp Word-Bearbeitung erlaubt)."""
+        if self._mahnungszeile() is not None:
+            return QMessageBox.information(self, "Word-Bearbeitung", "Die archivierte Mahnungs-PDF ist nicht bearbeitbar.")
         record = self._kontext_record()
         if record is None:
             recs = self._get_selected_belege(quiet=True)
@@ -843,6 +1061,8 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         return super().eventFilter(obj, event)
 
     def _e_rechnung_auswahl(self):
+        if self._mahnungszeile() is not None:
+            return None
         records = self._get_selected_belege(quiet=True)
         if len(records) == 1 and records[0].get("typ") == "Rechnung":
             rec = records[0]
@@ -859,11 +1079,14 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
             exportieren(self, rec, render_pdf=self.app.pdf_service.build_record_pdf)
 
     def _bearbeitbarer_beleg(self):
+        if self._mahnungszeile() is not None:
+            return None
         records = self._get_selected_belege(quiet=True)
         if len(records) == 1:
             record = records[0]
             if (record.get("status") not in ("storniert", "abgebrochen")
-                    and record.get("typ") not in ("Storno", "Abbruch") and not ist_sammelbeleg(record)):
+                    and record.get("typ") not in ("Storno", "Abbruch") and not ist_sammelbeleg(record)
+                    and not record.get("rueckzahlung_fuer_id")):
                 return record
         return None
 
@@ -892,6 +1115,8 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
                 haupt.reise_hinweise_aktualisieren()
 
     def _doppelklick(self, item, _col):
+        if item.data(0, Qt.UserRole + 1) is not None:
+            return self._mahnung_vorschau(item)
         if vertrag := item.data(0, VERTRAGSROLLE):
             self._vertragszeile_oeffnen(vertrag)
             return
@@ -954,6 +1179,10 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         return best, docs
 
     def drucken_action(self):
+        if (item := self._mahnungszeile()) is not None:
+            return self._mahnung_ausgabe(item, "drucken")
+        if any(i.data(0, Qt.UserRole + 1) is not None for i in self.tree.selectedItems()):
+            return
         sel = self._get_selected_belege(quiet=True)
         if sel and sel[0].get("typ") == "Bestellung":
             best, docs = self._bestellung_kontext()
@@ -978,9 +1207,14 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
         self.app.print_record()
 
     def email_action(self):
-        ausgewaehlt = self.tree.selectedItems()
-        if ausgewaehlt and ausgewaehlt[0].data(0, Qt.UserRole + 1):
-            return self.app.email_record()
+        if (item := self._mahnungszeile()) is not None:
+            rid = item.data(0, Qt.UserRole)
+            rec = next((r for r in self.app.belege_records if r.get("id") == rid), None)
+            if rec is not None:
+                return self.app.mail_service.email_for_record(rec, mahn_stufe=item.data(0, Qt.UserRole + 1))
+            return
+        if any(i.data(0, Qt.UserRole + 1) is not None for i in self.tree.selectedItems()):
+            return
         sel = self._get_selected_belege(quiet=True)
         best, docs = self._bestellung_kontext()
         if best is not None and docs:
@@ -1078,6 +1312,8 @@ class UebersichtTab(UebersichtBelegaktionen, UebersichtZahlungen,
             if any(id(q) not in berechtigt for q in quellen):raise ValueError("Die Quellen wurden geändert oder sind nicht mehr vollständig unbezahlt/eindeutig.")
             nr=self.app._make_belegnr(SAMMELTYP)
             rec=sammeluebersicht(quellen,nr,index=index)
+            from integrations.reportlab_designer.vendor.issuer import session_issuer
+            rec["ersteller"] = rec["bearbeiter"] = session_issuer(getattr(self.app, "session", None))
             rec["unternehmen_profil"]=firma
             batch=BelegBatch(aktuell)
             batch.hinzufuegen(rec)

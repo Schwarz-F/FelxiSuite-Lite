@@ -132,9 +132,12 @@ def validate_editor_write(editor, *, draft=False):
     number = field.text().strip()
     if not number:
         return True
-    raw_numbers = {number, number.removesuffix("-ENTWURF")}
+    from core.entwurfsablage import ohne_entwurfsmarker, entwurfsnummer, ist_entwurf
+    raw_numbers = {number}
+    if ist_entwurf(getattr(editor, "rec", None)):
+        raw_numbers.add(ohne_entwurfsmarker(number))
     if draft or getattr(editor,"typ",None) == "Bestellung":
-        raw_numbers.add(number.removesuffix("-ENTWURF") + "-ENTWURF")
+        raw_numbers.add(entwurfsnummer(number))
     for record in getattr(app, "belege_records", []):
         if _identity(record) == identity:
             continue

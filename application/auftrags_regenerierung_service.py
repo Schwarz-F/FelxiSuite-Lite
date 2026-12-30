@@ -108,10 +108,12 @@ def regeneriere_automatische_dokumente(
         )
         # Eine Neugenerierung ist kein erneutes Ausstellen der alten Signatur.
         # Ein alter Beleg bleibt mit seinen Signaturdaten für Prüfungen erhalten.
-        for schluessel in ('tse_info', 'tse_daten', 'tse_signatur', 'tse_signature',
+        for schluessel in ('tse', 'kasse', 'tse_info', 'tse_daten', 'tse_signatur', 'tse_signature',
                            'signatur', 'signaturdaten', 'signed_at', 'storno_fuer',
                            'quittung_fuer', 'mail_versendet_am'):
             neu.pop(schluessel, None)
+        for schluessel in list(neu):
+            if schluessel.startswith('tse_'):neu.pop(schluessel)
         gesamt = sum(float(i.get('menge') or 0) * float(i.get('preis') or 0)
                      for i in neu['items'])
         neu['gesamtbetrag'] = gesamt if cfg.get('zaehlt_betrag') else 0.0

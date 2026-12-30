@@ -10,4 +10,4 @@ def create_workspace_shell(mode, *, presentation_preferences=None, persist_prese
         return RibbonShell(presentation_preferences=presentation_preferences,
                            persist_presentation=persist_presentation)
     from ui.shell import SidebarShell
-    return SidebarShell()
+    return SidebarShell(persist_presentation=persist_presentation)

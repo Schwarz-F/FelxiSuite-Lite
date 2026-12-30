@@ -80,11 +80,15 @@ MONO = '"IBM Plex Mono", Consolas, monospace'
 STATUS_LABELS = {"bezahlt": "Bezahlt", "teilweise": "Teilweise",
                  "ausstehend": "Ausstehend", "storniert": "Storniert",
                  "entwurf": "Entwurf", "abgebrochen": "Abgebrochen",
-                 "offen": "Offen", "ausgestellt": "Ausgestellt"}
+                 "offen": "Offen", "ausgestellt": "Ausgestellt", "zu bezahlen": "Zu bezahlen",
+                 "rueckzahlung_offen": "Rückzahlung offen", "rueckzahlung_teilweise": "Teilweise rückgezahlt",
+                 "rueckgezahlt": "Rückgezahlt", "rueckzahlung_pruefen": "Rückzahlung prüfen"}
 STATUS_COLORS = {"bezahlt": ST_PAID, "teilweise": ST_PARTIAL,
                  "ausstehend": ST_PENDING, "storniert": ST_CANCELLED,
                  "entwurf": ST_DRAFT, "abgebrochen": ST_PENDING,
-                 "offen": ST_PARTIAL, "ausgestellt": ST_ISSUED}
+                 "offen": ST_PARTIAL, "ausgestellt": ST_ISSUED, "zu bezahlen": ST_PARTIAL,
+                 "rueckzahlung_offen": ST_PARTIAL, "rueckzahlung_teilweise": ST_PARTIAL,
+                 "rueckgezahlt": ST_PAID, "rueckzahlung_pruefen": ST_PENDING}
 
 TAGESZEIT = [(5, "Guten Morgen"), (11, "Guten Tag"),
              (17, "Guten Abend"), (22, "Guten Abend")]
@@ -448,6 +452,12 @@ class DashboardTab(QWidget):
         for action in (self.b_rechnung, self.b_kasse, self.btn_kasse_oeffnen):
             action.setEnabled(False)
             action.setToolTip(absent)
+        invoice_available = getattr(self.app, 'dashboard_invoice_create_available', None)
+        cash_available = getattr(self.app, 'dashboard_cash_available', None)
+        self.b_rechnung.setEnabled(bool(invoice_available and invoice_available()))
+        self.b_rechnung.setToolTip("Neuer unverbindlicher Rechnungsentwurf" if self.b_rechnung.isEnabled() else absent)
+        self.b_kasse.setEnabled(bool(cash_available and cash_available()))
+        self.b_kasse.setToolTip("Zur ungebuchten Kassenvorbereitung" if self.b_kasse.isEnabled() else absent)
         can_new = getattr(self.app, 'dashboard_customer_create_available', None)
         self.b_kunde.setEnabled(bool(self._server_can('customers', 'write') and can_new and can_new()))
         self.b_kunde.setToolTip("Neuer Kunde" if self.b_kunde.isEnabled() else "Kundenanlage nicht freigegeben.")
@@ -457,7 +467,8 @@ class DashboardTab(QWidget):
         self.lbl_kasse_status.setStyleSheet(f"color: {TEXT_DIM}; font-weight: 600; font-size: 13px;")
         self.lbl_kasse_sub.setText(absent)
         self._server_unavailable(self.faell_lay, absent)
-        self._server_unavailable(self.warn_lay, absent)
+        warning_absent="Bestandswarnungen konnten nicht verifiziert werden." if source.stock_enabled and source.loaded else absent
+        self._fill_server_warnings(source.stock_warnings(),warning_absent)
         self._clear_layout(self.wo_lay)
         customer_week = counts.get('customers_created_7d')
         formatted = format(customer_week, ',d').replace(',', '.') if customer_week is not None else '—'
@@ -482,6 +493,31 @@ class DashboardTab(QWidget):
         self._builtin_grid['warnungen'].setToolTip('\n'.join((count_tooltip('products', 'Artikel gesamt'),
                                                             count_tooltip('suppliers', 'Lieferanten gesamt'))))
         self._arrange_grid()
+
+    def _fill_server_warnings(self,snapshot,absent):
+        if snapshot is None:
+            self._server_unavailable(self.warn_lay,absent)
+            return
+        self._clear_layout(self.warn_lay)
+        from decimal import Decimal
+        def quantity(value):
+            amount=Decimal(value)
+            if amount and amount.adjusted() < -6:return str(amount.normalize())
+            return format(amount,'f').rstrip('0').rstrip('.') if '.' in value else value
+        for item in snapshot['items']:
+            number=quantity(item['on_hand']) or '0'
+            row=self._row(item['name'],f"Bestand: {number} Stk.",ST_PENDING)
+            row.setProperty('serverStockWarning',True)
+            for label in row.findChildren(QLabel):
+                label.setTextFormat(Qt.PlainText)
+                label.setToolTip('')
+            row.setToolTip(f"Mindestbestand: {quantity(item['minimum']) or '0'} Stk.")
+            self.warn_lay.addWidget(row)
+        if not snapshot['items']:
+            self.warn_lay.addWidget(QLabel("Keine Warnungen im erfassten Bestand."))
+        elif snapshot['total']>len(snapshot['items']):
+            self.warn_lay.addWidget(QLabel(f"Weitere Bestandswarnungen: {snapshot['total']-len(snapshot['items'])}"))
+        self.warn_lay.addWidget(QLabel("TSE-Status im Serverbetrieb nicht verfuegbar."))
 
     def set_server_dashboard_source(self, source):
         if self._server_dashboard_source is None or source is None:
@@ -1511,8 +1547,12 @@ class DashboardTab(QWidget):
         self.kpi_umsatz["value"].setText(_eur(umsatz))
         self.kpi_kosten["value"].setText(_eur(kosten))
         verbindlichkeiten = sum(max(0, r.get("gesamtbetrag", 0) - r.get("bezahlter_betrag", 0))
-            for r in aktive_recs if ist_betriebsausgabe(r) and ist_betragswirksam(r)
+            for r in aktive_recs if ist_betriebsausgabe(r) and (ist_betragswirksam(r) or r.get("rueckzahlung_fuer_id"))
             and r.get("status") in ("zu bezahlen", "ausstehend", "teilweise", "ausgestellt", "offen"))
+        from core.beleg_regeln import rueckzahlungsstaende
+        rueck = rueckzahlungsstaende(aktive_recs)
+        verbindlichkeiten += sum(float(stand[1]) for stand in rueck.values()
+                                  if stand[0] != "rueckzahlung_pruefen" and stand[2] is None)
         self.kpi_zu_bezahlen["value"].setText(_eur(verbindlichkeiten))
 
         # ---- KPI: Offene Forderungen / Überfällig ----
@@ -1682,7 +1722,8 @@ class DashboardTab(QWidget):
             self.docs_lay.addWidget(row)
 
     def _fill_docs(self, records):
-        from core.beleg_regeln import anzeigebetrag
+        from core.beleg_regeln import anzeigebetrag, rueckzahlungsstaende
+        rueck = rueckzahlungsstaende(records)
         self._clear_layout(self.docs_lay)
 
         def sort_key(r):
@@ -1697,7 +1738,7 @@ class DashboardTab(QWidget):
             self.docs_lay.addWidget(empty)
             return
         for rec in neueste:
-            status = rec.get("status", "")
+            status = rueck.get(rec.get("id"), (rec.get("status", ""),))[0]
             farbe = STATUS_COLORS.get(status, TEXT_DIM)
             label = STATUS_LABELS.get(status, status or "—")
             nummer = rec.get("rechnungsnummer", "") or "—"
@@ -1940,6 +1981,10 @@ class DashboardTab(QWidget):
     def _neue_rechnung(self):
         """Direkt den DokumentEditor für eine Rechnung öffnen."""
         if self._server_dashboard_source is not None:
+            available = getattr(self.app, 'dashboard_invoice_create_available', None)
+            callback = getattr(self.app, 'dashboard_create_invoice', None)
+            if available and callback and available():
+                callback()
             return
         from ui.dokument_editor import DokumentEditor
         dlg = DokumentEditor(self.app, "Rechnung", parent=self)
@@ -1959,6 +2004,10 @@ class DashboardTab(QWidget):
 
     def _zur_kasse(self):
         if self._server_dashboard_source is not None:
+            available = getattr(self.app, 'dashboard_cash_available', None)
+            callback = getattr(self.app, 'dashboard_go_cash', None)
+            if available and callback and available():
+                callback()
             return
         if getattr(self.app, "kasse_tab", None):
             self.app.tabs.setCurrentWidget(self.app.kasse_tab)

@@ -166,10 +166,11 @@ class AllgemeinPanel(QWidget):
         outer.addLayout(row)
         outer.addStretch()
         if p is not None:
-            self.pos_belegmail.setEnabled(False);self.pos_belegmail.setToolTip("Kasse ist im Server-Arbeitsplatz noch nicht angebunden.")
-            self.cb_auftraege_getrennt.setEnabled(False);self.cb_auftraege_getrennt.setToolTip("Die getrennte Finanz-/Dokumentenansicht ist im Server-Arbeitsplatz noch nicht angebunden.")
+            self.pos_belegmail.setEnabled(False);self.pos_belegmail.setToolTip("Verbindlicher Kassenabschluss und automatischer Belegversand sind im Server-Arbeitsplatz noch nicht freigegeben.")
+            self.cb_auftraege_getrennt.setEnabled(False)
+            self.cb_auftraege_getrennt.setToolTip("Separate Ansichten für zentrale Dokumente und Rechnungsentwürfe. Verbindliche Finanzbuchungen sind noch nicht freigegeben.")
             self.modus_combo.setCurrentIndex(self.modus_combo.findData("ribbon"))
-            self.modus_combo.setEnabled(False);self.modus_combo.setToolTip("Derzeit native Ribbon-Ansicht im Server-Arbeitsplatz. Die Sidebar-Anbindung ist noch nicht freigegeben.")
+            self.modus_combo.setEnabled(False);self.modus_combo.setToolTip("Originale Sidebar-/Ribbon-Ansicht, nur im aktuellen Server-Arbeitsplatz gespeichert.")
             self.aw_ort_combo.setEnabled(False);self.aw_ort_combo.setToolTip("Zentraler Standardbuchungsort ist noch nicht angebunden.")
             self.b_darstellung_reset.setToolTip("Setzt die aktuelle Fenstergröße und die freigegebenen Unterseiten auf den Standard zurück. Keine Änderungen an gespeicherten Themes, Ribbon- oder Moduleinstellungen.")
             self.refresh_preferences()
@@ -184,6 +185,23 @@ class AllgemeinPanel(QWidget):
             enabled=key in capabilities
             cb.setChecked(enabled and values.get(key,True));cb.setEnabled(enabled)
             cb.setToolTip("Nur Anzeige im aktuellen Server-Arbeitsplatz. Zentrale Rechte bleiben unverändert." if enabled else "Modul für diesen Server-Arbeitsplatz nicht freigegeben bzw. noch nicht angebunden.")
+        if 'kasse' in capabilities:
+            prep=getattr(self.app,'kasse_tab',None);kv=getattr(self.app,'kassenverwaltung_tab',None)
+            parts=[]
+            if prep is not None and prep.active():
+                parts.append('ungebuchte Warenkorbvorbereitung')
+                client=getattr(self.app,'client',None)
+                from services.server_cash_tender_preview import allowed as tender_allowed
+                if client is not None and tender_allowed(client,self.app.session):parts.append('unverbindliche Zahlvorschau')
+            if kv is not None and kv.profile_panel.active():parts.append('Wechselgeldprofile')
+            shortcuts=getattr(kv,'_server_shortcuts',None)
+            if shortcuts is not None and shortcuts.active():parts.append('Shortcutprofile')
+            self.cb_ka.setToolTip('Verfügbar: '+ ', '.join(parts)+ '; keine verbindliche Zahlung, Belegerstellung oder TSE.' if parts else 'Kassenmodule ohne bestätigte Freigabe.')
+        split_supported=active and 'rechnungen' in capabilities and callable(getattr(self.app,'server_order_view_split',None))
+        self.cb_auftraege_getrennt.setEnabled(split_supported)
+        self.cb_auftraege_getrennt.setChecked(bool(split_supported and p.separate_orders))
+        self.modus_combo.setEnabled(active and callable(getattr(self.app,"server_switch_shell",None)))
+        self.modus_combo.setCurrentIndex(self.modus_combo.findData(p.mode if active else "ribbon"))
         self.b_uebernehmen.setEnabled(active)
         self.b_darstellung_reset.setEnabled(active)
 
@@ -273,10 +291,20 @@ class AllgemeinPanel(QWidget):
         if p is not None:
             if not p.bound_to(self.app.session) or not self.app._shared_navigation_allowed():return
             supported=self.app.server_general_available_modules()
-            try:p.save({key:cb.isChecked() for key,cb in self.module_checkboxen.items() if key in supported})
+            previous_mode=p.mode
+            mode=self.modus_combo.currentData() if self.modus_combo.isEnabled() else previous_mode
+            try:p.save({key:cb.isChecked() for key,cb in self.module_checkboxen.items() if key in supported},mode=mode,separate_orders=self.cb_auftraege_getrennt.isChecked() if self.cb_auftraege_getrennt.isEnabled() else None)
             except (OSError,ValueError,RuntimeError,PermissionError) as exc:
                 QMessageBox.warning(self,"Einstellungen",str(exc));return
-            self.app.server_general_apply_visibility();self.refresh_preferences()
+            self.app.server_general_apply_visibility()
+            if mode!=getattr(self.app,"_ansicht_modus",mode):
+                if not self.app.server_switch_shell(mode):
+                    # No false success: retain the live shell preference if
+                    # transferring the original native pages failed.
+                    try:p.save({},mode=previous_mode)
+                    except (ValueError,RuntimeError,PermissionError):pass
+                    QMessageBox.warning(self,"Einstellungen","Ansicht konnte nicht gewechselt werden.")
+            self.refresh_preferences()
             return
         from settings import save_settings
         # Drucker-Settings (etikettendrucker, logo_auf_bon, qr_auf_bon,

@@ -1,6 +1,6 @@
 # Fiktiver lokaler Pilot, keine reale Datenmigration.
 param([ValidateSet('Start','Status','Stop')][string]$Action='Start', [switch]$EnableInventoryPilot,
-      [switch]$EnableInternalOrderPilot,[switch]$EnableFollowupDraftPilot,[switch]$EnableDocumentDesignPilot,[switch]$EnableConfirmationArchivePilot,[switch]$EnableConfirmationMailSendPilot,[switch]$EnableCentralInboxPilot,[switch]$EnableCentralInboxSeenPilot)
+      [switch]$EnableInternalOrderPilot,[switch]$EnableFollowupDraftPilot,[switch]$EnableDocumentDesignPilot,[switch]$EnableConfirmationArchivePilot,[switch]$EnableConfirmationMailSendPilot,[switch]$EnableCentralInboxPilot,[switch]$EnableCentralInboxSeenPilot,[switch]$EnableCashFloatProfilesPilot,[switch]$EnableContractDraftsPilot,[switch]$EnablePersonalMasterPilot,[switch]$EnableTravelDraftsPilot,[switch]$EnableCashCartPreparePilot,[switch]$EnableMailAssociationsPilot,[switch]$EnableCashCartDraftPilot,[switch]$EnableCreditorInvoiceDraftsPilot,[switch]$EnableTravelProviderListsPilot,[switch]$EnableMailPublicPdfPilot,[switch]$EnableCashShortcutProfilesPilot,[switch]$EnableMailComposeDraftsPilot,[switch]$EnableMailComposeAttachmentsPilot,[switch]$EnableCashTenderPreviewPilot)
 if ($EnableFollowupDraftPilot -and -not $EnableInternalOrderPilot) {
     throw 'Folgebelegentwürfe benötigen auch -EnableInternalOrderPilot.'
 }
@@ -9,6 +9,10 @@ if ($EnableConfirmationArchivePilot -and -not ($EnableInternalOrderPilot -and $E
 }
 if (($EnableConfirmationMailSendPilot -or $EnableCentralInboxPilot) -and -not $EnableConfirmationArchivePilot) {throw 'Mailversandpilot benötigt Archivpilot.'}
 if ($EnableCentralInboxSeenPilot -and -not $EnableCentralInboxPilot){throw 'Lesestatuspilot benötigt -EnableCentralInboxPilot.'}
+if ($EnableMailPublicPdfPilot -and -not $EnableCentralInboxPilot){throw 'Mail-PDF-Pilot benoetigt -EnableCentralInboxPilot.'}
+if ($EnableMailComposeDraftsPilot -and -not $EnableConfirmationArchivePilot){throw 'Private Mailentwuerfe benoetigen die zentrale Absenderregistry.'}
+if ($EnableMailComposeAttachmentsPilot -and -not $EnableMailComposeDraftsPilot){throw "Private Mailentwurfsanlagen erfordern den Entwurfspilot."}
+if ($EnableCashTenderPreviewPilot -and -not $EnableCashCartDraftPilot){throw 'Zahlartenvorschau benoetigt den gespeicherten privaten Warenkorb.'}
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $demo=Join-Path $env:LOCALAPPDATA 'FelxiSuite-DevTest'
@@ -53,6 +57,35 @@ $env:SORTWARE_ENABLE_CONFIRMATION_ARCHIVE_PILOT=if($EnableConfirmationArchivePil
 $env:SORTWARE_ENABLE_CONFIRMATION_MAIL_SEND_PILOT=if($EnableConfirmationMailSendPilot){'1'}else{'0'}
 $env:SORTWARE_ENABLE_CENTRAL_INBOX_PILOT=if($EnableCentralInboxPilot){'1'}else{'0'}
 $env:SORTWARE_ENABLE_CENTRAL_INBOX_SEEN_PILOT=if($EnableCentralInboxSeenPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CASH_SHORTCUT_PROFILES_PILOT=if($EnableCashShortcutProfilesPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CASH_FLOAT_PROFILES_PILOT=if($EnableCashFloatProfilesPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CONTRACT_DRAFTS_PILOT=if($EnableContractDraftsPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_PERSONAL_MASTER_PILOT=if($EnablePersonalMasterPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_TRAVEL_DRAFTS_PILOT=if($EnableTravelDraftsPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_TRAVEL_PROVIDER_LISTS_PILOT=if($EnableTravelProviderListsPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CREDITOR_INVOICE_DRAFTS_PILOT=if($EnableCreditorInvoiceDraftsPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CASH_CART_PREPARE_PILOT=if($EnableCashCartPreparePilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CASH_TENDER_PREVIEW_PILOT=if($EnableCashTenderPreviewPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_CASH_CART_DRAFT_PILOT=if($EnableCashCartDraftPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_MAIL_ASSOCIATIONS_PILOT=if($EnableMailAssociationsPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_MAIL_PUBLIC_PDF_PILOT=if($EnableMailPublicPdfPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_MAIL_COMPOSE_DRAFTS_PILOT=if($EnableMailComposeDraftsPilot){'1'}else{'0'}
+# Do not inherit mutation pilots or real sender permissions from the caller.
+$env:SORTWARE_ENABLE_MAIL_COMPOSE_SEND_PILOT='0'
+$env:SORTWARE_ENABLE_MAIL_COMPOSE_SEND_MULTI_PILOT='0'
+$env:SORTWARE_ENABLE_PURCHASE_LINKED_RECEIPT_PILOT='0'
+$env:SORTWARE_ENABLE_INVENTORY_COUNT_COMMIT_PILOT='0'
+$env:SORTWARE_ENABLE_MAIL_COMPOSE_ATTACHMENTS_PILOT='0'
+$env:SORTWARE_DEMO_MAIL_COMPOSE_ATTACHMENTS=if($EnableMailComposeAttachmentsPilot){'1'}else{'0'}
+$env:SORTWARE_ENABLE_INVOICE_ISSUANCE_REHEARSAL_PILOT='0'
+$env:SORTWARE_ENABLE_INVOICE_SETTLEMENT_REHEARSAL_PILOT='0'
+$env:SORTWARE_ENABLE_TRAVEL_CLARIFICATION_PILOT='0'
+$env:SORTWARE_ENABLE_CENTRAL_INBOX_MOVE_PILOT='0'
+$env:SORTWARE_ENABLE_MAIL_COMPOSE_ATTACHMENT_REHEARSAL_PILOT='0'
+$env:SORTWARE_ENABLE_MEMBERSHIP_ROLE_PREFLIGHT_PILOT='0'
+$env:SORTWARE_ENABLE_MEMBERSHIP_ROLE_MUTATION_REHEARSAL_PILOT='0'
+$env:SORTWARE_ENABLE_CASH_LIFECYCLE_REHEARSAL_PILOT='0'
+$env:SORTWARE_ENABLE_MAIL_COMPOSE_ATTACHMENT_DISPATCH_PILOT='0'
 Remove-Item Env:SORTWARE_IMAP_PROVIDERS_JSON -ErrorAction SilentlyContinue
 Remove-Item Env:SORTWARE_IMAP_PROVIDERS_FILE -ErrorAction SilentlyContinue
 Remove-Item Env:SORTWARE_MAIL_PROVIDERS_JSON -ErrorAction SilentlyContinue

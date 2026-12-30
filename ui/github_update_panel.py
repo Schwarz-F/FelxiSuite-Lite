@@ -25,6 +25,10 @@ class UpdatePanel(QWidget):
         self.prefs=QSettings('FelxiSuite','Updates'); layout=QVBoxLayout(self); layout.setSpacing(12)
         title=QLabel('Softwareupdates'); title.setStyleSheet('font-size: 20px; font-weight: 600;'); layout.addWidget(title)
         layout.addWidget(QLabel('Installierte Version: '+gh.VERSION))
+        from core.build_identity import installed
+        from PySide6.QtCore import Qt
+        fingerprint=QLabel("Kern-Fingerprint v1: "+(installed() or "Nicht ermittelbar")); fingerprint.setWordWrap(True)
+        fingerprint.setTextInteractionFlags(Qt.TextSelectableByMouse); layout.addWidget(fingerprint)
         self.status=QLabel('Bereit'); self.status.setWordWrap(True); layout.addWidget(self.status)
         row=QHBoxLayout(); layout.addLayout(row)
         self.button(row,'Nach Updates suchen',self.check)

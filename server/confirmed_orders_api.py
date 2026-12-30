@@ -50,8 +50,12 @@ def overview(request:Request,cursor:UUID|None=Query(None),limit:int=Query(100,ge
             if request.app.state.db.config.confirmation_archive_pilot:
                 archive_join=" LEFT JOIN confirmation_archive ca USING(tenant_id,company_id,id)"
                 archive_data=" || jsonb_build_object('archive_number',ca.number,'archive_revision',ca.draft_revision)"
-            sql+=" UNION ALL SELECT f.id,COALESCE(d.revision,1),f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date')"+archive_data+",NULL::text,NULL::timestamptz FROM followup_drafts f LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id)"+archive_join+" WHERE f.tenant_id=%s AND f.company_id=%s"
+            sql+=" UNION ALL SELECT f.id,COALESCE(d.revision,1),f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date','draft_details',COALESCE(d.details,f.initial_details))"+archive_data+",NULL::text,NULL::timestamptz FROM followup_drafts f LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id)"+archive_join+" WHERE f.tenant_id=%s AND f.company_id=%s"
             args+=scope
+            if ctx.permits("company_profile.read"):
+                _authorize(conn,ctx,request,permission_prefix="company_profile")
+                sql+=" UNION ALL SELECT i.id,i.revision,i.data,NULL::text,NULL::timestamptz FROM invoice_drafts i WHERE i.tenant_id=%s AND i.company_id=%s"
+                args+=scope
         sql+=") AS combined"
         if cursor is not None:sql+=" WHERE id>%s";args+=(cursor,)
         rows=conn.execute(sql+" ORDER BY id LIMIT %s",(*args,limit+1)).fetchall()
@@ -69,7 +73,18 @@ def overview(request:Request,cursor:UUID|None=Query(None),limit:int=Query(100,ge
                       "totals":{k:data["totals"][k] for k in ("gross","currency")},
                       "company_profile_revision":data["company_profile_revision"],
                       "external_issuance":data["external_issuance"],"stock_effect":data["stock_effect"]}
+            elif data.get("status")=="invoice_draft":
+                from server.invoice_drafts import _dto as invoice_dto
+                checked=invoice_dto({**row,"customer_id":data["customer_id"]})["data"]
+                data={k:checked[k] for k in ("status","kind","company_profile_revision","external_issuance","stock_effect")}
+                data["document_date"]=checked["details"].get("document_date")
+                data["customer_snapshot"]={k:checked["customer_snapshot"][k] for k in ("name","kundennr")}
+                data["totals"]={k:checked["totals"][k] for k in ("gross","currency")}
             elif data.get("status")=="followup_draft":
+                if data.get("kind")=="Rechnung":
+                    from server.followup_details import invoice_amounts
+                    try:data=invoice_amounts(data,data["draft_details"])
+                    except (ValueError,TypeError,KeyError,ArithmeticError):raise HTTPException(409,"Invalid invoice amounts") from None
                 data={k:data[k] for k in ("status","kind","parent_id","parent_revision","parent_number","company_profile_revision","external_issuance","stock_effect","totals","document_date")}
                 data["customer_snapshot"]={k:row["data"]["customer_snapshot"][k] for k in ("name","kundennr")}
                 archive_no=row["data"].get("archive_number")
@@ -100,7 +115,7 @@ def confirmed_order(ident:UUID,request:Request,ctx:AuthContext=Depends(require_c
             description="Read-only PDF from immutable internal confirmation; no official output.")
 def confirmed_preview(ident:UUID,request:Request,if_match:str|None=Header(None),
                       ctx:AuthContext=Depends(require_context)):
-    from server.company_profiles import CompanyData
+    from server.company_profiles import document_company_data
     from server.orders import OrderDraftData
     from server.draft_preview import render_draft_preview,PreviewUnavailable
     revision=_etag(if_match)
@@ -121,12 +136,14 @@ def confirmed_preview(ident:UUID,request:Request,if_match:str|None=Header(None),
                 raise ValueError("Invalid status")
             cr=saved["company_profile_revision"]
             if type(cr) is not int or cr<1:raise ValueError("Invalid company revision")
-            company=CompanyData.model_validate(saved["company_profile_snapshot"]).model_dump()
+            company=document_company_data(saved["company_profile_snapshot"])
             if not company["adresse_zeilen"]:raise ValueError("Missing address")
             data={key:saved[key] for key in ("customer_id","customer_revision","customer_snapshot",
                   "lines","note","totals")}
             # Validate the frozen draft structure, never consult changed master data.
             OrderDraftData.model_validate({**data,"status":"draft"})
+            from server.document_issuer import preserve
+            preserve(saved,data)
             if not 1<=len(data["lines"])<=100:raise ValueError("Invalid position count")
             confirmed={"number":row["number"],"confirmed_at":row["confirmed_at"].isoformat()}
         except (ValueError,TypeError,KeyError,AttributeError):

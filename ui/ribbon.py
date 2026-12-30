@@ -515,6 +515,64 @@ def _kv_sizes(cfg):
     return cfg
 
 
+# Prior stock assignments. Matching a key AND its previous default group
+# lets migration update inherited headings without touching custom group names.
+_AUFTRAEGE_ALT_GRUPPEN = {
+    **{f"auftraege.{key}": "Workflow" for key in
+       ("bearbeiten", "drucken", "email", "korrespondenz", "kunde_oeffnen",
+        "mailanlagen", "bezahlt", "teilzahlung", "offen")},
+    **{f"auftraege.{key}": "Export & Belege" for key in
+       ("pdf_export", "e_rechnung_export", "mahnung", "eingangsmahnung",
+        "bon_nachdruck", "mahnung_storno", "vorschau", "ausgabe_pruefen", "unternehmen_wechseln")},
+    "auftraege.sammelrechnung": "Sammelrechnung",
+    "auftraege.anlagen": "Belegaktionen",
+}
+
+
+def _auftraege_standardgruppen(entries, defaults, *, zusammenfassen=False):
+    """Repair inherited heading splits; user-defined groups/separators stay intact.
+
+    Move only stock-assigned actions, retaining their order within each group
+    and the first occurrence of every group. A separator or custom group is a
+    deliberate layout boundary. Explicit configurations already using the
+    new groups need no migration or implicit reordering.
+    """
+    standard = {}
+    for entry in defaults:
+        standard.setdefault(entry["key"], set()).add(entry["group"])
+    angepasst = []
+    migriert = False
+    for original in entries:
+        entry = original
+        if isinstance(entry, dict) and isinstance(entry.get("key"), str):
+            key = entry["key"]
+            ziel = standard.get(key, set())
+            alt = _AUFTRAEGE_ALT_GRUPPEN.get(key)
+            if alt and len(ziel) == 1 and (entry.get("group") == alt or not entry.get("group")):
+                gruppe = next(iter(ziel))
+                if entry.get("group") != gruppe:
+                    entry = {**entry, "group": gruppe}
+                    migriert = True
+        angepasst.append(entry)
+    if not (migriert or zusammenfassen):
+        return angepasst
+    result = []
+    stock = {}
+    def ausgeben():
+        for gruppe in stock.values():
+            result.extend(gruppe)
+        stock.clear()
+    for entry in angepasst:
+        if (isinstance(entry, dict) and isinstance(entry.get("key"), str)
+                and entry.get("group") in standard.get(entry["key"], ())):
+            stock.setdefault(entry["group"], []).append(entry)
+        else:
+            ausgeben()
+            result.append(entry)
+    ausgeben()
+    return result
+
+
 def load_ribbon_config(settings):
     """Band-Konfiguration aus den Einstellungen (JSON) laden; fehlende
     Tabs/Keys werden aus der Standard-Konfiguration ergänzt, unbekannte
@@ -544,7 +602,7 @@ def load_ribbon_config(settings):
     base = _default_config()
     if not isinstance(stored, dict):
         return _kv_sizes(dict(base))
-    stored = _kv_altkonfiguration(stored, base)
+    stored = dict(_kv_altkonfiguration(stored, base))
     # The former default compose action was named Neu with a pink envelope.
     # Migrate only this exact old default; preserve customised text/icons.
     mail_entries = stored.get("Kommunikation: Mailclient")
@@ -582,9 +640,14 @@ def load_ribbon_config(settings):
             {**entry, "size": "large"}
             if isinstance(entry, dict) and entry.get("key") == "auftraege.offen"
             and entry.get("label", "Offen") == "Offen" and entry.get("icon", "clock") == "clock"
-            and entry.get("group", "Workflow") == "Workflow" and entry.get("size") == "small"
+            and entry.get("group", "Zahlungen") in ("Workflow", "Zahlungen") and entry.get("size") == "small"
             and entry.get("show_text") is not False and not entry.get("hidden") else entry
             for entry in orders]
+    order_entries = stored.get("Aufträge")
+    if isinstance(order_entries, list):
+        stored["Aufträge"] = _auftraege_standardgruppen(
+            order_entries, standard_orders,
+            zusammenfassen=not settings.get("ribbon_config_explizit"))
     variants=[]
     for basis in (old_mail,standard_mail):
         for ohne_anhang in (False,True):
@@ -808,6 +871,8 @@ def load_ribbon_config(settings):
         for e in default:
             if e["key"] not in {x["key"] for x in entries}:
                 entries.append(e)
+        if tab == "Aufträge":
+            entries = _auftraege_standardgruppen(entries, default, zusammenfassen=True)
         cfg[tab] = entries
     # ---- ZUSAETZLICHE Tabs (nicht in der Standard-Konfiguration) ----
     # Bandlose Module (z. B. 'Dashboard') sind im Ribbon-Editor waehlbar
@@ -1048,19 +1113,31 @@ RIBBON_GROUPS = {
             A("Lieferschein", "truck", "auftraege.lieferschein",
               enabled_key="auftraege.standard_lieferschein_aktiv"),
         ]},
-        {"titel": "Workflow", "aktionen": [
+        {"titel": "Belegaktionen", "aktionen": [
             A("Bearbeiten", "edit", "auftraege.bearbeiten",
               sichtbar_key="auftraege.einzelbeleg_bearbeitbar"),
-            A("Workflow", "play", "auftraege.workflow",
-              enabled_key="auftraege.workflow_aktiv"),
+            A("Storno", "undo", "auftraege.storno",
+              enabled_key="auftraege.hat_auswahl",
+              sichtbar_key="auftraege.stornierbar_vorhanden"),
+            A("Löschen", "trash", "auftraege.loeschen",
+              size="small", enabled_key="auftraege.hat_auswahl"),
+            A("Beleg verschieben", "file_move", "auftraege.unternehmen_wechseln",
+              size="small", enabled_key="auftraege.kann_unternehmen_wechseln"),
+        ]},
+        {"titel": "Ausgabe", "aktionen": [
             A("Drucken", "print", "auftraege.drucken",
               enabled_key="auftraege.drucken_aktiv"),
             A("E-Mail", "send", "auftraege.email",
               enabled_key="auftraege.email_aktiv"),
-            A("Zugeordnete E-Mails", "mail", "auftraege.korrespondenz",
-              size="small", enabled_key="auftraege.korrespondenz_aktiv"),
-            A("Kunde öffnen", "user", "auftraege.kunde_oeffnen", size="small", enabled_key="auftraege.kunde_oeffnen_aktiv"),
-            A("Interne Mailanlagen", "paperclip", "auftraege.mailanlagen", size="small", enabled_key="auftraege.mailanlagen_aktiv"),
+            A("PDF exportieren", "file_text", "auftraege.pdf_export",
+              enabled_key="auftraege.pdf_export_aktiv"),
+            A("E-Rechnung", "file_text", "auftraege.e_rechnung_export",
+              size="small", sichtbar_key="auftraege.e_rechnung_auswahl"),
+            A("Bon nachdrucken", "print", "auftraege.bon_nachdruck",
+              size="small", sichtbar_key="auftraege.bon_vorhanden",
+              enabled_key="auftraege.bon_vorhanden"),
+        ]},
+        {"titel": "Zahlungen", "aktionen": [
             A("Bezahlt", "check", "auftraege.bezahlt",
               enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.offen_vorhanden"),
@@ -1070,23 +1147,19 @@ RIBBON_GROUPS = {
             A("Offen", "clock", "auftraege.offen",
               enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.nicht_offen_vorhanden"),
-        ]},
-        {"titel": "Export & Belege", "aktionen": [
-            A("PDF exportieren", "file_text", "auftraege.pdf_export",
-              enabled_key="auftraege.pdf_export_aktiv"),
-            A("E-Rechnung", "file_text", "auftraege.e_rechnung_export",
-              size="small", sichtbar_key="auftraege.e_rechnung_auswahl"),
             A("Mahnung", "mail", "auftraege.mahnung",
               enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.mahnbar_vorhanden"),
             A("Empfangene Mahnung", "mail", "auftraege.eingangsmahnung", size="small",
               sichtbar_key="auftraege.ist_kreditor"),
-            A("Bon nachdrucken", "print", "auftraege.bon_nachdruck",
-              size="small", sichtbar_key="auftraege.bon_vorhanden",
-              enabled_key="auftraege.bon_vorhanden"),
             A("Mahnung stornieren", "x_circle", "auftraege.mahnung_storno",
               size="small", enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.aktive_mahnung_vorhanden"),
+            A("Sammelrechnung", "euro", "auftraege.sammelrechnung"),
+        ]},
+        {"titel": "Workflow", "aktionen": [
+            A("Workflow", "play", "auftraege.workflow",
+              enabled_key="auftraege.workflow_aktiv"),
         ]},
         {"titel": "Bestellungen", "aktionen": [
             A("Als fertig markieren", "check", "auftraege.bestellung_fertig",
@@ -1107,17 +1180,11 @@ RIBBON_GROUPS = {
               enabled_key="auftraege.hat_auswahl",
               sichtbar_key="auftraege.abo_aktiv_vorhanden"),
         ]},
-        {"titel": "Belegaktionen", "aktionen": [
-            A("Storno", "undo", "auftraege.storno",
-              enabled_key="auftraege.hat_auswahl",
-              sichtbar_key="auftraege.stornierbar_vorhanden"),
-            A("Löschen", "trash", "auftraege.loeschen",
-              size="small", enabled_key="auftraege.hat_auswahl"),
-            A("Beleg verschieben", "file_move", "auftraege.unternehmen_wechseln",
-              size="small", enabled_key="auftraege.kann_unternehmen_wechseln"),
-        ]},
-        {"titel": "Sammelrechnung", "aktionen": [
-            A("Sammelrechnung", "euro", "auftraege.sammelrechnung"),
+        {"titel": "Verknüpfungen", "aktionen": [
+            A("Zugeordnete E-Mails", "mail", "auftraege.korrespondenz",
+              size="small", enabled_key="auftraege.korrespondenz_aktiv"),
+            A("Interne Mailanlagen", "paperclip", "auftraege.mailanlagen", size="small", enabled_key="auftraege.mailanlagen_aktiv"),
+            A("Kunde öffnen", "user", "auftraege.kunde_oeffnen", size="small", enabled_key="auftraege.kunde_oeffnen_aktiv"),
         ]},
     ],
     "Dokumente & Vorlagen": [
@@ -2794,10 +2861,13 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         if i < 0 or not self._pages[i].get("sub"):
             return False
         p = self._pages[i]
+        if not self._persist_presentation and not p.get("visible",True):return False
         item = next((it for it in p["sub"]["items"]
                      if it["title"] == sub_titel), None)
         if item is None or not item.get("allowed", True):
             return False
+        guard=getattr(self,"before_subpage_target",None)
+        if not self._persist_presentation and callable(guard) and not guard(sub_titel):return False
         return self._show_subpage(p, item["widget"], item["title"]) is not False
 
     def setTabVisible(self, i, visible):
@@ -3221,7 +3291,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
             p["sub"]["current"] = next(
                 (k for k, it in enumerate(p["sub"]["items"])
                  if it["widget"] is widget), 0)
-            self.setCurrentIndex(self.indexOf(p["widget"]))
+            result=self.setCurrentIndex(self.indexOf(p["widget"]))
+            if not self._persist_presentation and result is False:return False
             return
         self._current_sub = p
         stack = p["sub"]["stack"]

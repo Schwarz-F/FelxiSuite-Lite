@@ -528,6 +528,9 @@ def build_reisevergleich_pdf(path, *, company=None, recipient=None, meta=None, r
                             title=('Verbindliches Reiseangebot' if verbindliches_angebot
                                    else 'Reiseplanung – Hotelvergleich'))
     story = _reise_story(record, verbindliches_angebot, A4[0] - 96)
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+    story.insert(0, Paragraph(safe("Issuer: " + dokument_issuer(record, meta)),
+                              ParagraphStyle('travelIssuer', fontSize=8)))
     if not mit_briefkopf:
         info = ' · '.join(filter(None, (
             f"{meta.get('nummer_label') or 'Planungs-Nr.'}: {meta['nummer']}" if meta.get('nummer') else '',

@@ -6,7 +6,7 @@ from uuid import UUID
 from application.inventory_data_source import _id,_quantity
 
 ACTIONS={'receipt':'Wareneingang','reserve':'Reservierung','release':'Reservierung aufgehoben',
-         'issue':'Warenausgang','transfer_out':'Umlagerung (Ausgang)','transfer_in':'Umlagerung (Eingang)'}
+         'issue':'Warenausgang','transfer_out':'Umlagerung (Ausgang)','transfer_in':'Umlagerung (Eingang)','count_in':'Inventur (Zugang)','count_out':'Inventur (Abgang)'}
 ROW_KEYS={'operation_id','entry_no','site_id','product_id','actor_id','action','site_name','product_number','product_name','product_revision','actor_name','occurred_at','local_time','qty','on_hand_before','on_hand_after','reserved_before','reserved_after'}
 
 
@@ -85,8 +85,8 @@ class ServerInventoryJournalDataSource:
             if not qty or rb>before or ra>after:raise ValueError('Inkonsistente Journalwerte.')
             # Exact historical deltas; reservations affect available stock, not on hand.
             action=row['action'];delta=after-before;reserved_delta=ra-rb
-            if ((action in ('receipt','transfer_in') and (delta!=qty or reserved_delta!=0))
-                or (action=='transfer_out' and (delta!=-qty or reserved_delta!=0))
+            if ((action in ('receipt','transfer_in','count_in') and (delta!=qty or reserved_delta!=0))
+                or (action in ('transfer_out','count_out') and (delta!=-qty or reserved_delta!=0))
                 or (action=='reserve' and (delta!=0 or reserved_delta!=qty))
                 or (action=='release' and (delta!=0 or reserved_delta!=-qty))
                 or (action=='issue' and (delta!=-qty or reserved_delta not in (0,-qty)))):

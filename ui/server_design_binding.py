@@ -1,27 +1,29 @@
 """Bindet AS-IS-Dokumenttypen- und Vorlagenwidgets an den zentralen Katalog."""
 from PySide6.QtCore import Qt,QSignalBlocker,QBuffer,QByteArray,QIODevice
 from PySide6.QtWidgets import QTableWidgetItem,QMenu
-from server.portable_design import TYPE_CODES
+from server.portable_design import TYPE_CODES,CONTRACT_TYPE_CODES,TRAVEL_TYPE_CODES
 
 
 def list_types(tab):
     previous=tab._aktuell;rows=[];source=tab._source
     term=tab.suche.text().strip().casefold()
-    if source._active() and tab.typ_filter.currentData() in ("alle","dokument"):
+    if source._active():
         for binding in source.bindings:
             name=TYPE_CODES[binding["code"]]
+            art="vertrag" if binding["code"] in CONTRACT_TYPE_CODES else "auftrag" if binding["code"] in TRAVEL_TYPE_CODES else "dokument"
+            if tab.typ_filter.currentData() not in (("alle","dokument","vertrag") if art=="vertrag" else ("alle",art)):continue
             if term and term not in name.casefold():continue
-            rows.append(dict(name=name,art="dokument",kategorie="dokument",central_code=binding["code"],binding=binding))
+            rows.append(dict(name=name,art=art,kategorie="auftrag" if art=="auftrag" else "dokument",central_code=binding["code"],binding=binding))
     tab._zeilen=rows
     with QSignalBlocker(tab.table):
         tab.table.clearSelection();tab.table.setCurrentCell(-1,-1);tab.table.setRowCount(len(rows))
         for i,row in enumerate(rows):
             info=row['binding']['data'] or {};item=source.selected(info.get('template_id'))
-            values=(row['name'],'Dokument','',f"{item['name']} · R{info['template_revision']}" if item else 'Nicht zugeordnet',
-                    'Zugeordnet' if info else 'Nicht zugeordnet',f"{info['prefix']} · {info['width']} Stellen" if info else '',
+            values=(row['name'],'Vertrag' if row['art']=='vertrag' else 'Auftrag' if row['art']=='auftrag' else 'Dokument','',f"{item['name']} · R{info['template_revision']}" if item else 'Nicht zugeordnet',
+                    'Zugeordnet' if info else 'Nicht zugeordnet',f"{info['prefix']} · {info['width']} Stellen" if info and row["art"]=="dokument" else '',
                     'Bearbeiten' if source.can_write() else '')
             for col,value in enumerate(values):tab.table.setItem(i,col,QTableWidgetItem(value))
-            if previous==('dokument',row['name']):tab.table.selectRow(i)
+            if previous==(row['art'],row['name']):tab.table.selectRow(i)
     tab.zaehler.setText(f'{len(rows)} Typen');tab._auswahl_aktualisieren()
 
 

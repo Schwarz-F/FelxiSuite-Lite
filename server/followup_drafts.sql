@@ -2,7 +2,7 @@
 CREATE TABLE IF NOT EXISTS followup_drafts(
  tenant_id uuid NOT NULL, company_id uuid NOT NULL, id uuid NOT NULL,
  parent_id uuid NOT NULL, parent_revision bigint NOT NULL CHECK(parent_revision>=2),
- kind text NOT NULL CHECK(kind IN ('Bestellbestätigung','Lieferschein','Leistungsnachweis')),
+ kind text NOT NULL CONSTRAINT followup_drafts_kind_check CHECK(kind IN ('Bestellbestätigung','Lieferschein','Leistungsnachweis','Rechnung')),
  operation_id uuid NOT NULL, actor_id uuid NOT NULL REFERENCES server_users(id),
  snapshot jsonb NOT NULL CHECK(jsonb_typeof(snapshot)='object' AND snapshot->>'status' IS NOT DISTINCT FROM 'followup_draft'
   AND snapshot->>'kind' IS NOT DISTINCT FROM kind AND snapshot->>'parent_id' IS NOT DISTINCT FROM parent_id::text
@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS followup_drafts(
  UNIQUE(tenant_id,company_id,parent_id,kind), UNIQUE(tenant_id,company_id,operation_id),
  FOREIGN KEY(tenant_id,company_id,parent_id) REFERENCES confirmed_orders(tenant_id,company_id,id)
 );
+ALTER TABLE followup_drafts DROP CONSTRAINT IF EXISTS followup_drafts_kind_check;
+ALTER TABLE followup_drafts ADD CONSTRAINT followup_drafts_kind_check CHECK (kind IN ('Bestellbestätigung','Lieferschein','Leistungsnachweis','Rechnung'));
 CREATE UNIQUE INDEX IF NOT EXISTS followup_draft_parent_event_identity ON followup_drafts(tenant_id,company_id,parent_id,id);
 ALTER TABLE followup_drafts ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS sortware_scope ON followup_drafts;

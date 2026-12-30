@@ -146,6 +146,82 @@ def _disposition(filename):
     return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
 
 
+def _prior_attachment(conn, ctx, key, fingerprint):
+    """Existing scoped order-command replay; source permission is caller-owned."""
+    prior = conn.execute("""SELECT request_hash,response,status FROM order_draft_commands
+        WHERE tenant_id=%s AND company_id=%s AND actor_id=%s AND command_key=%s""",
+        (*_scope(ctx),ctx.user_id,key)).fetchone()
+    if prior:
+        if prior["request_hash"] != fingerprint:
+            raise HTTPException(409, "Idempotency-Key already used for a different draft command")
+        return _response(prior["response"], prior["status"])
+    return None
+
+
+def _store_locked_attachment(conn, ctx, order_id, current, ident, filename, content, digest, key, revision, fingerprint):
+    """Store through the ordinary attachment path after authorization and scope lock.
+
+    Callers must acquire the order row lock and check prior operation replay
+    before invocation. No external I/O or authorization inside this primitive.
+    """
+    size=len(content)
+    if not 1<=size<=MAX_FILE or sha256(content).hexdigest()!=digest:
+        raise _bad("Attachment content failed integrity verification")
+    if _filename(filename)!=filename:raise _bad("Invalid attachment filename")
+    if current["locked_by_confirmation"]:
+        raise HTTPException(409, "Draft already internally confirmed")
+    if current["revision"] != revision:
+        raise HTTPException(412, "Draft revision changed")
+    if revision >= _MAX_REV:
+        raise HTTPException(409, "Draft revision exhausted")
+    if conn.execute("""SELECT 1 FROM draft_attachments
+              WHERE tenant_id=%s AND company_id=%s AND id=%s""",
+              (*_scope(ctx),ident)).fetchone():
+        raise HTTPException(409, "Attachment already exists")
+    draft_usage = conn.execute("""SELECT count(*) AS files,coalesce(sum(b.size),0) AS bytes
+        FROM draft_attachments a JOIN draft_attachment_blobs b
+        USING(tenant_id,company_id,sha256)
+        WHERE a.tenant_id=%s AND a.company_id=%s AND a.order_id=%s""",
+        (*_scope(ctx),order_id)).fetchone()
+    if (draft_usage["files"] >= MAX_DRAFT_FILES or
+            draft_usage["bytes"] + size > MAX_DRAFT_BYTES):
+        raise HTTPException(409, "Draft attachment quota reached")
+    blob = conn.execute("""SELECT size,content FROM draft_attachment_blobs
+        WHERE tenant_id=%s AND company_id=%s AND sha256=%s""",
+        (*_scope(ctx),digest)).fetchone()
+    if blob:
+        # Dedup only within this scope; verify actual existing bytes.
+        if blob["size"] != size or bytes(blob["content"]) != content:
+            raise HTTPException(503, "Stored attachment failed integrity verification")
+    else:
+        company_usage = conn.execute("""SELECT coalesce(sum(size),0) AS bytes
+            FROM draft_attachment_blobs WHERE tenant_id=%s AND company_id=%s""",
+            _scope(ctx)).fetchone()["bytes"]
+        if company_usage + size > MAX_COMPANY_BYTES:
+            raise HTTPException(409, "Company attachment quota reached")
+        conn.execute("""INSERT INTO draft_attachment_blobs(tenant_id,company_id,sha256,size,content)
+            VALUES(%s,%s,%s,%s,%s)""", (*_scope(ctx),digest,size,content))
+    row = conn.execute("""INSERT INTO draft_attachments
+        (tenant_id,company_id,order_id,id,filename,sha256,actor_id)
+        VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id,filename,sha256,attached_at""",
+        (*_scope(ctx),order_id,ident,filename,digest,ctx.user_id)).fetchone()
+    parent = conn.execute("""UPDATE order_drafts SET revision=revision+1,updated_at=clock_timestamp()
+        WHERE tenant_id=%s AND company_id=%s AND id=%s AND revision=%s
+        AND data->>'status'='draft' RETURNING revision""",
+        (*_scope(ctx),order_id,revision)).fetchone()
+    if not parent:
+        raise HTTPException(412, "Draft revision changed")
+    newrev = parent["revision"]
+    _event(conn,ctx,order_id,newrev,"update")
+    dto = {"id": str(ident), "order_id": str(order_id), "revision": newrev,
+           "attachment": _metadata({**row,"size":size})}
+    conn.execute("""INSERT INTO order_draft_commands
+        (tenant_id,company_id,actor_id,command_key,request_hash,response,status)
+        VALUES(%s,%s,%s,%s,%s,%s,201)""",
+        (*_scope(ctx),ctx.user_id,key,fingerprint,Jsonb(dto)))
+    return _response(dto,201)
+
+
 def _mutate(request, ctx, order_id, ident, filename, content, digest, key, revision):
     size = len(content)
     fingerprint = sha256(json.dumps(
@@ -157,66 +233,10 @@ def _mutate(request, ctx, order_id, ident, filename, content, digest, key, revis
             _authorize(conn, ctx, request, write=True, permission_prefix="order_draft")
             # Same company mutex as all order and master-data commands.
             lock_scope(conn, ctx)
-            current = _parent(conn, ctx, order_id, write=True)
-            prior = conn.execute("""SELECT request_hash,response,status FROM order_draft_commands
-                WHERE tenant_id=%s AND company_id=%s AND actor_id=%s AND command_key=%s""",
-                (*_scope(ctx),ctx.user_id,key)).fetchone()
-            if prior:
-                if prior["request_hash"] != fingerprint:
-                    raise HTTPException(409, "Idempotency-Key already used for a different draft command")
-                return _response(prior["response"], prior["status"])
-            if current["locked_by_confirmation"]:
-                raise HTTPException(409, "Draft already internally confirmed")
-            if current["revision"] != revision:
-                raise HTTPException(412, "Draft revision changed")
-            if revision >= _MAX_REV:
-                raise HTTPException(409, "Draft revision exhausted")
-            if conn.execute("""SELECT 1 FROM draft_attachments
-                      WHERE tenant_id=%s AND company_id=%s AND id=%s""",
-                      (*_scope(ctx),ident)).fetchone():
-                raise HTTPException(409, "Attachment already exists")
-            draft_usage = conn.execute("""SELECT count(*) AS files,coalesce(sum(b.size),0) AS bytes
-                FROM draft_attachments a JOIN draft_attachment_blobs b
-                USING(tenant_id,company_id,sha256)
-                WHERE a.tenant_id=%s AND a.company_id=%s AND a.order_id=%s""",
-                (*_scope(ctx),order_id)).fetchone()
-            if (draft_usage["files"] >= MAX_DRAFT_FILES or
-                    draft_usage["bytes"] + size > MAX_DRAFT_BYTES):
-                raise HTTPException(409, "Draft attachment quota reached")
-            blob = conn.execute("""SELECT size,content FROM draft_attachment_blobs
-                WHERE tenant_id=%s AND company_id=%s AND sha256=%s""",
-                (*_scope(ctx),digest)).fetchone()
-            if blob:
-                # Dedup only within this scope; verify actual existing bytes.
-                if blob["size"] != size or bytes(blob["content"]) != content:
-                    raise HTTPException(503, "Stored attachment failed integrity verification")
-            else:
-                company_usage = conn.execute("""SELECT coalesce(sum(size),0) AS bytes
-                    FROM draft_attachment_blobs WHERE tenant_id=%s AND company_id=%s""",
-                    _scope(ctx)).fetchone()["bytes"]
-                if company_usage + size > MAX_COMPANY_BYTES:
-                    raise HTTPException(409, "Company attachment quota reached")
-                conn.execute("""INSERT INTO draft_attachment_blobs(tenant_id,company_id,sha256,size,content)
-                    VALUES(%s,%s,%s,%s,%s)""", (*_scope(ctx),digest,size,content))
-            row = conn.execute("""INSERT INTO draft_attachments
-                (tenant_id,company_id,order_id,id,filename,sha256,actor_id)
-                VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id,filename,sha256,attached_at""",
-                (*_scope(ctx),order_id,ident,filename,digest,ctx.user_id)).fetchone()
-            parent = conn.execute("""UPDATE order_drafts SET revision=revision+1,updated_at=clock_timestamp()
-                WHERE tenant_id=%s AND company_id=%s AND id=%s AND revision=%s
-                AND data->>'status'='draft' RETURNING revision""",
-                (*_scope(ctx),order_id,revision)).fetchone()
-            if not parent:
-                raise HTTPException(412, "Draft revision changed")
-            newrev = parent["revision"]
-            _event(conn,ctx,order_id,newrev,"update")
-            dto = {"id": str(ident), "order_id": str(order_id), "revision": newrev,
-                   "attachment": _metadata({**row,"size":size})}
-            conn.execute("""INSERT INTO order_draft_commands
-                (tenant_id,company_id,actor_id,command_key,request_hash,response,status)
-                VALUES(%s,%s,%s,%s,%s,%s,201)""",
-                (*_scope(ctx),ctx.user_id,key,fingerprint,Jsonb(dto)))
-            return _response(dto,201)
+            current=_parent(conn, ctx, order_id, write=True)
+            prior=_prior_attachment(conn,ctx,key,fingerprint)
+            if prior is not None:return prior
+            return _store_locked_attachment(conn,ctx,order_id,current,ident,filename,content,digest,key,revision,fingerprint)
     except UniqueViolation:
         raise HTTPException(409, "Attachment or draft command already exists") from None
 

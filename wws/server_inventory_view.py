@@ -24,6 +24,7 @@ def render_balances(owner):
     query = owner.e_search.text().strip().casefold()
     site_id = owner.bestand_loc.currentData() or "all"
     tree = owner.t_bestand
+    revisions = {p["id"]:p["revision"] for p in source.products()}
     with QSignalBlocker(tree):
         tree.clear()
         for row in source.balances():
@@ -34,7 +35,10 @@ def render_balances(owner):
             title = row["product_name"] + " / " + row["site_name"]
             item = QTreeWidgetItem([title, _qty(row["on_hand"]), _qty(row["reserved"]),
                                     _qty(row["available"]), "", "", "", ""])
+            item.setData(0,Qt.UserRole,row["product_id"]);item.setData(0,Qt.UserRole+1,revisions.get(row["product_id"]))
             tree.addTopLevelItem(item)
+    from wws.server_inventory_bulk_binding import sync
+    sync(owner)
     owner.lbl_wert.setText("Server-Lagerbestand · Lesen")
 
 
@@ -49,4 +53,5 @@ def render_sites(owner):
             item = QTreeWidgetItem([site["name"], "", "Aktiv" if site["active"] else "Inaktiv"])
             item.setData(0, Qt.UserRole, site["id"])
             owner.t_locs.addTopLevelItem(item)
-    owner.lagerort_detail_manager.set_detail_requested(False)
+    from wws.server_site_details_binding import clear
+    clear(owner)

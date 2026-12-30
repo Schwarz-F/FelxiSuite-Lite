@@ -67,6 +67,8 @@ def girocode_gewuenscht(zahlung):
 
 
 def girocode_for_record(rec):
+    from core.beleg_regeln import ist_eingang
+    if ist_eingang(rec):return None,None
     z = rec.get("zahlung") or {}
     if not girocode_gewuenscht(z):
         return None, None
@@ -76,5 +78,9 @@ def girocode_for_record(rec):
     firma = rec.get("firma_snapshot", {}).get("name", "")
     zweck = f"{rec.get('typ', 'Beleg')} {rec.get('rechnungsnummer', '')}"
     betrag = max(rec.get("gesamtbetrag", 0.0), 0.0)
+    if rec.get("typ") == "Rechnung" and rec.get("anzahlungen"):
+        betrag = max(0.0, round(betrag - float(rec.get("bezahlter_betrag") or 0), 2))
+        if not betrag:
+            return None, None
     return make_girocode(firma, prim["iban"], prim.get("bic", ""),
                          betrag, zweck), prim

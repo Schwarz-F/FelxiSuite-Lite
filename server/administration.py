@@ -1,7 +1,7 @@
 """Mandantenbezogene Serveradministration, explizit nur Owner/Admin."""
 from hashlib import sha256
 import json,re
-from fastapi import APIRouter,Depends,Header,HTTPException,Request
+from fastapi import APIRouter,Depends,Header,HTTPException,Query,Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel,ConfigDict,Field,field_validator
 from psycopg.types.json import Jsonb
@@ -61,7 +61,7 @@ def _reply(view):
 
 
 @router.get("")
-def overview(request:Request,ctx:AuthContext=Depends(require_context)):
+def overview(request:Request,extended:bool=False,extended_modules:bool=False,operation_features:bool=False,operation_features_v2:bool=False,operation_feature_names:str=Query(default="",max_length=512),ctx:AuthContext=Depends(require_context)):
     db=request.app.state.db
     with db.connection() as conn:
         # Same scope/auth check for every statistic. No user identity, session
@@ -82,6 +82,35 @@ def overview(request:Request,ctx:AuthContext=Depends(require_context)):
         if cfg.inventory_pilot:counts["inventory_sites"]=conn.execute("SELECT count(*) AS n FROM inventory_sites WHERE tenant_id=%s AND company_id=%s AND active",scope).fetchone()["n"]
         if cfg.document_design_pilot:counts["designs"]=conn.execute("SELECT count(DISTINCT id) AS n FROM document_design_versions WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
         if cfg.confirmation_archive_pilot:counts["confirmation_archive"]=conn.execute("SELECT count(*) AS n FROM confirmation_archive WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+        if extended:
+            # Old clients keep the exact pre-extension response by default.
+            counts["archived_customers"]=conn.execute("SELECT count(*) AS n FROM resource_records WHERE tenant_id=%s AND company_id=%s AND kind='customers' AND data->'archiviert'='true'::jsonb",scope).fetchone()["n"]
+            flags.update(central_inbox=cfg.central_inbox_pilot,central_inbox_seen=cfg.central_inbox_seen_pilot,confirmation_mail_send=cfg.confirmation_mail_send_pilot,cash_float_profiles=bool(getattr(cfg,"cash_float_profiles_pilot",False)),contract_drafts=bool(getattr(cfg,"contract_drafts_pilot",False)),personal_master=bool(getattr(cfg,"personal_master_pilot",False)))
+            if extended_modules:
+                flags["travel_drafts"]=bool(getattr(cfg,"travel_drafts_pilot",False))
+                # Capability flags only: no private mailbox association counts,
+                # transient carts or technical/fiscal state are ever exposed.
+                flags.update(cash_cart_prepare=bool(getattr(cfg,"cash_cart_prepare_pilot",False)),mail_associations=bool(getattr(cfg,"mail_associations_pilot",False)),contract_draft_preview=bool(getattr(cfg,"contract_drafts_pilot",False) and cfg.document_design_pilot),travel_draft_preview=bool(getattr(cfg,"travel_drafts_pilot",False) and cfg.document_design_pilot))
+                flags.update(cash_cart_draft=bool(getattr(cfg,"cash_cart_draft_pilot",False)),supplier_references=True,travel_provider_lists=bool(getattr(cfg,"travel_provider_lists_pilot",False)),creditor_invoice_drafts=bool(getattr(cfg,"creditor_invoice_drafts_pilot",False)))
+                if operation_features:
+                    flags.update(creditor_invoice_draft_preview=bool(cfg.creditor_invoice_drafts_pilot and cfg.document_design_pilot),supplier_reference_edit=True,purchase_supplier_sources=bool(cfg.inventory_pilot),mail_public_pdf=bool(cfg.mail_public_pdf_pilot),cash_shortcut_profiles=bool(cfg.cash_shortcut_profiles_pilot),creditor_invoice_original_proofs=bool(cfg.creditor_invoice_drafts_pilot),inventory_transfer_context=bool(cfg.inventory_pilot),inventory_count_preview=bool(cfg.inventory_pilot),purchase_typed_confirmation=bool(cfg.inventory_pilot),purchase_receipt_preview=bool(cfg.inventory_pilot),central_compose_drafts=bool(cfg.mail_compose_drafts_pilot),central_compose_send=bool(cfg.mail_compose_send_pilot),cash_tender_preview=bool(cfg.cash_tender_preview_pilot),travel_contract_drafts=bool(cfg.travel_drafts_pilot and cfg.contract_drafts_pilot),travel_contract_invoice_drafts=bool(cfg.travel_drafts_pilot and cfg.contract_drafts_pilot and cfg.followup_draft_pilot),purchase_linked_receipt=bool(cfg.purchase_linked_receipt_pilot))
+                    if operation_features_v2:
+                        flags.update(central_compose_send_multi=bool(cfg.mail_compose_send_multi_pilot),travel_contract_invoice_draft_preview=bool(cfg.travel_drafts_pilot and cfg.contract_drafts_pilot and cfg.followup_draft_pilot and cfg.document_design_pilot))
+                    # Only return new named flags explicitly requested by a compatible client.
+                    requested=set(operation_feature_names.split(","))
+                    additions={"central_mail_history_browse":cfg.central_mail_history_browse_pilot,"inventory_custom_journal_reports":cfg.inventory_custom_reports_pilot,"inventory_custom_stock_reports":cfg.inventory_custom_reports_pilot,"inventory_count_commit":cfg.inventory_count_commit_pilot,"inventory_count_history":cfg.inventory_count_commit_pilot,"travel_mail_response_proposal":bool(cfg.mail_associations_pilot and cfg.central_inbox_pilot and cfg.travel_drafts_pilot),"travel_clarification":cfg.travel_clarification_pilot,"central_inbox_move":cfg.central_inbox_move_pilot,"cash_lifecycle_rehearsal":bool(cfg.cash_lifecycle_rehearsal_pilot and tuple(map(str,scope)) in cfg.cash_lifecycle_test_scopes),"invoice_settlement_rehearsal":bool(cfg.invoice_settlement_rehearsal_pilot and tuple(map(str,scope)) in cfg.invoice_issuance_test_scopes),"central_compose_attachment_dispatch":cfg.mail_compose_attachment_dispatch_pilot,"central_compose_attachment_rehearsal":cfg.mail_compose_attachment_rehearsal_pilot,"membership_role_preflight":bool(cfg.membership_role_preflight_pilot and ctx.role=="owner"),"membership_role_mutation_rehearsal":bool(cfg.membership_role_mutation_rehearsal_pilot and ctx.role=="owner" and tuple(map(str,scope)) in cfg.membership_role_mutation_test_scopes),"central_compose_attachments":cfg.mail_compose_attachments_pilot,"invoice_issuance_rehearsal":bool(cfg.invoice_issuance_rehearsal_pilot and tuple(map(str,scope)) in cfg.invoice_issuance_test_scopes)}
+                    flags.update({k:v for k,v in additions.items() if k in requested})
+                if flags["creditor_invoice_drafts"]:counts["creditor_invoice_drafts"]=conn.execute("SELECT count(DISTINCT id) AS n FROM creditor_invoice_draft_versions WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+                if flags["travel_drafts"]:counts["travel_drafts"]=conn.execute("SELECT count(DISTINCT id) AS n FROM travel_draft_versions WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+            if flags["contract_drafts"]:counts["contract_drafts"]=conn.execute("SELECT count(DISTINCT id) AS n FROM contract_draft_versions WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+            if flags["personal_master"]:counts["personal_master"]=conn.execute("SELECT count(*) AS n FROM personal_master WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+            if flags["cash_float_profiles"]:
+                counts["cash_float_profiles"]=conn.execute("""SELECT count(*) AS n FROM (SELECT DISTINCT ON (id) id,status FROM cash_float_profile_versions WHERE tenant_id=%s AND company_id=%s ORDER BY id,revision DESC) latest WHERE status='active'""",scope).fetchone()["n"]
+            if cfg.followup_draft_pilot:counts["invoice_drafts"]=conn.execute("SELECT count(*) AS n FROM invoice_drafts WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+            if cfg.inventory_pilot:
+                counts["purchase_drafts"]=conn.execute("SELECT count(*) AS n FROM purchase_drafts WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+                counts["purchase_internal_confirmations"]=conn.execute("SELECT count(*) AS n FROM purchase_internal_confirmations WHERE tenant_id=%s AND company_id=%s",scope).fetchone()["n"]
+                counts["inventory_site_details"]=conn.execute("SELECT count(*) AS n FROM inventory_site_details d JOIN inventory_sites s ON (s.tenant_id,s.company_id,s.id)=(d.tenant_id,d.company_id,d.site_id) WHERE d.tenant_id=%s AND d.company_id=%s AND s.active",scope).fetchone()["n"]
         # Read the required schemas on the same connection. Never expose the actual fingerprints.
         schema=conn.execute("SELECT version FROM server_schema WHERE singleton=true").fetchone()
         components={r["component"]:str(r["sha256"]).strip() for r in conn.execute("SELECT component,sha256 FROM server_schema_components").fetchall()}

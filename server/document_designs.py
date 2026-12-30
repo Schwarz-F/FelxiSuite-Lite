@@ -7,10 +7,44 @@ from pydantic import BaseModel,ConfigDict
 from psycopg.types.json import Jsonb
 from server.auth import AuthContext,require_context
 from server.resources import _authorize,_scope,lock_scope
-from server.portable_design import validate_design,design_hash,TYPE_CODES
+from server.portable_design import validate_design,design_hash,TYPE_CODES,BASE_TYPE_CODES,type_codes
 import re
 
 router=APIRouter(prefix="/api/v1",tags=["document design registry"])
+
+# Explicit protocol negotiation: v0.3.3 release clients accept only four
+# binding types and the original portable layout subset.
+DESIGN_CAP_HEADER="X-Sortware-Design-Registry"
+DESIGN_CAP_VERSION="extended-v1"
+
+
+def _extended(request):
+    value=request.headers.get(DESIGN_CAP_HEADER)
+    if value is not None and value!=DESIGN_CAP_VERSION:raise HTTPException(400,"Unsupported design registry protocol")
+    return value==DESIGN_CAP_VERSION
+
+
+def _codes(request):
+    if not _extended(request):return BASE_TYPE_CODES
+    cfg=request.app.state.db.config
+    return type_codes(cfg.contract_drafts_pilot,cfg.travel_drafts_pilot,cfg.creditor_invoice_drafts_pilot)
+
+
+def _legacy_compatible(spec):
+    # This corresponds to the actual portable validator in signed v0.3.3:
+    # no extended root markers, headings/signatures or table commands.
+    if type(spec) is not dict or set(spec)-{"version","name","meta","page","build","fonts","styles","decorations","story","output_format"}:return False
+    try:
+        for nodes in [spec.get("story",[]),*spec.get("decorations",{}).values()]:
+            for node in nodes:
+                if node["type"] in ("heading","signature_block") or node.get("props",{}).get("commands",[])!=[]:return False
+        return True
+    except (TypeError,KeyError,AttributeError):return False
+
+
+def _ensure_client_layout(spec,extended):
+    if not extended and not _legacy_compatible(spec):raise HTTPException(409,"This layout requires an updated design registry client")
+
 
 class DesignCommand(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
@@ -73,27 +107,32 @@ def _record(conn,ctx,op,digest,response):
 
 @router.get("/document-designs")
 def list_designs(request:Request,ctx:AuthContext=Depends(require_context)):
+    extended=_extended(request)
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request)
-        rows=conn.execute("""SELECT DISTINCT ON (id) id,revision,kind,name,sha256 FROM document_design_versions
+        rows=conn.execute("""SELECT DISTINCT ON (id) id,revision,kind,name,spec,sha256 FROM document_design_versions
                    WHERE tenant_id=%s AND company_id=%s ORDER BY id,revision DESC LIMIT 101""",_scope(ctx)).fetchall()
         if len(rows)>100:raise HTTPException(409,"Registry limit exceeded")
-        return {**_scope_dto(ctx),"items":[_design(r,ctx) for r in rows]}
+        return {**_scope_dto(ctx),"items":[_design(r,ctx) for r in rows if extended or _legacy_compatible(r["spec"])]}
 
 @router.get("/document-designs/{ident}")
 def get_design(ident:UUID,request:Request,revision:int|None=Query(None,ge=1,le=1000),ctx:AuthContext=Depends(require_context)):
+    extended=_extended(request)
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request)
         row=_get(conn,ctx,ident,revision)
         if not row:raise HTTPException(404,"Design unavailable")
+        _ensure_client_layout(row["spec"],extended)
         return JSONResponse(_design(row,ctx,True),headers={"Cache-Control":"no-store"})
 
 @router.put("/document-designs/{ident}")
 def save_design(ident:UUID,payload:DesignCommand,request:Request,if_match:str|None=Header(None),
                 idempotency_key:str|None=Header(None),ctx:AuthContext=Depends(require_context)):
+    extended=_extended(request)
     rev,op=_expected(if_match,idempotency_key)
     try:spec=validate_design(payload.spec,payload.kind)
     except (ValueError,TypeError,KeyError,AttributeError,RecursionError):raise HTTPException(422,"Layout enthält nicht unterstützte oder unsichere Eigenschaften.") from None
+    _ensure_client_layout(spec,extended)
     contenthash=design_hash(spec)
     digest=design_hash(["design",str(ident),rev,payload.kind,contenthash])
     with request.app.state.db.connection() as conn:
@@ -102,8 +141,10 @@ def save_design(ident:UUID,payload:DesignCommand,request:Request,if_match:str|No
         if prior:
             row=_get(conn,ctx,ident,prior["revision"])
             if not row:raise HTTPException(409,"Stored revision unavailable")
+            _ensure_client_layout(row["spec"],extended)
             return _design(row,ctx,True)
         current=_get(conn,ctx,ident)
+        if current:_ensure_client_layout(current["spec"],extended)
         if (current["revision"] if current else 0)!=rev:raise HTTPException(412,"Design revision changed")
         if current and current["kind"]!=payload.kind:raise HTTPException(409,"Design kind cannot change")
         if current and str(current["sha256"]).strip()==contenthash:
@@ -133,12 +174,13 @@ def _binding_rows(conn,ctx):
 def list_bindings(request:Request,ctx:AuthContext=Depends(require_context)):
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request);rows=_binding_rows(conn,ctx)
-        return {**_scope_dto(ctx),"items":[_binding(rows.get(code),code,ctx) for code in TYPE_CODES]}
+        return {**_scope_dto(ctx),"items":[_binding(rows.get(code),code,ctx) for code in _codes(request)]}
 
 @router.put("/document-type-designs/{code}")
 def save_binding(code:str,payload:BindingCommand,request:Request,if_match:str|None=Header(None),idempotency_key:str|None=Header(None),ctx:AuthContext=Depends(require_context)):
+    extended=_extended(request)
     rev,op=_expected(if_match,idempotency_key)
-    if code not in TYPE_CODES:raise HTTPException(404,"Document type unavailable")
+    if code not in _codes(request):raise HTTPException(404,"Document type unavailable")
     try:
         data=payload.model_dump()
         for field in ("template_id","output_id"):data[field]=str(UUID(data[field]))
@@ -150,13 +192,26 @@ def save_binding(code:str,payload:BindingCommand,request:Request,if_match:str|No
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request,True);lock_scope(conn,ctx)
         prior=_prior(conn,ctx,op,digest)
-        if prior:return prior
+        if prior:
+            for field in ("template","output"):
+                design=_get(conn,ctx,data[field+"_id"],data[field+"_revision"])
+                if not design:raise HTTPException(409,"Referenced design unavailable")
+                _ensure_client_layout(design["spec"],extended)
+            return prior
         rows=_binding_rows(conn,ctx);current=rows.get(code)
+        if current and not extended:
+            for field in ("template","output"):
+                existing=_get(conn,ctx,current[field+"_id"],current[field+"_revision"])
+                if not existing:raise HTTPException(409,"Referenced design unavailable")
+                _ensure_client_layout(existing["spec"],extended)
         if (current["revision"] if current else 0)!=rev:raise HTTPException(412,"Binding revision changed")
         for field,kind in (("template","template"),("output","output")):
             design=_get(conn,ctx,data[field+"_id"],data[field+"_revision"])
             if not design or design["kind"]!=kind:raise HTTPException(404,"Design revision unavailable")
-            _design(design,ctx,True)
+            _ensure_client_layout(design["spec"],extended)
+            verified=_design(design,ctx,True)
+            if field=="template" and (verified["spec"].get("_sortware_reiseplanung_template")==1)!=(code=="travel_planning"):raise HTTPException(422,"Native travel design requires exact travel type")
+            if field=="template" and (verified["spec"].get("_sortware_creditor_invoice_template")==1)!=(code=="creditor_invoice"):raise HTTPException(422,"Native creditor design requires exact creditor type")
         if any(other!=code and val["prefix"]==data["prefix"] for other,val in rows.items()):
             raise HTTPException(409,"Prefix already assigned to another type")
         if current and _binding(current,code,ctx)["data"]==data:result=_binding(current,code,ctx)
@@ -180,12 +235,17 @@ def resolve_binding_snapshot(conn,ctx,code):
             design=_get(conn,ctx,row[role+"_id"],row[role+"_revision"])
             if not design or design["kind"]!=role:raise HTTPException(409,"Referenced design unavailable")
             out[role]=_design(design,ctx,True)
+            if role=="template" and (out[role]["spec"].get("_sortware_reiseplanung_template")==1)!=(code=="travel_planning"):raise HTTPException(409,"Native travel design type mismatch")
+            if role=="template" and (out[role]["spec"].get("_sortware_creditor_invoice_template")==1)!=(code=="creditor_invoice"):raise HTTPException(409,"Native creditor design type mismatch")
     return out
 
 
 @router.get("/document-type-designs/{code}/resolved")
 def resolved_binding(code:str,request:Request,ctx:AuthContext=Depends(require_context)):
+    if code not in _codes(request):raise HTTPException(404,"Document type unavailable")
     with request.app.state.db.connection() as conn:
         _auth(conn,ctx,request)
         out=resolve_binding_snapshot(conn,ctx,code)
+        for role in ("template","output"):
+            if out[role] is not None:_ensure_client_layout(out[role]["spec"],_extended(request))
         return JSONResponse(out,headers={"Cache-Control":"no-store"})

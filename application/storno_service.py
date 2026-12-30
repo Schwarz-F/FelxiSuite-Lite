@@ -80,8 +80,11 @@ class StornoService:
             neue_nummern = set()
             neue_ids = set()
             zu_stornieren = set()
+            from core.beleg_regeln import rueckzahlung_storno_gesperrt
             for original, storno in paare:
                 nummer = _schluessel(original, "rechnungsnummer")
+                if rueckzahlung_storno_gesperrt(original, gespeichert):
+                    raise StornoKonflikt("Rückzahlungsfall vor dem Storno klären.")
                 if (id(original) not in original_objekte or not nummer
                         or belegnummern[nummer] != 1
                         or nummer in zu_stornieren or nummer in storniert

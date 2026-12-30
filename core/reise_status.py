@@ -11,14 +11,17 @@ def reiseentwurf_fertigstellen(record, belege, status_neu):
     if (record.get('typ') != 'Reiseplanung'
             or str(status_neu or '').strip().lower() == 'entwurf'):
         return record
-    if record.get('entwurf'):
-        record.pop('entwurf', None)
+    from core.entwurfsablage import ist_entwurf, ohne_entwurfsmarker, hat_signatur
+    if ist_entwurf(record):
         nummer = str(record.get('rechnungsnummer') or '')
-        if nummer.endswith('-ENTWURF'):
-            base = nummer[:-len('-ENTWURF')]
-            if base and not any(other.get('rechnungsnummer') == base
-                                and other.get('id') != record.get('id')
-                                for other in belege):
-                record['rechnungsnummer'] = base
+        base = ohne_entwurfsmarker(nummer)
+        if hat_signatur(record) or not base or any(other.get('rechnungsnummer') == base
+                           and other.get('id') != record.get('id') for other in belege):
+            # Keep the draft unfinished rather than publish a number with a
+            # draft marker. The editor asks for a free final number first.
+            record.update(entwurf=True, status='entwurf')
+            return record
+        record['rechnungsnummer'] = base
+        record.pop('entwurf', None)
     record['status'] = status_neu or 'ausgestellt'
     return record

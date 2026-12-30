@@ -1,5 +1,7 @@
 """Explicit read-only central INBOX, actor-partitioned bounded RAM cache."""
-from base64 import b64decode
+from base64 import b64decode,b64encode
+from hashlib import sha256
+import json
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime,timezone
@@ -80,8 +82,12 @@ class InboxCache:
             self._lists[key]=(time.monotonic(),deepcopy(value));self._lists.move_to_end(key)
             # New UIDVALIDITY or removed UID invalidates cached bodies.
             valid={r["uid"] for r in value["messages"]}
+            references={r["uid"]:r for r in value["messages"]}
             for b in list(self._bodies):
-                if b[:-2]==key and (b[-2]!=value["validity"] or b[-1] not in valid):self._bodies.pop(b,None)
+                if b[:-2]!=key:continue
+                if b[-2]!=value["validity"] or b[-1] not in valid:self._bodies.pop(b,None);continue
+                projection=self._bodies[b][1].get("_public_pdf")
+                if projection is not None and projection["reference_sha256"]!=_public_reference_hash(references[b[-1]]):self._bodies.pop(b,None)
             while len(self._lists)>MAX_SNAPSHOTS:
                 old,_=self._lists.popitem(last=False)
                 for b in list(self._bodies):
@@ -97,6 +103,15 @@ class InboxCache:
                 if key[:-1]==provider.key:self._lists.pop(key,None)
             for key in list(self._bodies):
                 if key[:-3]==provider.key:self._bodies.pop(key,None)
+    def invalidate_folders(self,provider,folders):
+        # Folder cache keys are provider + actor + directory timestamp + exact
+        # name. Invalidate only the selected source/destination, all actors.
+        with self._lock:
+            for key in list(self._lists):
+                if key[:-3]==provider.key and key[-1] in folders:self._lists.pop(key,None)
+            for key in list(self._bodies):
+                if key[:-5]==provider.key and key[-3] in folders:self._bodies.pop(key,None)
+
     def set_seen(self,provider,validity,uid,seen):
         # All actor snapshots retain ownership isolation; only the confirmed
         # Seen bit of this exact mailbox identity is synchronized in place.
@@ -121,6 +136,10 @@ class InboxCache:
         with self._lock:
             entry=self._lists.get(key)
             if not entry or entry[1]["validity"]!=validity or not any(r["uid"]==uid for r in entry[1]["messages"]):return False
+            projection=body.get("_public_pdf")
+            if projection is not None:
+                reference=next(r for r in entry[1]["messages"] if r["uid"]==uid)
+                if projection["reference_sha256"]!=_public_reference_hash(reference):return False
             b=(*key,validity,uid);self._bodies[b]=(time.monotonic(),deepcopy(body));self._bodies.move_to_end(b)
             while len(self._bodies)>MAX_BODIES:self._bodies.popitem(last=False)
             return True
@@ -180,7 +199,12 @@ class _TextHTML(HTMLParser):
             data=data[:100000-self.size];self.parts.append(data);self.size+=len(data)
 
 
-def _message(result,reference,validity):
+def _public_reference_hash(reference):
+    # Seen is a mutable flag, not part of the actual selected MIME identity.
+    return sha256(json.dumps({k:reference[k] for k in ("uid","from","subject","date","size")},sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+
+
+def _message(result,reference,validity,*,attachment_refs=False,attachment_index=None,public_pdf=False):
     try:
         if set(result)!={"ok","message"}:raise ValueError
         data=result["message"]
@@ -188,13 +212,28 @@ def _message(result,reference,validity):
         raw=b64decode(data["raw"],validate=True)
         if not 1<=len(raw)<=MAX_RAW or len(raw)!=reference["size"]:raise ValueError
         parsed=BytesParser(policy=policy.default).parsebytes(raw)
-        texts=[];html=[];attachments=[];pending=[parsed];n=0
+        texts=[];html=[];attachments=[];refs=[];selected=None;pending=[parsed];n=0
+        public_plain=[];omitted=0;public_unsupported=bool(parsed.defects)
         while pending:
             part=pending.pop();n+=1
             if n>100:raise ValueError
+            if part.defects or part.get_content_type().startswith("message/") or part.get_content_type() in ("multipart/encrypted","multipart/signed","application/pkcs7-mime","application/x-pkcs7-mime"):
+                public_unsupported=True
             name=part.get_filename()
             if part.get_content_disposition()=="attachment" or name:
-                if len(attachments)<30:attachments.append(_plain(name or "Anlage",240).replace("\n"," ").replace("\t"," "))
+                omitted+=1
+                if len(attachments)<30:
+                    filename=_plain(name or "Anlage",240).replace("\n"," ").replace("\t"," ")
+                    index=len(attachments);attachments.append(filename)
+                    if attachment_refs or attachment_index is not None:
+                        # Only actual decoded byte attachments; multipart or
+                        # nested message objects are visible but not exported.
+                        content=part.get_payload(decode=True) if not part.is_multipart() else None
+                        att=None
+                        if type(content) is bytes and len(content)<=MAX_RAW and not part.defects:
+                            att={"index":index,"name":filename,"size":len(content),"sha256":sha256(content).hexdigest(),"message_sha256":sha256(raw).hexdigest()}
+                            if attachment_index==index:selected=(att,content)
+                        refs.append(att)
                 continue
             if part.is_multipart():
                 pending.extend(reversed(list(part.iter_parts())));continue
@@ -202,13 +241,30 @@ def _message(result,reference,validity):
                 try:content=part.get_content()
                 except (ValueError,UnicodeError,LookupError):continue
                 if type(content) is not str:continue
-                if part.get_content_type()=="text/plain":texts.append(content[:100000])
+                if part.get_content_type()=="text/plain":
+                    texts.append(content[:100000])
+                    if public_pdf:public_plain.append(content)
                 else:html.append(content[:100000])
         if texts:body="\n\n".join(texts)[:100000]
         else:
             parser=_TextHTML();parser.feed("\n".join(html)[:MAX_RAW]);body="".join(parser.parts)
-        return {"uid":reference["uid"],"validity":validity,"subject":reference["subject"],"from":reference["from"],
+        if attachment_index is not None:return selected
+        value={"uid":reference["uid"],"validity":validity,"subject":reference["subject"],"from":reference["from"],
                 "to":_plain(parsed["To"] or "",500),"date":reference["date"],"body":_plain(body,100000),"attachments":attachments}
+        if attachment_refs:value["attachment_refs"]=refs
+        if public_pdf:
+            # Internal-only bounded projection. No raw MIME is retained. The
+            # regular preview never exposes this field (also for old clients).
+            value["_public_pdf"]=None
+            if not public_unsupported and len(public_plain)==1 and len(str(parsed["To"] or ""))<500:
+                from server.mail_public_pdf_render import snapshot_from_plain_message,snapshot_sha256,PublicMailPDFError
+                try:
+                    selected_plain=parsed.get_body(preferencelist=("plain",))
+                    if selected_plain is None or selected_plain.get_content()!=public_plain[0]:raise PublicMailPDFError("Ambiguous plain-text message body")
+                    projection=snapshot_from_plain_message(value,public_plain[0],omitted_attachments=omitted)
+                    value["_public_pdf"]={"source_sha256":sha256(raw).hexdigest(),"reference_sha256":_public_reference_hash(reference),"snapshot_sha256":snapshot_sha256(projection),"snapshot":projection}
+                except (PublicMailPDFError,ValueError,TypeError,KeyError,AttributeError,UnicodeError,LookupError):pass
+        return value
     except (ValueError,TypeError,KeyError,UnicodeError,AttributeError,RecursionError):raise HTTPException(502,"Invalid IMAP message response") from None
 
 
@@ -279,23 +335,56 @@ def refresh(ident:UUID,payload:RefreshCommand,request:Request,ctx:AuthContext=De
 
 
 @router.get("/mail-inbox/{ident}/message/{uid}")
-def message(ident:UUID,uid:int,request:Request,revision:int=Query(ge=1,lt=2**63),validity:int=Query(ge=1,le=UINT),ctx:AuthContext=Depends(require_context)):
+def message(ident:UUID,uid:int,request:Request,revision:int=Query(ge=1,lt=2**63),validity:int=Query(ge=1,le=UINT),include_attachment_refs:bool=False,ctx:AuthContext=Depends(require_context)):
     with request.app.state.db.connection() as conn:provider=_provider(conn,ctx,request,ident,revision)
     cache=request.app.state.inbox_cache;key=_key(ctx,provider);snapshot=cache.get(key)
     reference=next((r for r in snapshot["messages"] if r["uid"]==uid),None)
     if snapshot["validity"]!=validity or not reference:raise HTTPException(409,"Select message from current inbox headers")
     existing=cache.get_body(key,validity,uid)
-    if existing is not None:return {**_scope_view(ctx),"sender_id":provider.sender_id,"revision":provider.revision,"message":existing}
+    def view(body):
+        body={k:v for k,v in body.items() if k!="_public_pdf" and (include_attachment_refs or k!="attachment_refs")}
+        return {**_scope_view(ctx),"sender_id":provider.sender_id,"revision":provider.revision,"message":body}
+    if existing is not None and (not include_attachment_refs or "attachment_refs" in existing):return view(existing)
     if not cache.begin(provider):raise HTTPException(429,"IMAP read busy")
     try:
-        try:body=_message(_rpc(provider,"imap_read",uid=uid,validity=validity),reference,validity)
+        try:body=_message(_rpc(provider,"imap_read",uid=uid,validity=validity),reference,validity,attachment_refs=True,public_pdf=bool(getattr(request.app.state,"mail_public_pdf_pilot",False)))
         except HTTPException as error:
             if error.status_code==409:cache.invalidate(key)
             raise
         with request.app.state.db.connection() as conn:
             if _provider(conn,ctx,request,ident,revision) is not provider:raise HTTPException(409,"Inbox identity changed")
         if not cache.store_body(key,validity,uid,body):raise HTTPException(409,"Inbox headers changed")
-        return {**_scope_view(ctx),"sender_id":provider.sender_id,"revision":provider.revision,"message":body}
+        return view(body)
+    finally:cache.end(provider)
+
+
+@router.get("/mail-inbox/{ident}/message/{uid}/attachment/{index}")
+def attachment(ident:UUID,uid:int,index:int,request:Request,revision:int=Query(ge=1,lt=2**63),validity:int=Query(ge=1,le=UINT),digest:str=Query(pattern=r"^[0-9a-f]{64}$"),message_digest:str=Query(pattern=r"^[0-9a-f]{64}$"),ctx:AuthContext=Depends(require_context)):
+    if not 0<=index<30 or not 1<=uid<=UINT:raise HTTPException(422,"Invalid attachment reference")
+    with request.app.state.db.connection() as conn:provider=_provider(conn,ctx,request,ident,revision)
+    cache=request.app.state.inbox_cache;key=_key(ctx,provider);snapshot=cache.get(key)
+    reference=next((r for r in snapshot["messages"] if r["uid"]==uid),None)
+    current=cache.get_body(key,validity,uid)
+    refs=current.get("attachment_refs",[]) if current else []
+    if snapshot["validity"]!=validity or not reference or index>=len(refs) or not refs[index] or (refs[index]["sha256"],refs[index]["message_sha256"])!=(digest,message_digest):
+        raise HTTPException(409,"Select attachment from current message preview")
+    expected=refs[index]
+    if not cache.begin(provider):raise HTTPException(429,"IMAP read busy")
+    try:
+        try:result=_message(_rpc(provider,"imap_read",uid=uid,validity=validity),reference,validity,attachment_index=index)
+        except HTTPException as error:
+            if error.status_code==409:cache.invalidate(key)
+            raise
+        if not result or result[0]!=expected:
+            cache.invalidate(key);raise HTTPException(409,"Attachment changed; refresh preview")
+        with request.app.state.db.connection() as conn:
+            if _provider(conn,ctx,request,ident,revision) is not provider:raise HTTPException(409,"Inbox identity changed")
+        # Revalidate cached identity after the external read. No raw MIME or
+        # attachment content resides in the shared cache.
+        last=cache.get_body(key,validity,uid)
+        if not last or last.get("attachment_refs",[])!=refs or cache.get(key)["validity"]!=validity:
+            raise HTTPException(409,"Attachment selection changed")
+        return {**_scope_view(ctx),"sender_id":provider.sender_id,"revision":provider.revision,"uid":uid,"validity":validity,"attachment":expected,"content":b64encode(result[1]).decode("ascii")}
     finally:cache.end(provider)
 
 

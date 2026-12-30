@@ -299,8 +299,11 @@ class MitarbeiterFormDialog(QDialog):
     """Anlegen/Bearbeiten eines Mitarbeiters: Foto + komplettes Formular
     (Stamm-, Payroll-, SV-, BG- und Bankdaten) in einem Dialog."""
 
-    def __init__(self, parent, m=None):
+    def __init__(self, parent, m=None, *, server_company=None):
         super().__init__(parent)
+        self._server_company=server_company
+        if server_company is not None:
+            self._build_server_master(m);return
         self._persnr_original = (m or {}).get("persnr", "")
         self.konto_wahl = ""                # gewähltes Login (nach OK)
         self.setWindowTitle("Mitarbeiter anlegen" if not m
@@ -760,8 +763,28 @@ class MitarbeiterFormDialog(QDialog):
             m.get("persnr", "")))
         self.cb_konto.setCurrentIndex(max(0, idx))
 
+    def _build_server_master(self,m):
+        self.setWindowTitle("Mitarbeiter anlegen" if not m else "Mitarbeiter bearbeiten")
+        self.resize(760,460);v=QVBoxLayout(self);self.editor_tabs=QTabWidget();v.addWidget(self.editor_tabs,1)
+        data=m["data"] if m else {};self.e_persnr=QLineEdit(m["persnr"] if m else "Wird zentral vergeben");self.e_persnr.setReadOnly(True)
+        self.e_vorname=QLineEdit(data.get("vorname",""));self.e_nachname=QLineEdit(data.get("nachname",""))
+        self.e_anrede=QComboBox();self.e_anrede.addItems(["","Herr","Frau","Divers"]);self.e_anrede.setCurrentText(data.get("anrede",""))
+        self.e_position=QLineEdit(data.get("position",""));self.e_abteilung=QLineEdit(data.get("abteilung",""))
+        self.e_telefon=QLineEdit(data.get("telefon",""));self.e_email=QLineEdit(data.get("email",""))
+        self.cb_aktiv=QCheckBox("aktiv");self.cb_aktiv.setChecked(data.get("aktiv",True))
+        self.e_unternehmen=QLineEdit(self._server_company);self.e_unternehmen.setReadOnly(True)
+        from ui.responsive_forms import form_scroll,DETAIL_FELDABSTAND
+        for titel,gruppen,rows in (("Persönlich","Persönliche Daten",[("Pers.-Nr.",self.e_persnr),("Anrede",self.e_anrede),("Vorname",self.e_vorname),("Nachname",self.e_nachname),("Diensttelefon",self.e_telefon),("Dienstliche E-Mail",self.e_email)]),("Beschäftigung","Beschäftigung",[("Unternehmen",self.e_unternehmen),("Position",self.e_position),("Abteilung",self.e_abteilung),("Status",self.cb_aktiv)])):
+            page=QWidget();layout=QVBoxLayout(page);layout.setContentsMargins(8,8,8,0);group=QGroupBox(gruppen);form=QFormLayout(group);form.setVerticalSpacing(DETAIL_FELDABSTAND)
+            for label,widget in rows:form.addRow(label+":",widget)
+            layout.addWidget(group);layout.addStretch();self.editor_tabs.addTab(form_scroll(page,rahmen=False,detail=True),titel)
+        buttons=QHBoxLayout();buttons.addStretch();cancel=QPushButton("Abbrechen");cancel.clicked.connect(self.reject);save=QPushButton("Speichern");save.clicked.connect(self._speichern);buttons.addWidget(cancel);buttons.addWidget(save);v.addLayout(buttons)
+
     def ergebnis(self):
         """Formularinhalt als Mitarbeiter-Dict."""
+        if getattr(self,"_server_company",None) is not None:
+            from services.server_personal_master import normalize
+            return normalize({"vorname":self.e_vorname.text(),"nachname":self.e_nachname.text(),"anrede":self.e_anrede.currentText(),"position":self.e_position.text(),"abteilung":self.e_abteilung.text(),"telefon":self.e_telefon.text(),"email":self.e_email.text(),"aktiv":self.cb_aktiv.isChecked()})
         m = {"persnr": self.e_persnr.text().strip() or _daten.next_persnr()}
         if self.e_nachname.text().strip() or self.e_vorname.text().strip():
             m["vorname"] = self.e_vorname.text().strip()
@@ -839,6 +862,10 @@ class MitarbeiterFormDialog(QDialog):
         return _daten.normalisiere_mitarbeiter(m)
 
     def _speichern(self):
+        if getattr(self,"_server_company",None) is not None:
+            try:self.ergebnis()
+            except (ValueError,UnicodeError) as exc:return QMessageBox.warning(self,"Mitarbeiter",str(exc))
+            self.accept();return
         try:
             self.eigenschaften.werte()
         except ValueError as exc:

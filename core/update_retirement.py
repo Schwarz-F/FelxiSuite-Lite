@@ -11,6 +11,11 @@ import stat
 import unicodedata
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from . import update_paths
+else:
+    import update_paths
+
 CATALOG = "core/retired_program_files.json"
 EXECUTABLES = frozenset({
     "tools/start_macos.command",
@@ -52,7 +57,7 @@ def _path(name):
                                ".xml", ".qss", ".go", ".sql", ".md", ".txt",
                                ".ttf", ".otf", ".woff", ".woff2", ".jpg",
                                ".jpeg", ".gif", ".webp", ".exe", ".dll", ".so",
-                               ".dylib", ".command", ".bat", ".ps1"} and name not in EXECUTABLES:
+                               ".dylib", ".command", ".bat", ".ps1"} and name not in EXECUTABLES and not update_paths.executable(name):
         raise ValueError("Nicht löschbarer Programmdateityp: " + name)
     return p
 

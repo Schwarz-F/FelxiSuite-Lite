@@ -15,6 +15,7 @@ from server.resources import _scope,lock_scope
 from server.document_designs import resolve_binding_snapshot
 from server.design_render_process import render_bound_confirmation_candidate
 from server.numbering import allocate_number,NumberAllocationConflict
+from server.document_issuer import capture
 
 
 def _hash(value):
@@ -97,8 +98,9 @@ def prepare_archive(conn,ctx,ident,*,revision,binding_revision,template_sha256,o
         # then serialize-fail instead of examining a pre-archive snapshot.
         conn.execute("UPDATE resource_scope_cursor SET cursor=cursor WHERE tenant_id=%s AND company_id=%s",_scope(ctx))
         allocation=allocate_number(conn,ctx,series="FOLLOWUP_CONFIRMATION",period=period,prefix=fmt["prefix"],width=fmt["width"],operation_id=operation,record_id=ident)
-        pdf=render_bound_confirmation_candidate(data,resolved,allocation.number)
-        snapshot={"record":record,"binding":binding,"template_sha256":template_sha256,"output_sha256":output_sha256,"number":allocation.number}
+        issuer=capture(conn,ctx)
+        pdf=render_bound_confirmation_candidate({**data,"issuer":issuer},resolved,allocation.number)
+        snapshot={"record":record,"binding":binding,"template_sha256":template_sha256,"output_sha256":output_sha256,"number":allocation.number,"issuer":issuer}
         row=conn.execute("""INSERT INTO confirmation_archive(tenant_id,company_id,id,operation_id,actor_id,draft_revision,number,binding_revision,
                 template_sha256,output_sha256,snapshot,snapshot_sha256,request_sha256,pdf,pdf_sha256)
                 VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",

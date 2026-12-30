@@ -74,19 +74,21 @@ def render_draft_preview(company, data, draft_revision, company_revision, *, con
         raw = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
         return Paragraph(escape(raw).replace("\n", "<br/>"), style)
     if confirmed and followup:raise PreviewUnavailable("Ambiguous preview")
-    nonfinancial=bool(followup and followup["kind"]!="Bestellbestätigung")
+    nonfinancial=bool(followup and followup["kind"] not in ("Bestellbestätigung","Rechnung"))
     heading = followup["kind"]+" (Entwurf)" if followup else "Interner Auftragsstand" if confirmed else "Auftragsentwurf"
     subtitle = "Intern bestätigt - keine externe Ausgabe" if confirmed else "Nur gespeicherter, unverbindlicher Prüfstand"
     document_title = "Interner Auftragsstand - Lesevorschau" if confirmed else "Unverbindliche Auftragsentwurf-Vorschau"
     page_warning = "INTERN BESTÄTIGT - NICHT ZUR ZAHLUNG" if confirmed else "UNVERBINDLICHER ENTWURF - NICHT ZUR ZAHLUNG"
     if followup:document_title=heading+" - unverbindliche Vorschau"
     story = [paragraph(heading, title), paragraph(subtitle, bold)]
+    from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+    story.append(paragraph("Issuer: " + dokument_issuer({"bearbeiter": data.get("issuer")}), small))
     if followup:
         from server.followup_details import normalize_details,LABELS,DATE_FIELDS
         from datetime import date
         document_details=normalize_details(followup["kind"],data.get("details",{}))
-        story.append(paragraph("Interner Bezugsauftrag: "+followup["parent_number"],bold))
-        for key in ("subject","document_date","customer_reference","planned_delivery_date","delivery_date","service_start","service_end","service_location"):
+        if followup.get("parent_number"):story.append(paragraph("Interner Bezugsauftrag: "+followup["parent_number"],bold))
+        for key in ("subject","document_date","customer_reference","planned_delivery_date","delivery_date","service_start","service_end","service_location","payment_due_date"):
             if key in document_details:
                 value=date.fromisoformat(document_details[key]).strftime("%d.%m.%Y") if key in DATE_FIELDS else document_details[key]
                 story.append(paragraph(LABELS[key]+": "+value,small))
@@ -117,9 +119,12 @@ def render_draft_preview(company, data, draft_revision, company_revision, *, con
     rows = [[paragraph(v, bold) for v in labels]]
     for line in data["lines"]:
         product = line["product_snapshot"]
-        details = "\n".join(filter(None, (product["artikelnr"]+" | "+product["name"], product.get("beschreibung"))))
+        article=(product["artikelnr"]+" | " if product.get("artikelnr") else "")+product["name"]
+        details = "\n".join(filter(None,(article,product.get("beschreibung"))))
+        if data.get("calculation_version")==2 and followup and followup["kind"]=="Rechnung":
+            details += "\n"+" | ".join(("Basis: "+_money(line["original_gross"])+" EUR","Pos.-Rabatt: -"+_money(line["line_discount_gross"])+" EUR","Rest: "+_money(Decimal(line["original_gross"])-Decimal(line["line_discount_gross"]))+" EUR","Gesamtrabatt-Anteil: -"+_money(line["invoice_discount_gross"])+" EUR"))
         qty = _decimal(line["quantity"])+( " "+product["einheit"] if product.get("einheit") else "")
-        row=[paragraph(details),paragraph(qty,right)]
+        row=[paragraph(details+("\nRabatt: -"+_money(line["discount_gross"])+" EUR" if followup and followup["kind"]=="Rechnung" and data.get("calculation_version")!=2 and Decimal(line["discount_gross"]) else "")),paragraph(qty,right)]
         if not nonfinancial:row.extend([paragraph(_decimal(product["unit_gross"]),right),
                      paragraph(_decimal(product["tax_rate"])+" %",right),paragraph(_money(line["gross"]),right)])
         rows.append(row)
@@ -131,6 +136,13 @@ def render_draft_preview(company, data, draft_revision, company_revision, *, con
     story.extend([table,Spacer(1,5*mm)])
     if not nonfinancial:
         story.append(paragraph("Gespeicherte Serverberechnung",bold))
+        if followup and followup["kind"]=="Rechnung":
+            story.append(paragraph("Brutto vor Rabatt: "+_money(data["original_gross"])+" EUR",right))
+            if data.get("calculation_version")==2:
+                story.extend([paragraph("Positionsrabatte: -"+_money(data["line_discount_gross"])+" EUR",right),
+                              paragraph("Brutto nach Positionsrabatten: "+_money(data["subtotal_after_line_discounts"])+" EUR",right),
+                              paragraph("Gesamtrabatt "+_decimal(data["discount_percent"])+" %: -"+_money(data["invoice_discount_gross"])+" EUR",right)])
+            else:story.append(paragraph("Rabatt "+_decimal(data["discount_percent"])+" %: -"+_money(data["discount_gross"])+" EUR",right))
         totals = data["totals"]
         story.extend(paragraph(label+": "+_money(totals[key])+" EUR",right) for label,key in
                      (("Netto","net"),("MwSt.","vat"),("Gesamt brutto","gross")))
@@ -156,7 +168,7 @@ def render_draft_preview(company, data, draft_revision, company_revision, *, con
         canvas.line(18*mm,height-18*mm,width-18*mm,height-18*mm)
         canvas.line(18*mm,17*mm,width-18*mm,17*mm)
         canvas.setFont("SortwareDraftPreview",8)
-        canvas.drawString(18*mm,12*mm,"Keine Rechnung, keine rechtsverbindliche Auftragserteilung.")
+        canvas.drawString(18*mm,12*mm,"Keine ausgestellte Rechnung, keine rechtsverbindliche Auftragserteilung.")
         canvas.drawRightString(width-18*mm,12*mm,f"Seite {doc.page}")
         canvas.restoreState()
     output = BytesIO()

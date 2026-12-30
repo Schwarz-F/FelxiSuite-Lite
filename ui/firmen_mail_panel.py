@@ -163,3 +163,92 @@ class FirmenMailPanel(QFrame):
         except mail.MailError as e:
             self.receive.setCurrentIndex(max(0,self.receive.findData(mail.receive_preference(self.ctx))))
             self.status.setText(str(e))
+
+
+class ServerFirmenMailPanel(FirmenMailPanel):
+    """Original company mail panel with a scoped sender-registry provider only."""
+    def __init__(self,app,parent=None):
+        self._rows={}
+        super().__init__(app,parent)
+        self.tree.setHeaderLabels(["Konto","E-Mail-Adresse","Status"])
+        self.route.clear();self.route.addItem("Nicht zentral konfigurierbar",None)
+        for control in (self.route,self.sender,self.receive,self.save_route):
+            control.setToolTip("Standard-Mailwege und Reise-Antwortkonto sind zentral noch nicht angebunden.")
+        self.test.setToolTip("Verbindung im Kontodialog prüfen")
+        self.remove.setToolTip("Konten im Bearbeiten-Dialog deaktivieren; keine Löschung")
+        self._buttons()
+
+    def _session(self):
+        from services.server_sender_accounts import allowed
+        app=self.app;session=getattr(app,"session",None);client=getattr(app,"client",None)
+        if client is None or getattr(app,"_resource",None)!="company-profile" or not allowed(client,session):return None
+        return session
+
+    def _can(self):
+        return bool(not self._busy and self.ctx is not None and self._session() is self.ctx
+                    and getattr(self.app,"_shared_can_sender_accounts",lambda:False)())
+
+    def _selected(self):
+        row=self.tree.currentItem()
+        return self._rows.get(row.data(0,Qt.UserRole)) if row else None
+
+    def _buttons(self):
+        allowed=self._can(); selected=self._selected()
+        self.add.setEnabled(allowed);self.edit.setEnabled(allowed and selected is not None)
+        self.test.setEnabled(allowed and bool(selected and selected["active"] and selected["authorization"] in ("configured","authenticated")))
+        self.remove.setEnabled(False)
+        for control in (self.route,self.sender,self.receive,self.save_route):control.setEnabled(False)
+        self.tree.setEnabled(self.ctx is not None and self._session() is self.ctx and not self._busy)
+
+    def invalidate(self):
+        self._generation+=1;self._busy=False;self.ctx=None;self._rows={};self.company=""
+        self.tree.clear();self.sender.clear();self.receive.clear();self.status.clear();self._buttons()
+
+    def set_company(self,company):
+        session=self._session()
+        if session is None:self.invalidate();self.status.setText("Zentrale Mailkonten nicht freigegeben.");return
+        if self.ctx is not session or self.company!=str(company or ""):
+            self.invalidate();self.ctx=session;self.company=str(company or "")
+        self.refresh()
+
+    def refresh(self):
+        from services.server_sender_accounts import SenderAccounts
+        session=self._session()
+        if session is None or self.ctx is not session:
+            self.invalidate();return
+        self._generation+=1;generation=self._generation;self._busy=True
+        selected=self._selected();identity=selected["id"] if selected else None
+        self._rows={};self.tree.clear();self.status.setText("Zentrale Mailkonten werden geladen …");self._buttons()
+        registry=SenderAccounts(self.app.client,session)
+        def current():return generation==self._generation and self.ctx is session and self._session() is session
+        def loaded(rows):
+            if not current():return
+            self._busy=False;self._rows={r["id"]:r for r in rows}
+            flags={"not_connected":"Nicht verbunden","configured":"SMTP konfiguriert","authenticated":"SMTP-Anmeldung bestätigt"}
+            self.tree.blockSignals(True)
+            try:
+                for r in rows:
+                    state=flags[r["authorization"]] if r["active"] else "Deaktiviert"
+                    scope="Firma" if r["scope"]=="company" else "Persönlich"
+                    item=QTreeWidgetItem([r["label"],r["address"],state+" / "+scope]);item.setData(0,Qt.UserRole,r["id"])
+                    item.setToolTip(0,scope)
+                    self.tree.addTopLevelItem(item)
+                    if r["id"]==identity:self.tree.setCurrentItem(item)
+            finally:self.tree.blockSignals(False)
+            self.status.setText("" if rows else "Noch keine zentralen Mailkonten eingerichtet.");self._buttons()
+        def failed(error):
+            if current():self._busy=False;self.status.setText(str(error));self._buttons()
+        self.app._submit(registry.list,loaded,foreground=False,on_error=failed)
+
+    def _edit(self,a=None):
+        if not self._can():return
+        selection=None if a is None else (a["id"],a["revision"])
+        self.app._shared_open_sender_accounts(selection=selection)
+
+    def _test(self,*_):
+        a=self._selected()
+        if self.test.isEnabled() and a:self._edit(a)
+
+    def _remove(self,*_):return
+    def _save_route(self,*_):return
+    def _save_receive(self,*_):return

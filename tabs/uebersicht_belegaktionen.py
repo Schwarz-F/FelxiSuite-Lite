@@ -147,6 +147,13 @@ class UebersichtBelegaktionen:
                         if beim_loeschen_entfernen(d, modus, _storno_pflicht)
                         and not d.get("kasse") and not d.get("tse")
                         and not str(d.get("typ") or "").casefold().startswith(("kasse", "tse", "z-bon", "z-bericht"))}
+        from core.beleg_regeln import hat_rueckzahlungsbeleg, rueckzahlungsstaende
+        rueck = rueckzahlungsstaende(self.app.belege_records)
+        if any(r.get("id") in ids and (r.get("rueckzahlung_fuer_id")
+                or r.get("id") in rueck or hat_rueckzahlungsbeleg(r, self.app.belege_records))
+                for r in self.app.belege_records):
+            return QMessageBox.information(self, "Löschen nicht möglich",
+                "Rückzahlungsbelege und deren Ursprungsrechnungen bleiben als Nachweise erhalten.")
         # Storno-/Abbruch-/Quittungsnachweise niemals stillschweigend
         # kaskadierend entfernen; sie sind eigenstaendige Belege.
         extra = len(ids) - len(recs)
@@ -212,11 +219,14 @@ class UebersichtBelegaktionen:
     def _entwurf_unterdokumente(self, bestellnr):
         """Vorhandene Entwurfs-Unterdokumente eines Auftrags (ohne den
         Auftrag selbst, ohne Stornos/Abbrüche)."""
-        return [r for r in self.app.belege_records
-                if r.get("bestellnr") == bestellnr
-                and r.get("typ") not in ("Bestellung", "Storno",
-                                         "Abbruch")
-                and r.get("status") != "storniert"]
+        from core.entwurfsablage import ist_entwurf
+        from core.beleg_hierarchie import auftragskinder
+        best = [r for r in self.app.belege_records if r.get('typ') == 'Bestellung'
+                and r.get('rechnungsnummer') == bestellnr]
+        if len(best) != 1:
+            return []
+        return [r for r in auftragskinder(best[0], self.app.belege_records) if ist_entwurf(r)
+                and r.get('typ') not in ('Storno', 'Abbruch')]
 
     def _entwurfsdokumente_fragen(self, bestellnr, docs):
         """Fragt, ob vorhandene Entwurfs-Unterdokumente beim Abschluss
@@ -249,12 +259,16 @@ class UebersichtBelegaktionen:
     def bestellung_fertig_for(self, best):
         """Entwurf -> Fertig: ENTWURF-Suffix überall entfernen,
         Dokumente ERSETZEN (nicht stornieren), Rechnung sicherstellen."""
-        if not best.get("entwurf"):
+        from core.entwurfsablage import ist_entwurf, finale_entwurfsnummer
+        if not ist_entwurf(best):
             return QMessageBox.information(
                 self, "Auftrag",
                 "Dieser Auftrag ist bereits fertig.")
         alt_nr = best.get("rechnungsnummer", "")
-        neu_nr = alt_nr.replace("-ENTWURF", "")
+        try:
+            neu_nr = finale_entwurfsnummer(alt_nr, self.app.belege_records, best)
+        except ValueError as exc:
+            return QMessageBox.warning(self, "Auftrag nicht fertiggestellt", str(exc))
         # Vorhandene Entwurfs-Unterdokumente: übernehmen oder neu?
         alte_docs = self._entwurf_unterdokumente(alt_nr)
         uebernehmen = True
@@ -266,6 +280,7 @@ class UebersichtBelegaktionen:
         # Statt mehrfacher Direktmutation und bestellung_log()-Speicherungen
         # ein vorbereiteter Auftrag mit genau einem SQLite-Commit.
         from application.auftrags_finalisierung_service import finalisiere_entwurf
+        from ui.dokument_workflow_mixin import rueckzahlung_abfragen, anzahlungsquittungen_aus_entwurf
         from core.workflow import auto_dokumente
         from core.storage import next_lieferscheinnr, next_gutscheinnr
         batch = BelegBatch(self.app.belege_records)
@@ -278,6 +293,8 @@ class UebersichtBelegaktionen:
                 nummer_erzeugen=self.app._make_belegnr,
                 lieferschein_nummer=next_lieferscheinnr,
                 gutschein_nummer=next_gutscheinnr,
+                rueckzahlung_bestaetigen=lambda rec, stand: rueckzahlung_abfragen(self, self.app, rec, stand),
+                anzahlungsquittungen_anlegen=lambda rec, stand: anzahlungsquittungen_aus_entwurf(self.app, rec, stand),
             )
         except ValueError as exc:
             return QMessageBox.warning(self, "Auftrag nicht fertiggestellt", str(exc))

@@ -38,6 +38,7 @@ _FRAME = re.compile(r'(?:app|main|settings|personal|reports|warenwirtschaft|'
                     r'\.py:[1-9][0-9]{0,6}', re.ASCII)
 _FIELDS = {'report_id', 'schema', 'version', 'os', 'python', 'qt', 'area', 'steps', 'error', 'description'}
 _FIELDS_V2 = _FIELDS | {'architecture', 'python_bits', 'actions', 'error_area'}
+_FIELDS_V4 = _FIELDS_V2 | {"core_fingerprint_v1"}
 _FIELDS_FEATURE = {'schema', 'kind', 'report_id', 'version', 'area', 'description'}
 _ARCHITECTURES = {
     'amd64': 'x86_64', 'x86_64': 'x86_64', 'x64': 'x86_64',
@@ -211,9 +212,9 @@ def validate_report(payload):
     if not isinstance(payload, dict):
         raise ValueError('Ungültige Berichtsfelder')
     schema = payload.get('schema')
-    if type(schema) is not int or schema not in (1, 2, 3):
+    if type(schema) is not int or schema not in (1, 2, 3, 4):
         raise ValueError('Ungültige Berichts-Version')
-    if set(payload) != {1: _FIELDS, 2: _FIELDS_V2, 3: _FIELDS_FEATURE}[schema]:
+    if set(payload) != {1: _FIELDS, 2: _FIELDS_V2, 3: _FIELDS_FEATURE, 4: _FIELDS_V4}[schema]:
         raise ValueError('Ungültige Berichtsfelder')
     ident = payload['report_id']
     if not isinstance(ident, str) or len(ident) != 36:
@@ -234,7 +235,11 @@ def validate_report(payload):
         if payload['kind'] != 'feature':
             raise ValueError('Ungültige Ticketart')
         return {**payload, 'description': description}
-    if schema == 2:
+    if schema == 4:
+        value = payload["core_fingerprint_v1"]
+        if not isinstance(value, str) or (value and not re.fullmatch(r"[0-9a-f]{64}", value, re.ASCII)):
+            raise ValueError("Invalid core fingerprint")
+    if schema in (2, 4):
         architecture = payload['architecture']
         bits = payload['python_bits']
         actions = payload['actions']
@@ -259,9 +264,9 @@ def validate_report(payload):
     error = payload['error']
     if (not isinstance(error, list) or len(error) > 13 or (error and
             (not isinstance(error[0], str) or error[0] not in ERROR_TYPES
-             or any(not _valid_frame(s, functions=schema == 2) for s in error[1:])))):
+             or any(not _valid_frame(s, functions=schema in (2, 4)) for s in error[1:])))):
         raise ValueError('Ungültige Fehlerdiagnose')
-    if schema == 2 and bool(error) != bool(payload['error_area']):
+    if schema in (2, 4) and bool(error) != bool(payload['error_area']):
         raise ValueError('Ungültiger Fehlerbereich')
     return {**payload, 'description': description}
 
@@ -274,7 +279,7 @@ def feature_draft(version, *, area=None):
                             'version': version, 'area': area, 'description': ''})
 
 
-def draft(version, qt):
+def draft(version, qt, *, include_build=False):
     name = platform.system()
     if name not in {'Windows', 'Linux', 'Darwin'}:
         name = 'Unbekannt'
@@ -284,7 +289,7 @@ def draft(version, qt):
         recent = bool(_error) and monotonic() - _error_at < _ERROR_TTL
         error, error_area = (list(_error), _error_area) if recent else ([], '')
     architecture = _ARCHITECTURES.get(platform.machine().lower(), 'Unbekannt')
-    return validate_report({
+    result = {
         'schema': 2, 'report_id': str(uuid4()), 'version': version,
         'architecture': architecture, 'python_bits': struct.calcsize('P') * 8,
         'actions': actions, 'error_area': error_area,
@@ -292,7 +297,11 @@ def draft(version, qt):
         'os': f'{name} {release[0]}' if release else name,
         'area': steps[-1] if steps else 'Anwendung', 'steps': steps, 'error': error,
         'description': '',
-    })
+    }
+    if include_build:
+        from core.build_identity import installed
+        result.update(schema=4, core_fingerprint_v1=installed())
+    return validate_report(result)
 
 
 def ticket_token(session):
@@ -315,7 +324,9 @@ def _report_sections(report):
                    f"Bericht: {report['report_id']}", f"FelxiSuite: {report['version']}",
                    f"Betriebssystem: {report['os']}", f"Python: {report['python']}",
                    f"Qt: {report['qt']}", f"Bereich zum Meldezeitpunkt: {report['area']}"]
-    if report['schema'] == 2:
+    if report['schema'] == 4:
+        environment.append("Kern-Fingerprint v1: " + (report['core_fingerprint_v1'] or "Nicht ermittelbar"))
+    if report['schema'] in (2, 4):
         environment.append(f"Rechnerarchitektur: {report['architecture']} · Python {report['python_bits']}-Bit")
     diagnosis = []
     error = report['error']

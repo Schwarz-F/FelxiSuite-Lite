@@ -75,14 +75,17 @@ def reisevertrag_aus_planung(app, record, parent):
 
     try:
         firma=firmenstand(record)
-        vorschau = reisevertrag.vorschau_aus_planung(gespeicherte_planung())
+        from integrations.reportlab_designer.vendor.issuer import session_issuer
+        issuer = session_issuer(ursprungssitzung)
+        autor = {"issuer": issuer} if issuer else {}
+        vorschau = reisevertrag.vorschau_aus_planung(gespeicherte_planung(), **autor)
         if not _vorschau_bestaetigen(parent, vorschau):
             return
         with storage.transaction():
             planung=gespeicherte_planung()
             from services.aerion_mail import require_reiseantwortkonto
             require_reiseantwortkonto(app,planung)
-            version = reisevertrag.bereitstellen(planung, vorschau=vorschau)
+            version = reisevertrag.bereitstellen(planung, vorschau=vorschau, **autor)
     except (ValueError, RuntimeError, OSError, SQLiteError) as exc:
         QMessageBox.warning(parent, title, str(exc))
         return

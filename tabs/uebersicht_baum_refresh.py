@@ -15,7 +15,7 @@ from core.doktypen import ist_intern, dokumenttypen_lesesnapshot
 from core.vertragstypen import alt_auftragsarten_lesesnapshot
 from core.firmen_snapshot import beleg_unternehmen
 from core.beleg_hierarchie import firmenindex, gleiche_firma
-from core.beleg_regeln import ist_finanzbeleg, anzeigebetrag
+from core.beleg_regeln import ist_finanzbeleg, anzeigebetrag, rueckzahlungsstaende
 from ui.beleg_auswahl_index import BelegAuswahlIndex
 from ui.belegbaum_refresh_guard import baum_gebuendelt as _baum_gebuendelt
 from ui.belegbaum_signatur import baum_signatur
@@ -39,7 +39,7 @@ def _rechnungen_pro_bestellung(records, nummern=None):
     return rechnungen
 
 
-def _bestellstatus(bestellung, rechnungen, index=None):
+def _bestellstatus(bestellung, rechnungen, index=None, rueckzahlungen=None):
     status = bestellung.get("status")
     if status in ("storniert", "abgebrochen"):
         return status
@@ -48,7 +48,8 @@ def _bestellstatus(bestellung, rechnungen, index=None):
     if index is None:
         index = firmenindex()
     rechnungen = [r for r in rechnungen if gleiche_firma(bestellung,r,index)]
-    if rechnungen and all(rec.get("status") == "bezahlt" for rec in rechnungen):
+    if rechnungen and all(rec.get("status") == "bezahlt"
+            and not (rueckzahlungen or {}).get(rec.get("id"), ("", 0))[1] for rec in rechnungen):
         return "bezahlt"
     return "offen"
 
@@ -127,6 +128,15 @@ class UebersichtBaumRefresh:
                 normalisiere_finanzbeleg(record)
                 if vorher != (record.get("status"), record.get("gesamtbetrag")):
                     signatur = None
+            # A child payout changes the *parent* status and balance as well.
+            # Only a changed projection forces a complete rebuild; unrelated
+            # updates keep the existing fast incremental path.
+            vorher_rueck = getattr(self, "_rueckzahlung_anzeige", {})
+            self._rueckzahlung_anzeige = rueckzahlungsstaende(self.app.belege_records)
+            if vorher_rueck != self._rueckzahlung_anzeige:
+                result = self._refresh_mit_snapshot()
+                self._beleg_refresh_ausstehend = False
+                return result
             # Fuer Zeilen- und Struktur-Deltas denselben teuren Snapshot
             # verwenden. Im Vollaufbau wird nach ggf. abgeleitetem
             # Auftragsstatus erneut signiert, da dieser sich aendern kann.
@@ -151,9 +161,20 @@ class UebersichtBaumRefresh:
 
 
     @staticmethod
-    def _saldo_der_belege(records):
+    def _saldo_der_belege(records, rueckzahlungen=None):
+        records = tuple(records)
+        if rueckzahlungen is None:
+            rueckzahlungen = rueckzahlungsstaende(records)
+        ids = {r.get("id") for r in records}
         offen = 0.0
         for rec in records:
+            stand = rueckzahlungen.get(rec.get("id"))
+            if stand is not None:
+                # The child carries the obligation when visible. If filtered
+                # out (e.g. debtor-only), the parent still shows its balance.
+                if stand[0] != "rueckzahlung_pruefen" and (not stand[2] or stand[2] not in ids):
+                    offen -= float(stand[1])
+                continue
             if (rec["status"] not in ("bezahlt", "storniert", "entwurf",
                                        "abgebrochen", "ausgestellt")
                     and rec.get("typ") not in ("Storno", "Bestellung", "Abbruch")
@@ -216,7 +237,7 @@ class UebersichtBaumRefresh:
                 if (best.get("typ") != "Bestellung" or nummer not in bestellnummern
                         or rid not in self._knoten_nach_id):
                     continue
-                status = _bestellstatus(best, rechnungen.get(nummer, ()), index)
+                status = _bestellstatus(best, rechnungen.get(nummer, ()), index, getattr(self, "_rueckzahlung_anzeige", {}))
                 if status != best.get("status"):
                     best["status"] = status
                     belege[rid] = best
@@ -268,7 +289,7 @@ class UebersichtBaumRefresh:
         # nicht mehr; bei In-place-Commits bleiben die Positionen gültig.
         if not index_aktuell:
             self._beleg_auswahl_index = BelegAuswahlIndex(records)
-        self.lbl_offen.setText(f"Saldo: {self._saldo_der_belege(neue_saldo_belege):.2f} EUR")
+        self.lbl_offen.setText(f"Saldo: {self._saldo_der_belege(neue_saldo_belege, getattr(self, '_rueckzahlung_anzeige', {})):.2f} EUR")
         self._update_buttons()
         self._letzte_aktivierungs_signatur = aktuelle_signatur
         return True
@@ -348,7 +369,7 @@ class UebersichtBaumRefresh:
         self._saldo_belege = neue_saldo_belege
         self._beleg_auswahl_index = BelegAuswahlIndex(records)
         self.lbl_offen.setText(
-            f"Saldo: {self._saldo_der_belege(neue_saldo_belege):.2f} EUR")
+            f"Saldo: {self._saldo_der_belege(neue_saldo_belege, getattr(self, '_rueckzahlung_anzeige', {})):.2f} EUR")
         self._firmenfilter_aktualisieren(refresh_on_reset=False)
         self._update_buttons()
         self._letzte_aktivierungs_signatur = signatur
@@ -443,7 +464,7 @@ class UebersichtBaumRefresh:
             # Aufbewahren für die reine Betragsaktualisierung ohne Neuaufbau.
             # Das sind dieselben sichtbaren Objekte wie beim Vollrefresh.
             self._saldo_belege = tuple(visible)
-            offen = self._saldo_der_belege(visible)
+            offen = self._saldo_der_belege(visible, getattr(self, "_rueckzahlung_anzeige", {}))
 
             # Bestellstatus = Zustand der Unterdokumente. Vorher wurde für
             # JEDE Bestellung der komplette Belegbestand durchsucht (O(n²)).
@@ -454,7 +475,7 @@ class UebersichtBaumRefresh:
                 rechnungen = _rechnungen_pro_bestellung(app.belege_records)
                 index = firmenindex()
                 for best in bestellungen:
-                    best["status"] = _bestellstatus(best, rechnungen.get(best.get("rechnungsnummer"), ()), index)
+                    best["status"] = _bestellstatus(best, rechnungen.get(best.get("rechnungsnummer"), ()), index, getattr(self, "_rueckzahlung_anzeige", {}))
 
             # Hierarchieberechnung und Qt-Darstellung sind getrennt. Dadurch
             # lassen sich Belegbeziehungen künftig auch in einem

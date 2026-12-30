@@ -15,6 +15,8 @@ except ImportError:
     SimpleDocTemplate = None
 
 from pdfs.a4 import DESIGN, FONT_MAP
+from integrations.reportlab_designer.vendor.issuer import dokument_issuer
+from html import escape
 
 
 def _basis(path, company):
@@ -90,7 +92,7 @@ def build_lieferschein_pdf(path, company, recipient, meta, items,
         meta_lines.append(f"Tracking: {lief['tracking_nr']}")
     if lief.get("versanddatum"):
         meta_lines.append(f"Versanddatum: {lief['versanddatum']}")
-    _empfaenger_meta(el, normal, recipient, meta_lines)
+    _empfaenger_meta(el, normal, recipient, meta_lines + ["Issuer: " + escape(dokument_issuer(meta))])
     data = [["Pos", "Artikel", "Artikelnr", "Menge"]]
     for i, it in enumerate(items, 1):
         if it.get("preis", 0) < 0:          # Rabatte gehören nicht hierher
@@ -147,6 +149,7 @@ def build_gutschein_pdf(path, company, recipient, meta, items,
         [Paragraph(f"Ausgestellt am {meta['datum']}"
                    + (f" für {recipient['name']}"
                       if recipient.get("name") else ""), mitte)],
+        [Paragraph("Issuer: " + escape(dokument_issuer(meta)), mitte)],
         [Paragraph("Einlösbar bei "
                    f"{company.get('name', '')}. Keine Barauszahlung. "
                    "Gültig 3 Jahre ab Ausstellungsdatum "
@@ -184,7 +187,7 @@ def build_quittung_pdf(path, company, recipient, meta, items,
                   f"Datum: {meta['datum']}"]
     if meta.get("bestellnr"):
         meta_lines.append(f"Bestellung: {meta['bestellnr']}")
-    _empfaenger_meta(el, normal, recipient, meta_lines)
+    _empfaenger_meta(el, normal, recipient, meta_lines + ["Issuer: " + escape(dokument_issuer(meta))])
     if spendenquittung:
         el.append(Paragraph(
             "Bestätigung über Geldzuwendungen/Sachzuwendungen im Sinne des "
@@ -247,7 +250,7 @@ def build_bestellung_pdf(path, company, recipient, meta, dokumente,
     el.append(Spacer(1, 4 * mm))
     meta_lines = [f"Bestell-Nr.: {meta['nummer']}",
                   f"Datum: {meta['datum']}"]
-    _empfaenger_meta(el, normal, recipient, meta_lines)
+    _empfaenger_meta(el, normal, recipient, meta_lines + ["Issuer: " + escape(dokument_issuer(meta))])
     if items:
         data = [["Pos", "Artikel", "Menge", "Einzelpreis", "Gesamt"]]
         for i, it in enumerate(items, 1):
@@ -303,7 +306,7 @@ def build_abbruch_pdf(path, company, recipient, meta, verlauf, grund,
     _empfaenger_meta(el, normal, recipient,
                      [f"Bestellung: {meta.get('bestellnr', '')}",
                       f"Abbruch am: {meta['datum']}",
-                      f"Grund: {grund or '-'}"])
+                      f"Grund: {grund or '-'}", "Issuer: " + escape(dokument_issuer(meta))])
     nr = meta.get("bestellnr", "")
     docs = [r for r in (alle_belege or [])
             if r.get("bestellnr") == nr
@@ -374,6 +377,7 @@ def build_brief_pdf(path, company, recipient, meta, items, titel,
         el.append(Paragraph('<br/>'.join(xml_escape(x) for x in adresszeilen(recipient)), normal))
         el.append(Spacer(1, 7*mm))
     el.append(Paragraph(xml_escape(str(meta.get('betreff') or titel or 'Brief')), title))
+    el.append(Paragraph("Issuer: " + xml_escape(dokument_issuer(meta)), normal))
     meta_lines = [f"Nummer: {meta.get('nummer','')}", f"Datum: {meta.get('datum','')}"]
     if meta.get('bestellnr'):
         meta_lines.append(f"Auftrag: {meta['bestellnr']}")
@@ -516,7 +520,7 @@ def build_angebot_pdf(path, company, recipient, meta, items,
                   f"Datum: {meta['datum']}"]
     if meta.get("bestellnr"):
         meta_lines.append(f"Zu Bestellung: {meta['bestellnr']}")
-    _empfaenger_meta(el, normal, recipient, meta_lines)
+    _empfaenger_meta(el, normal, recipient, meta_lines + ["Issuer: " + escape(dokument_issuer(meta))])
     if meta.get("intro_text"):
         el.append(Paragraph("Sehr geehrte Damen und Herren,<br/>"
                             + meta["intro_text"], normal))
@@ -548,7 +552,7 @@ def build_auftrag_pdf(path, company, recipient, meta, items,
                   f"Datum: {meta['datum']}"]
     if meta.get("bestellnr"):
         meta_lines.append(f"Bestellung: {meta['bestellnr']}")
-    _empfaenger_meta(el, normal, recipient, meta_lines)
+    _empfaenger_meta(el, normal, recipient, meta_lines + ["Issuer: " + escape(dokument_issuer(meta))])
     if meta.get("intro_text"):
         el.append(Paragraph("Sehr geehrte Damen und Herren,<br/>"
                             + meta["intro_text"], normal))
@@ -576,7 +580,7 @@ def build_abonnement_pdf(path, company, recipient, meta, items,
                   f"Datum: {meta['datum']}"]
     if meta.get("bestellnr"):
         meta_lines.append(f"Auftrag: {meta['bestellnr']}")
-    _empfaenger_meta(el, normal, recipient, meta_lines)
+    _empfaenger_meta(el, normal, recipient, meta_lines + ["Issuer: " + escape(dokument_issuer(meta))])
 
     # ---- Laufzeit-Kasten (Intervall / Laufzeit / Abrechnungstag)
     abo = meta.get("abo") or {}

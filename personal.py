@@ -127,9 +127,16 @@ class _KlickKarte(QFrame):
 
 
 class PersonalTab(MitarbeiterPortalMixin, QWidget):
-    def __init__(self, app, initial_refresh=True):
+    def __init__(self, app, initial_refresh=True, *, server_master=False):
         super().__init__()
         self.app = app
+        self._server_master=bool(server_master)
+        if getattr(self,"_server_master",False):
+            from ui.server_personal_master_binding import PersonalMasterBinding
+            self._personal_binding=PersonalMasterBinding(self)
+            self._management_modus=True;self._lazy_personal_seiten={};self._initial_refresh_pending=False
+            layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);self.sub=QTabWidget();self.sub.setObjectName("segmented");layout.addWidget(self.sub,1)
+            self._build_mitarbeiter();return
         # Beim Hauptfensterstart existiert der Tab bereits, wird aber noch
         # nicht angezeigt. Seine Daten erst bei der ersten Aktivierung laden.
         self._initial_refresh_pending = not initial_refresh
@@ -432,8 +439,10 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
                 ("Mitarbeiter löschen", self._delete_ma,
                  lambda: bool(self.ma_tree.selectedItems())),
             ])
-        self.ma_spalten_oeffnen = installiere_spaltenwahl(
-            self.ma_tree, "personal.mitarbeiter")
+        if not getattr(self,"_server_master",False):self.ma_spalten_oeffnen = installiere_spaltenwahl(self.ma_tree, "personal.mitarbeiter")
+        else:
+            for column in (3,4,5,6,8,9):self.ma_tree.setColumnHidden(column,True)
+            self.b_del.setEnabled(False);self.b_ma_deak.setEnabled(False)
         # Wie in Kunden und WWS: Liste links, Details rechts; bei kleiner
         # Breite automatisch untereinander. Die alten Mitarbeiteraktionen
         # und die vollständig editierbare Dialogmaske bleiben erhalten.
@@ -481,12 +490,14 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         # ---- Software-Konten: Zuordnung im Mitarbeiter-Dialog und
         # über die Ribbon-Aktion 'Konto zuweisen' (KontoDialog) --
         # die frühere Inline-Sektion hier ist entfallen.
+        self._server_ma_page=w
         self.sub.addTab(w, "Mitarbeiter")
 
     def eventFilter(self, obj, event):
         from PySide6.QtCore import QEvent
         from shiboken6 import isValid
         tree = getattr(self, 'ma_tree', None)
+        if getattr(self,"_server_master",False) and tree is not None and isValid(tree) and obj is tree.viewport() and getattr(self,"ma_edit_mode",None) and self.ma_edit_mode.is_dirty() and event.type()==QEvent.MouseButtonPress:return True
         if (tree is not None and isValid(tree) and obj is tree.viewport()
                 and event.type() == QEvent.MouseButtonPress
                 and tree.itemAt(event.position().toPoint()) is None):
@@ -497,6 +508,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         return super().eventFilter(obj, event)
 
     def _ma_detail_aktualisieren(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.select()
         """Echtes Personalformular eingebettet, initial nur lesbar.
 
         Beide Bedienwege verwenden MitarbeiterFormDialog, sodass keine
@@ -550,6 +562,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self.ma_edit_mode.reset()
 
     def _ma_inline_speichern(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.save_inline()
         """Inline-Bearbeitung nutzt denselben konfliktgesicherten Service
         wie der bestehende Mitarbeiterdialog.
         """
@@ -1154,6 +1167,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         return True
 
     def erlaubte_unterseite(self, titel):
+        if getattr(self,"_server_master",False):return titel=="Mitarbeiter" and self._personal_binding.active()
         if self.app is None:  # Nur UI-Isolationstests ohne authentifizierte App
             return True
         if titel in ('Mein Portal', 'Mitarbeiterportal'):
@@ -1165,6 +1179,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         return titel in ('Zeiterfassung', 'Urlaub & Krankheit', 'Dienstplan', 'Abteilungen')
 
     def ansicht_wechseln(self, management=False, *, refresh=True):
+        if getattr(self,"_server_master",False):return False
         self._management_modus = bool(management and self._management_ist_erlaubt())
         self.b_ansicht_management.setVisible(self._management_ist_erlaubt())
         self.b_ansicht_portal.setChecked(not self._management_modus)
@@ -1362,6 +1377,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
 
     # ============================================================= Übersicht
     def refresh_sichtbar(self, titel=None):
+        if getattr(self,"_server_master",False):return self._personal_binding.reload() if titel in (None,"Mitarbeiter") else False
         """Nur die sichtbare Personal-Unterseite aktualisieren.
 
         Der direkte Aufruf von refresh() bleibt als Vollaktualisierung fuer
@@ -1428,6 +1444,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         return True
 
     def refresh(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.reload()
         # Explizite Vollaktualisierung bleibt vollstaendig: auch noch nicht
         # geoeffnete Seiten werden dabei wie bisher vorbereitet.
         self._alle_seiten_sicherstellen()
@@ -1722,6 +1739,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
                 self.ma_filter_abt.setCurrentText(cur)
 
     def refresh_mitarbeiter(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.render()
         q = self.ma_search.text().strip().lower()
         status = self.ma_filter_status.currentText()
         abt = self.ma_filter_abt.currentText()
@@ -1788,6 +1806,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
 
     # ================================================= Software-Konten
     def _konto_zuweisen(self):
+        if getattr(self,"_server_master",False):return False
         """Software-Konto zuweisen/lösen im minimalen Dialog
         (Mitarbeiter + Login; Ribbon-Aktion 'Konto zuweisen').
         Die Zuordnung wird beidseitig gespiegelt; '— kein Konto —'
@@ -1975,6 +1994,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             _daten.foto_speichern(persnr, dlg._foto_temp)
 
     def _ma_laden(self, persnr):
+        if getattr(self,"_server_master",False):return next((r for r in self._personal_binding.rows if r["id"]==persnr and self._personal_binding.active()),None)
         return next((x for x in load_mitarbeiter()
                      if x.get("persnr") == persnr), None)
 
@@ -1992,6 +2012,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
                      {"persnr": persnr})
 
     def _ma_neu(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.create()
         """Neuen Mitarbeiter atomar anlegen, ohne die Mitarbeiterliste zu ersetzen."""
         dlg = MitarbeiterFormDialog(self, None)
         aktiv = self._aktives_unternehmen()
@@ -2012,6 +2033,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self.refresh()
 
     def _ma_bearbeiten(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.open_detail()
         """Mitarbeiter nach Bearbeitung konfliktgesichert aktualisieren."""
         persnr = self._ausgewaehlte_persnr()
         if not persnr:
@@ -2047,6 +2069,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
             and original.get("persnr") != m.get("persnr")
 
     def _save_ma(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.save_inline()
         """Kompat: Ribbon 'Speichern' = Bearbeiten-Dialog der Auswahl."""
         if not self.ma_tree.selectedItems():
             return QMessageBox.information(
@@ -2054,6 +2077,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self._ma_bearbeiten()
 
     def _delete_ma(self):
+        if getattr(self,"_server_master",False):return False
         sel = self.ma_tree.selectedItems()
         if not sel:
             return
@@ -2091,6 +2115,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self._delete_ma()
 
     def _toggle_aktiv(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.toggle()
         sel = self.ma_tree.selectedItems()
         if not sel:
             return
@@ -2111,6 +2136,7 @@ class PersonalTab(MitarbeiterPortalMixin, QWidget):
         self.refresh()
 
     def _detail_dialog(self):
+        if getattr(self,"_server_master",False):return self._personal_binding.open_detail()
         sel = self.ma_tree.selectedItems()
         if not sel:
             return

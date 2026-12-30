@@ -86,6 +86,9 @@ class BestandsMassenaktionen:
         return tuple(dict.fromkeys(filter(None, map(auswahlschluessel, self.t_bestand.selectedItems()))))
 
     def _bestand_bulk_darf(self, feld):
+        if getattr(self,"_server_inventory_source",None) is not None:
+            from wws.server_inventory_bulk_binding import permitted
+            return permitted(self,feld)
         erlaubnis = getattr(self.app, "_aktion_erlaubt", None)
         if callable(erlaubnis):
             return bool(erlaubnis(RECHTE[feld]))
@@ -103,6 +106,9 @@ class BestandsMassenaktionen:
         )
 
     def _bestand_bulk_ausfuehren(self, feld):
+        if getattr(self,"_server_inventory_source",None) is not None:
+            from wws.server_inventory_bulk_binding import execute
+            return execute(self,feld)
         from warenwirtschaft import load_artikel, save_artikel
         schluessel = self._bestandschluessel()
         if not schluessel or not self._bestand_bulk_darf(feld):

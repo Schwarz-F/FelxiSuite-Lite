@@ -16,7 +16,7 @@ DEFAULT_MAIL_TEMPLATES = {
         "betreff": "Rechnung {nummer} – {firma}",
         "text": ("{anrede}\n\n"
                  "anbei erhalten Sie die Rechnung {nummer} vom {datum} über {betrag} EUR. "
-                 "Bitte begleichen Sie den Betrag bis zum {faellig}.{zahlungshinweis}\n\n"
+                 "{zahlungsaufforderung}{zahlungshinweis}\n\n"
                  "Vielen Dank für Ihren Auftrag. Bei Fragen stehen wir Ihnen gerne zur "
                  "Verfügung.\n\nMit freundlichen Grüßen\n{firma}")},
     "Reiseplanung": {
@@ -101,6 +101,17 @@ DEFAULT_MAIL_TEMPLATES = {
 }
 
 
+# Upgrade a byte-identical old stock mail on read, not individually authored
+# templates. Previously the stock invoice always demanded the gross amount.
+ALT_RECHNUNGS_MAILTEXT = DEFAULT_MAIL_TEMPLATES["Rechnung"]["text"].replace(
+    "{zahlungsaufforderung}", "Bitte begleichen Sie den Betrag bis zum {faellig}.")
+
+
+def rechnung_mailtext_normalisieren(typ, text):
+    return DEFAULT_MAIL_TEMPLATES["Rechnung"]["text"] if (
+        typ == "Rechnung" and text == ALT_RECHNUNGS_MAILTEXT) else text
+
+
 def load_mail_overrides():
     t = {}
     saved = _S.load_document(_S.MAIL_PATH, {})
@@ -109,7 +120,7 @@ def load_mail_overrides():
             # Ein aus alten Versionen wortgleich gespeichertes Rechnungs-
             # Template ist keine echte Reiseplanungs-Vorlage. Nur diesen
             # eindeutigen Altfall reparieren; frei verfasste Texte bewahren.
-            if k == "Reiseplanung" and v.get("text") == DEFAULT_MAIL_TEMPLATES["Rechnung"]["text"]:
+            if k == "Reiseplanung" and v.get("text") in (DEFAULT_MAIL_TEMPLATES["Rechnung"]["text"], ALT_RECHNUNGS_MAILTEXT):
                 continue
             # Auch frei konfigurierte Typen und Auftragsarten erhalten
             # eine persistente Vorlage. Frühere Versionen warfen die
@@ -339,6 +350,32 @@ def email_felder(rec, mahn_stufe=None):
     methoden = zahlung.get("methoden") or []
     firma = rec.get("firma_snapshot") if not methoden or "Überweisung" in methoden else None
     prim = primary_konto(zahlung, firma)
+    zahlungsaufforderung = ""
+    if rec.get("typ") == "Rechnung" and not mahn_stufe:
+        from decimal import Decimal, InvalidOperation
+        from core.beleg_regeln import ist_eingang
+        if ist_eingang(rec):
+            zahlungsaufforderung = "Dieses Dokument enthält keine Zahlungsaufforderung an Sie."
+            prim = None
+        else:
+            try:
+                offen = (Decimal(str(rec["gesamtbetrag"])) -
+                         Decimal(str(rec.get("bezahlter_betrag", 0) or 0))).quantize(Decimal("0.01"))
+                if not offen.is_finite():
+                    raise InvalidOperation
+                if offen > 0:
+                    zahlungsaufforderung = (f"Bitte begleichen Sie den offenen Betrag von {offen:.2f} EUR "
+                                            f"bis zum {rec.get('faellig') or 'angegebenen Zahlungstermin'}.")
+                elif offen < 0:
+                    zahlungsaufforderung = (f"Die Rechnung weist ein Guthaben von {-offen:.2f} EUR aus. "
+                                            "Es ist keine weitere Zahlung erforderlich.")
+                    prim = None
+                else:
+                    zahlungsaufforderung = "Die Rechnung ist ausgeglichen. Es ist keine weitere Zahlung erforderlich."
+                    prim = None
+            except (KeyError, InvalidOperation, ValueError, TypeError):
+                zahlungsaufforderung = "Bitte beachten Sie die Angaben auf der Rechnung."
+                prim = None
     if prim and prim.get("iban"):
         zahl_hint = (f"\n\nBankverbindung: {prim.get('bezeichnung', 'Konto')} – "
                      f"IBAN {prim['iban']}"
@@ -356,6 +393,7 @@ def email_felder(rec, mahn_stufe=None):
         "offen": f"{rec.get('gesamtbetrag', 0.0) - rec.get('bezahlter_betrag', 0.0):.2f}",
         "firma": rec.get("firma_snapshot", {}).get("name", ""),
         "zahlungshinweis": zahl_hint,
+        "zahlungsaufforderung": zahlungsaufforderung,
         "stufe": str(mahn_stufe or ""),
         "storno_fuer": rec.get("storno_fuer", ""),
         "bestellbezug": (f" zur Bestellung {rec.get('bestellnr')}"
@@ -378,7 +416,7 @@ def email_preset_for_record(rec, mahn_stufe=None):
         ctx["mahnforderung"] = f"von {ctx['offen']} EUR"
     try:
         subject = tpl.get("betreff", "").format_map(ctx)
-        body = tpl.get("text", "").format_map(ctx)
+        body = rechnung_mailtext_normalisieren(typ, tpl.get("text", "")).format_map(ctx)
     except Exception:
         subject = f"{typ} {ctx['nummer']} – {ctx['firma']}"
         body = (f"{ctx['anrede']}\n\nanbei erhalten Sie {typ} {ctx['nummer']}.\n\n"

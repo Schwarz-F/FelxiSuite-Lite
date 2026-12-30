@@ -5,10 +5,10 @@ import json
 from uuid import uuid4
 from PySide6.QtCore import Qt,QObject,Signal
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QTableWidget,QTableWidgetItem,
-    QHeaderView,QComboBox,QLineEdit,QSpinBox,QDialog,QDialogButtonBox,QFormLayout,QInputDialog,QMessageBox,QFileDialog)
+    QHeaderView,QComboBox,QLineEdit,QSpinBox,QDialog,QDialogButtonBox,QFormLayout,QInputDialog,QMessageBox,QFileDialog,QTabWidget)
 from services.server_document_design import DesignRegistry,allowed
 from services.server_client import ServerError
-from server.portable_design import starter,validate_design,design_hash,TYPE_CODES,STORY_TYPES,DECORATION_TYPES
+from server.portable_design import starter,validate_design,design_hash,TYPE_CODES,type_codes,CONTRACT_TYPE_CODES,TRAVEL_TYPE_CODES,CREDITOR_TYPE_CODES,STORY_TYPES,DECORATION_TYPES
 from integrations.reportlab_designer.native.session import NativeSession
 from integrations.reportlab_designer.native.model import NativeModel
 from integrations.reportlab_designer.vendor import sortware_bindings
@@ -27,6 +27,24 @@ class ServerDesignSession(NativeSession):
         preview=sortware_bindings.beispieldaten()
         groups=sortware_bindings.feldkatalog()
         if self.mode=="output":groups=[g for g in groups if g["key"] in ("firma","kunde")]
+        elif self.spec.get("_sortware_creditor_invoice_template")==1:
+            from server.creditor_design import OUTGOING_MARKER
+            for group in groups:
+                group["fields"]=[f for f in group["fields"] if (f["key"]=="beleg.zahlungsreferenz" or not OUTGOING_MARKER.search(f["key"])) and f["key"] not in ("beleg.nummer","beleg.nummer_label","beleg.bestellnr","kunde.kundennr")]
+                if group["key"]=="kunde":group["label"]="Lieferant / Empfänger"
+                if group["key"]=="beleg":
+                    group["fields"].append({"key":"beleg.original_faellig","label":"Fällig am (Original)"})
+                    for f in group["fields"]:
+                        if f["key"]=="beleg.bearbeiter":f["label"]="Erfasst von"
+            preview["beleg"].update(titel="Eingangsrechnung",originalbelegnummer="FIKTIV-001",originalbelegdatum="01.01.2027",eingangsdatum="02.01.2027",original_faellig="10.01.2027",kostenkategorie="Fiktive Ausstattung",zahlungsreferenz="Fiktive Referenz",bearbeiter="Fiktive Erfassung",intro_text="Eingangsdatum: 02.01.2027",bemerkung="Nur fiktive Beispieldaten")
+        elif "contract_draft_preview" in self.registry_client.client.features and "custom.vertrag." in json.dumps(self.spec,ensure_ascii=False):
+            from integrations.reportlab_designer.vendor import vertrags_demo
+            groups += [vertrags_demo.katalog(mit_titel=True),vertrags_demo.angaben_katalog()]
+            values=vertrags_demo.beispielwerte();values["titel"]="Fiktiver Vertragstitel"
+            preview.setdefault("custom",{}).update(vertrags_demo.kontext(values))
+            preview["custom"]["vertrag.nummer"]=""
+            preview["custom"]["vertrag.briefempfaenger"]="Fiktiver Empfaenger"
+
         return {"groups":groups,"preview":preview,"vertrag":None,"hint":"Fiktive Beispieldaten – zentrale Vorlage"}
 
     def registry(self):
@@ -37,7 +55,19 @@ class ServerDesignSession(NativeSession):
         return data
 
     def preview_spec(self,spec):
-        return super().preview_spec(validate_design(spec,self.mode))
+        clean=validate_design(spec,self.mode)
+        if clean.get("_sortware_creditor_invoice_template")==1:
+            from server.creditor_design import MARKER,validate_creditor_design
+            clean=validate_creditor_design(clean);clean.pop(MARKER)
+            return sortware_bindings.bind_spec(clean,self.field_context()["preview"])
+        if clean.get("_sortware_reiseplanung_template")==1:
+            from server.travel_design import render_spec
+            sample={"reise.ziel":"Fiktive Reise","reise.beginn":"2027-04-16","reise.ende":"2027-04-18","reise.reisende":"2","hotel1.name":"Fiktives Hotel","hotel1.preis_wert":"258 EUR","hotel1.preis_typ":"Gesamtpreis","hotel1.waehrung":"EUR","leistung1.art":"Bahn","leistung1.titel":"Fiktive Anreise"}
+            record={"typ":"Reiseplanung","formular_werte":sample}
+            context=sortware_bindings.beispieldaten()
+            context["beleg"].update(bearbeiter="Fiktiver Issuer",_word_record=record)
+            return sortware_bindings.bind_spec(render_spec(clean,record,set()),context)
+        return super().preview_spec(clean)
 
     def save(self,spec):
         if not self.active():raise ServerError("Unternehmenskontext nicht mehr aktiv.",403)
@@ -62,7 +92,7 @@ class ServerDocumentDesignProvider(QObject):
     def __init__(self,owner):
         super().__init__();self.owner=owner;self.parent=None
         self.registry=None;self.items=[];self.bindings=[];self.editor=None
-        self.pending_assignment=None;self._serial=0;self._request=0
+        self.pending_assignment=None;self._serial=0;self._request=0;self._travel_type_dialog=None
 
     def _active(self):
         r=self.registry
@@ -77,6 +107,8 @@ class ServerDocumentDesignProvider(QObject):
 
     def clear_scope(self):
         self._serial+=1;self._request+=1;self.registry=None;self.items=[];self.bindings=[];self.pending_assignment=None
+        from ui.server_travel_provider_binding import clear as clear_travel_type
+        travel_dialog=self._travel_type_dialog;self._travel_type_dialog=None;clear_travel_type(travel_dialog)
         editor=self.editor;self.editor=None
         if editor is not None:
             editor.force_close_central();editor.deleteLater()
@@ -116,8 +148,9 @@ class ServerDocumentDesignProvider(QObject):
     def activate(self,ident):
         if not self.can_write() or not self.selected(ident):return
         registry=self.registry
-        label,ok=QInputDialog.getItem(self.parent,"Vorlage aktivieren","Dokumenttyp",list(TYPE_CODES.values()),0,False)
-        if ok and self.registry is registry and self.can_write():self.assign(next(k for k,v in TYPE_CODES.items() if v==label),ident)
+        codes=type_codes("contract_draft_preview" in registry.client.features,"travel_draft_preview" in registry.client.features,"creditor_invoice_draft_preview" in registry.client.features)
+        label,ok=QInputDialog.getItem(self.parent,"Vorlage aktivieren","Dokumenttyp",list(codes.values()),0,False)
+        if ok and self.registry is registry and self.can_write():self.assign(next(k for k,v in codes.items() if v==label),ident)
 
     def new(self,kind="template"):
         if not self.can_write():return
@@ -127,9 +160,10 @@ class ServerDocumentDesignProvider(QObject):
         if not ok or not name.strip():return
         code="confirmation"
         if key=="template":
-            title,ok=QInputDialog.getItem(self.parent,"Dokumenttyp","Vorlagenbasis",list(TYPE_CODES.values()),0,False)
+            codes=type_codes("contract_draft_preview" in registry.client.features,"travel_draft_preview" in registry.client.features,"creditor_invoice_draft_preview" in registry.client.features)
+            title,ok=QInputDialog.getItem(self.parent,"Dokumenttyp","Vorlagenbasis",list(codes.values()),0,False)
             if not ok:return
-            code=next(k for k,v in TYPE_CODES.items() if v==title)
+            code=next(k for k,v in codes.items() if v==title)
         if self.registry is not registry or not self.can_write():return
         try:
             self._open({"id":str(uuid4()),"revision":0,"kind":key,"spec":starter(key,name.strip(),code)})
@@ -178,13 +212,30 @@ class ServerDocumentDesignProvider(QObject):
         window.destroyed.connect(lambda *_:setattr(self,"editor",None) if self.editor is window else None)
         window.show()
 
-    def assign(self,code,template_id=None):
+    def assign(self,code,template_id=None,*,_lists=None):
         if not self.can_write() or code not in TYPE_CODES:return
         r=self.registry;serial=self._serial
+        from services.server_travel_provider_lists import TravelProviderLists,allowed as lists_allowed
+        if code=='travel_planning' and _lists is None and lists_allowed(r.client,r.session,write=True):
+            source=TravelProviderLists(r.client,r.session)
+            def loaded(data):
+                if self.registry is r and serial==self._serial and self.can_write():self.assign(code,template_id,_lists=(source,data))
+            self.owner._submit(source.read,loaded)
+            return
         binding=next((b for b in self.bindings if b["code"]==code),None)
         if binding is None:return
         old=binding["data"] or {};dlg=QDialog(self.parent);dlg.setWindowTitle("Zentrale Dokumenttypzuordnung")
-        form=QFormLayout(dlg);template=QComboBox();output=QComboBox()
+        tabs=None
+        if _lists is not None:
+            if code!='travel_planning' or self._travel_type_dialog is not None:return
+            dlg.setWindowTitle('Dokumenttyp – Reiseplanung')
+            from ui.literal_tabs import LiteralTabWidget
+            from ui.sizing import fit_to_screen
+            outer=QVBoxLayout(dlg);tabs=LiteralTabWidget(dlg);outer.addWidget(tabs)
+            general=QWidget();form=QFormLayout(general);tabs.addTab(general,'Allgemein')
+            fit_to_screen(dlg,720,520,min_w=500,min_h=410)
+        else:form=QFormLayout(dlg)
+        template=QComboBox();output=QComboBox()
         for d in self.items:
             combo=template if d["kind"]=="template" else output
             combo.addItem(f'{d["name"]} · Revision {d["revision"]}',(d["id"],d["revision"]))
@@ -201,14 +252,31 @@ class ServerDocumentDesignProvider(QObject):
             forced=next((x for x in self.items if x["id"]==template_id and x["kind"]=="template"),None)
             if forced is None:return
             template.setCurrentIndex(template.findData((forced["id"],forced["revision"])))
-        if not template.count() or not output.count():self.owner.status.setText("Je eine Vorlage und ein Briefkopf werden benötigt.");return
-        prefix=QLineEdit(old.get("prefix",{"confirmation":"AB","delivery":"LS","service":"LN","invoice":"RE"}[code]))
+        have_templates=bool(template.count() and output.count())
+        if not have_templates and tabs is None:self.owner.status.setText("Je eine Vorlage und ein Briefkopf werden benötigt.");return
+        prefix=QLineEdit(old.get("prefix",{"confirmation":"AB","delivery":"LS","service":"LN","invoice":"RE","contract_service":"DRAFTCS","contract_custom":"DRAFTCC","travel_planning":"DRAFTTR","creditor_invoice":"DRAFTCR"}[code]))
         width=QSpinBox();width.setRange(3,8);width.setValue(old.get("width",5))
         period=QComboBox();period.addItem("Jahr","year");period.addItem("Monat","month");period.setCurrentIndex(1 if old.get("period")=="month" else 0)
         prefix.setToolTip("Reservierte Nummernkonfiguration; keine verbindliche Belegnummer im Pilot.")
-        for label,field in (("Dokumentvorlage",template),("Briefkopf",output),("Nummernpräfix",prefix),("Stellen",width),("Zeitraum",period)):form.addRow(label,field)
-        buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject);form.addRow(buttons)
-        if dlg.exec()!=QDialog.Accepted or self.registry is not r or serial!=self._serial or not self.can_write():return
+        for label,field in (("Dokumentvorlage",template),("Briefkopf",output)):form.addRow(label,field)
+        if code not in CONTRACT_TYPE_CODES and code not in TRAVEL_TYPE_CODES and code not in CREDITOR_TYPE_CODES:
+            for label,field in (("Nummernpräfix",prefix),("Stellen",width),("Zeitraum",period)):form.addRow(label,field)
+        else:
+            for field in (prefix,width,period):field.setParent(dlg);field.hide()
+        buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject)
+        if tabs is not None:
+            from ui.server_travel_provider_binding import install
+            self._travel_type_dialog=dlg
+            install(self,dlg,tabs,form,*_lists,buttons.button(QDialogButtonBox.Save),have_templates)
+            if not have_templates:form.addRow(QLabel('Für die Vorlagenzuordnung werden eine Vorlage und ein Briefkopf benötigt.'))
+        form.addRow(buttons)
+        try:accepted=dlg.exec()==QDialog.Accepted
+        finally:
+            if self._travel_type_dialog is dlg:self._travel_type_dialog=None
+            if tabs is not None:
+                from ui.server_travel_provider_binding import clear as clear_travel_type
+                clear_travel_type(dlg);dlg.deleteLater()
+        if not accepted or not have_templates or self.registry is not r or serial!=self._serial or not self.can_write():return
         tid,tr=template.currentData();oid,orev=output.currentData()
         data={"template_id":tid,"template_revision":tr,"output_id":oid,"output_revision":orev,"prefix":prefix.text().strip().upper(),"width":width.value(),"period":period.currentData()}
         finger=design_hash([code,binding["revision"],data])

@@ -77,8 +77,9 @@ class _BuchungsDialog(QDialog):
 class UmlagerungDialog(_BuchungsDialog):
     """Umlagerung: Artikel suchen, Von/Nach-Lagerort wählen, umbuchen."""
 
-    def __init__(self, host):
+    def __init__(self, host, *, server_binding=None):
         super().__init__(host, "Umlagerung buchen")
+        self._server_transfer=server_binding
         v = QVBoxLayout(self)
 
         gb = QGroupBox("Artikel auswählen")
@@ -119,7 +120,7 @@ class UmlagerungDialog(_BuchungsDialog):
         self.lbl_vorh = QLabel("")
         self.lbl_vorh.setStyleSheet("color:#8a8a8a; font-size:11px;")
         form.addWidget(self.lbl_vorh, 1, 2, 1, 2)
-        b = QPushButton("Umbuchen")
+        b = QPushButton("Umbuchen");self.b_umbuchen=b
         b.setMinimumHeight(38)
         b.clicked.connect(self._buchen)
         form.addWidget(b, 2, 3, alignment=Qt.AlignRight)
@@ -127,13 +128,15 @@ class UmlagerungDialog(_BuchungsDialog):
         v.addWidget(gb2)
 
         brow = QHBoxLayout()
-        bc = QPushButton("Schließen")
+        bc = QPushButton("Schließen");self.b_schliessen=bc
         bc.setProperty("class", "secondary")
         bc.clicked.connect(self._fertig)
         brow.addWidget(bc)
         brow.addStretch()
         v.addLayout(brow)
 
+        if server_binding is not None:
+            server_binding.attach(self);return
         orte = load_lagerorte()
         for o in orte:
             self.von.addItem(o["name"], o["id"])
@@ -143,6 +146,7 @@ class UmlagerungDialog(_BuchungsDialog):
         self._filter()
 
     def _artikel(self, node=None):
+        if self._server_transfer is not None:return self._server_transfer.product()
         if node is None:
             sel = self.liste.selectedItems()
             if not sel:
@@ -156,6 +160,7 @@ class UmlagerungDialog(_BuchungsDialog):
         return next((a for a in stamm if a.get("name") == name), None)
 
     def _filter(self):
+        if self._server_transfer is not None:return self._server_transfer.filter()
         q = self.suche.text().strip().lower()
         self.liste.setSortingEnabled(False)
         self.liste.clear()
@@ -179,6 +184,7 @@ class UmlagerungDialog(_BuchungsDialog):
         self.liste.setSortingEnabled(True)
 
     def _sel_changed(self):
+        if self._server_transfer is not None:return self._server_transfer.controls()
         art = self._artikel()
         von_id = self.von.currentData()
         if not art:
@@ -197,6 +203,7 @@ class UmlagerungDialog(_BuchungsDialog):
         self._sel_changed()
 
     def _buchen(self):
+        if self._server_transfer is not None:return self._server_transfer.prepare()
         art = self._artikel()
         von, nach = self.von.currentData(), self.nach.currentData()
         menge = self.menge.value()
@@ -214,6 +221,24 @@ class UmlagerungDialog(_BuchungsDialog):
         self._sel_changed()
         QMessageBox.information(self, "Umlagerung",
                                 f"{menge:g} × '{art['name']}' umgebucht.")
+
+    def _fertig(self):
+        if self._server_transfer is not None:return self._server_transfer.reject()
+        return super()._fertig()
+
+    def reject(self):
+        if getattr(self,'_server_transfer',None) is not None:return self._server_transfer.reject()
+        return super().reject()
+
+    def force_close(self):
+        if self._server_transfer is not None:return self._server_transfer.force_close()
+        return super().reject()
+
+    def closeEvent(self,event):
+        if getattr(self,'_server_transfer',None) is None:return super().closeEvent(event)
+        self._server_transfer.reject()
+        if self._server_transfer.closing:event.accept()
+        else:event.ignore()
 
     def _journal_zeile(self, e):
         return [e["zeit"], e["artikel"], e.get("info", ""),
@@ -351,9 +376,10 @@ class WareneingangDialog(_BuchungsDialog):
 
     def _lieferant_waehlen(self):
         """Lieferant über Auswahldialog wählen (Lieferantenverwaltung)."""
-        from ww_lieferanten import LieferantAuswahlDialog
+        from ww_lieferanten import LieferantAuswahlDialog, lieferanten_profil_von_app
         dlg = LieferantAuswahlDialog(self,
-                                     vorwahl=self.lieferant.text().strip())
+                                     vorwahl=self.lieferant.text().strip(),
+                                     profil=lieferanten_profil_von_app(getattr(self.host,"app",None)))
         if dlg.exec() == QDialog.Accepted and dlg.gewaehlt:
             self._lieferant = dlg.gewaehlt
             self.lieferant.setText(
@@ -957,8 +983,9 @@ class ReportDialog(QDialog):
     WWS-Reports-Tab.
     """
 
-    def __init__(self, host, definition=None):
+    def __init__(self, host, definition=None, *, server_choices=None, server_definitions=None):
         super().__init__(host)
+        self._server_choices=server_choices;self._server_definitions=server_definitions
         self.setWindowTitle("Report bearbeiten" if definition
                             else "Neuen Report erstellen")
         self.setModal(True)
@@ -973,22 +1000,24 @@ class ReportDialog(QDialog):
         form.addRow("Name:*", self.e_name)
         self.cb_quelle = QComboBox()
         for k, label in REPORT_QUELLEN.items():
-            self.cb_quelle.addItem(label, k)
+            if server_choices is None or k=="bestand" or server_choices.get("journal",False):self.cb_quelle.addItem(label, k)
         self.cb_quelle.currentIndexChanged.connect(self._quelle_geaendert)
         form.addRow("Datenquelle:", self.cb_quelle)
         self.cb_zeitraum = QComboBox()
-        self.cb_zeitraum.addItems(REPORT_ZEITRAEUME)
+        self.cb_zeitraum.addItems(REPORT_ZEITRAEUME if server_choices is None or server_choices.get("journal",False) else ["Gesamt"])
+        if server_choices is not None:
+            self.cb_zeitraum.setEnabled(False);self.cb_quelle.setToolTip("Zentraler Bestand und gespeicherte Lagerjournalmengen; keine rekonstruierten historischen Werte." if server_choices.get("journal",False) else "Zentral nur aktueller erfasster Bestand.")
         form.addRow("Zeitraum:", self.cb_zeitraum)
         self.cb_ort = QComboBox()
         self.cb_ort.addItem("Alle Lagerorte", "all")
-        for o in load_lagerorte():
+        for o in (load_lagerorte() if server_choices is None else server_choices["sites"]):
             self.cb_ort.addItem(o["name"], o["id"])
         form.addRow("Lagerort:", self.cb_ort)
         self.cb_kategorie = QComboBox()
         self.cb_kategorie.addItem("Alle Kategorien", "")
-        for k in sorted({a.get("kategorie") for a in load_artikel()
-                         if a.get("kategorie")}):
+        for k in (sorted({a.get("kategorie") for a in load_artikel() if a.get("kategorie")}) if server_choices is None else server_choices["categories"]):
             self.cb_kategorie.addItem(k, k)
+        if server_choices is not None and definition and definition.get("kategorie") and self.cb_kategorie.findData(definition["kategorie"])<0:self.cb_kategorie.addItem(definition["kategorie"],definition["kategorie"])
         form.addRow("Kategorie:", self.cb_kategorie)
         self.e_filter = QLineEdit()
         self.e_filter.setPlaceholderText("Name enthält … (optional)")
@@ -1041,6 +1070,7 @@ class ReportDialog(QDialog):
         opt.addWidget(QLabel("Sortieren nach:"))
         self.cb_sort = QComboBox()
         self.cb_sort.setMinimumWidth(180)
+        opt.addWidget(self.cb_sort)
         opt.addStretch()
         v.addLayout(opt)
 
@@ -1060,6 +1090,8 @@ class ReportDialog(QDialog):
     def _felder(self):
         """Felder der gewählten Quelle."""
         if self.cb_quelle.currentData() == "bewegungen":
+            if self._server_choices is not None:
+                return {"zeit":("Zeit (UTC)","text"),"typ":("Typ","text"),"artikel":("Artikel (aktuell)","text"),"lagerort":("Lagerort (aktuell)","text"),"menge":("Journalmenge","zahl"),"benutzer":("Benutzer","text")}
             return {"zeit": ("Zeit", "text"), "typ": ("Typ", "text"),
                     "artikel": ("Artikel", "text"),
                     "lagerort": ("Lagerort", "text"),
@@ -1118,6 +1150,13 @@ class ReportDialog(QDialog):
         self.cb_sort.blockSignals(False)
 
     def _quelle_geaendert(self):
+        if self._server_choices is not None:
+            journal=self.cb_quelle.currentData()=="bewegungen"
+            self.cb_zeitraum.setEnabled(journal)
+            self.cb_kategorie.setEnabled(not journal);self.cb_summen.setEnabled(not journal)
+            if journal:self.cb_kategorie.setCurrentIndex(0)
+            else:self.cb_zeitraum.setCurrentIndex(0)
+            self.cb_summen.setChecked(not journal)
         self.lst_gewaehlt.clear()
         self._spalten_laden()
         self._vorschlag()
@@ -1125,7 +1164,7 @@ class ReportDialog(QDialog):
     def _vorschlag(self):
         """Sinnvolle Default-Spalten je Quelle vorbelegen."""
         quelle = self.cb_quelle.currentData()
-        defaults = (["artikel", "lagerort", "menge", "wert", "typ"]
+        defaults = ((["zeit","typ","artikel","lagerort","menge","benutzer"] if self._server_choices is not None else ["artikel", "lagerort", "menge", "wert", "typ"])
                     if quelle == "bewegungen"
                     else ["name", "artikelnr", "kategorie", "bestand",
                           "min_bestand", "ek_preis", "lagerwert",
@@ -1153,6 +1192,7 @@ class ReportDialog(QDialog):
                 w.setData(Qt.UserRole, k)
                 self.lst_gewaehlt.addItem(w)
         self._spalten_laden()
+        self._sort_combo_aktualisieren()
         zi = self.cb_zeitraum.findText(d.get("zeitraum", "Gesamt"))
         self.cb_zeitraum.setCurrentIndex(max(0, zi))
         oi = self.cb_ort.findData(d.get("lagerort", "all"))
@@ -1176,15 +1216,15 @@ class ReportDialog(QDialog):
             return QMessageBox.information(self, "Report",
                                            "Bitte mindestens eine Spalte "
                                            "wählen.")
-        reports = load_custom_reports()
-        if any(r.get("name", "").lower() == name.lower()
+        reports = load_custom_reports() if self._server_choices is None else self._server_definitions
+        if any(r.get("name", "").casefold() == name.casefold()
                and r.get("id") != (self._orig or {}).get("id")
                for r in reports):
             return QMessageBox.warning(self, "Report",
                                        "Ein Report mit diesem Namen "
                                        "existiert bereits.")
         self.result_def = {
-            "id": (self._orig or {}).get("id") or uuid.uuid4().hex,
+            "id": (self._orig or {}).get("id") or (uuid.uuid4().hex if self._server_choices is None else str(uuid.uuid4())),
             "name": name,
             "quelle": self.cb_quelle.currentData(),
             "zeitraum": self.cb_zeitraum.currentText(),
@@ -1195,6 +1235,12 @@ class ReportDialog(QDialog):
             "sortierung": self.cb_sort.currentData(),
             "summen": self.cb_summen.isChecked(),
         }
+        if self._server_choices is not None:
+            from core.inventory_custom_reports import definition
+            try:self.result_def=definition(self.result_def)
+            except ValueError:
+                self.result_def=None
+                return QMessageBox.warning(self,"Report","Ungueltige Reportdefinition.")
         self.accept()
 
 
@@ -1202,8 +1248,9 @@ class CustomReportDialog(QDialog):
     """Ergebnisansicht eines Custom Reports: Tabelle + Summenzeile +
     Export (CSV/Excel/PDF)."""
 
-    def __init__(self, host, definition, app):
+    def __init__(self, host, definition, app, *, server_result=None, server_valid=None, server_authorize_export=None):
         super().__init__(host)
+        self._server_result=server_result;self._server_valid=server_valid;self._server_authorize_export=server_authorize_export
         self.setWindowTitle(f"Report: {definition.get('name', '')}")
         self.setModal(False)
         self.setMinimumWidth(760)
@@ -1214,9 +1261,13 @@ class CustomReportDialog(QDialog):
         self._summen = {}
 
         v = QVBoxLayout(self)
-        kopf = QLabel(f"<b>{definition.get('name', '')}</b> · "
-                      f"{REPORT_QUELLEN.get(definition.get('quelle'), '')}")
-        kopf.setTextFormat(Qt.RichText)
+        kopf=QLabel()
+        if server_result is not None:
+            kopf.setTextFormat(Qt.PlainText);kopf.setText(definition.get("name","")+(" - gespeichertes Lagerjournal" if definition.get("quelle")=="bewegungen" else " - aktueller erfasster Bestand"))
+        else:
+            from html import escape
+            kopf.setTextFormat(Qt.RichText)
+            kopf.setText(f"<b>{escape(definition.get('name',''))}</b> - {REPORT_QUELLEN.get(definition.get('quelle'),'')}")
         v.addWidget(kopf)
         self.lbl_info = QLabel("")
         self.lbl_info.setStyleSheet("color:#8a8a8a; font-size:11px;")
@@ -1247,7 +1298,54 @@ class CustomReportDialog(QDialog):
         row.addWidget(b_close)
         v.addLayout(row)
 
-        self._ausfuehren()
+        if server_result is None:self._ausfuehren()
+        else:
+            self.setModal(True)
+            b_xlsx.setToolTip("Verifizierten zentralen Report als Excel-Datei speichern.");b_pdf.setToolTip("Verifizierten zentralen Report als PDF speichern.")
+            self._render_server_result()
+
+    def _server_fields(self):
+        if self._def.get("quelle")=="bewegungen":
+            return {"zeit":"Zeit (UTC)","typ":"Typ","artikel":"Artikel (aktuell)","lagerort":"Lagerort (aktuell)","menge":"Journalmenge","benutzer":"Benutzer"}
+        return {k:title for k,(title,_typ) in CUSTOM_REPORT_FELDER.items()}
+
+    def _render_server_result(self):
+        from core.inventory_custom_reports import NUMERIC
+        from decimal import Decimal
+        cols=self._def["spalten"];self._zeilen=self._server_result["rows"];self._summen=self._server_result["sums"]
+        self.table.setColumnCount(len(cols));self.table.setHorizontalHeaderLabels([self._server_fields()[k] for k in cols]);self.table.setRowCount(len(self._zeilen))
+        for r,row in enumerate(self._zeilen):
+            for c,k in enumerate(cols):
+                val=row[k];text="—" if val is None else str(val)
+                if val is not None and k in ("lagerwert","verkaufswert"):
+                    text=format(Decimal(val),',.2f').replace(',','_').replace('.',',').replace('_','.')+" EUR"
+                elif val is not None and k in NUMERIC:text=str(val).replace(".",",")+(" EUR" if k in ("ek_preis","vk_preis") else "")
+                item=QTableWidgetItem(text)
+                if k in NUMERIC:item.setTextAlignment(Qt.AlignRight|Qt.AlignVCenter)
+                self.table.setItem(r,c,item)
+        parts=[f"{self._server_fields()[k]}: "+("unvollstaendig" if v is None else str(v).replace(".",",")) for k,v in self._summen.items()]
+        self.lbl_info.setText(str(len(self._zeilen))+" Zeilen | "+("Gespeicherte Journalmengen (keine historische Bewertung; Zeit UTC)" if self._def.get("quelle")=="bewegungen" else "Aktueller erfasster Bestand")+(" | Summen: "+" | ".join(parts) if parts else ""))
+
+    def _server_export(self,fmt):
+        from wws.server_report_export import export_bytes,FORMATS
+        if fmt not in FORMATS or not self._server_valid or not self._server_valid():return
+        from PySide6.QtCore import QSaveFile,QIODevice
+        import re
+        label,file_filter=FORMATS[fmt]
+        name=re.sub(r"[^A-Za-z0-9_-]+","_",self._def["name"])[:80] or "Report"
+        path,_=QFileDialog.getSaveFileName(self,label+" exportieren",name+"."+fmt,file_filter)
+        if not path or not self._server_valid():return
+        try:data=export_bytes(fmt,self._def,self._zeilen,self._summen,self._server_fields())
+        except Exception:
+            if self._server_valid():QMessageBox.warning(self,"Export","Report konnte nicht vollstaendig erzeugt werden. Format, Zeichensatz und Datenumfang pruefen.")
+            return
+        if not self._server_valid():return
+        if not self._server_authorize_export or not self._server_authorize_export() or not self._server_valid():
+            if self._server_valid():QMessageBox.warning(self,"Export","Zentrale Reportrevision oder Freigabe nicht mehr bestaetigt. Bitte Report neu oeffnen.")
+            return
+        f=QSaveFile(path);f.setDirectWriteFallback(False)
+        if not f.open(QIODevice.WriteOnly) or f.write(data)!=len(data) or not f.commit():
+            f.cancelWriting();QMessageBox.warning(self,"Export",label+" konnte nicht gespeichert werden.")
 
     # ---------------------------------------------------------- Ausführen
     def _in_zeitraum(self, s):
@@ -1392,6 +1490,7 @@ class CustomReportDialog(QDialog):
 
     # ------------------------------------------------------------- Export
     def _export(self, fmt):
+        if self._server_result is not None:return self._server_export(fmt)
         if not self._zeilen:
             return QMessageBox.information(self, "Export",
                                            "Keine Zeilen zu exportieren.")

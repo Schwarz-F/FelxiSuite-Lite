@@ -133,9 +133,6 @@ def reportlab_vorschau_pdf(app, record, signatur, *, cache=None,
                         ziel.write(roh_pdf)
                     brief_pdf_anpassen(pfad, record, firma=record.get('firma_snapshot')
                         or (app.get_company_data() if hasattr(app,'get_company_data') else {}))
-                    if record.get('tse'):
-                        from services.tse_ausgabe import pdf_tse_hinzufuegen
-                        pdf_tse_hinzufuegen(record,pfad)
                     with open(pfad,'rb') as quelle:
                         roh_pdf=quelle.read()
                     auf_datei_gerendert=True
@@ -233,9 +230,9 @@ def gespeichertes_pdf_fuer_vorschau(app, record, temp_pfad, *,
                 docx_builder(app, record, vorbereitetes_docx, tse_anhang=False)
                 cachepfad = cachepfad_fn(vorbereitetes_docx)
                 # Der Cache enthält die unnachbearbeitete Office-Konvertierung.
-                # Fensterbrief, TSE und Anlagen benötigen die tatsächliche Ausgabe.
+                # Fensterbrief und Anlagen benötigen die tatsächliche Ausgabe.
                 if (cachepfad and os.path.isfile(cachepfad)
-                        and not record.get('anhaenge') and not record.get('tse')
+                        and not record.get('anhaenge')
                         and (record.get('ausgabe') or {}).get('art')!='brief'):
                     try:
                         os.unlink(temp_pfad)

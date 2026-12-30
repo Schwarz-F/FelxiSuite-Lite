@@ -79,6 +79,9 @@ def bereite_auftragsabbruch_vor(
             raise BelegKonflikt(f'Für {nr} liegt bereits ein Stornonachweis vor')
         if not stornierbar(original.get('typ', '')):
             raise BelegKonflikt(f'{nr} ist nach Dokumenttypregeln nicht stornierbar')
+        from core.beleg_regeln import rueckzahlung_storno_gesperrt
+        if rueckzahlung_storno_gesperrt(original, vorhanden):
+            raise BelegKonflikt("Rückzahlungsfall vor dem Storno klären.")
         nachweis = storno_erstellen(original)
         if (not isinstance(nachweis, dict)
                 or str(nachweis.get('storno_fuer') or '') != nr

@@ -37,6 +37,7 @@ class ServerInventoryDataSource:
         self._scope = None
         self._sites = []
         self._balances = []
+        self._products = []
 
     def begin(self, session):
         self.clear()
@@ -54,6 +55,9 @@ class ServerInventoryDataSource:
 
     def balances(self):
         return deepcopy(self._balances)
+
+    def products(self):
+        return deepcopy(self._products)
 
     def receive(self, ticket, result):
         if self._scope is None or ticket != (self._generation, self._scope):
@@ -74,6 +78,7 @@ class ServerInventoryDataSource:
                 raise ValueError("Ungueltiger Lagerort.")
             site_index[sid] = {"id": sid, "name": site["name"], "active": site["active"]}
         catalog = {}
+        product_rows=[]
         for product in products:
             pid = _id(product["id"])
             data = product["data"]
@@ -83,6 +88,9 @@ class ServerInventoryDataSource:
                     or not data["name"].strip() or len(data["name"]) > 500):
                 raise ValueError("Ungueltiger Artikelbezug.")
             catalog[pid] = data["name"]
+            number=data.get("artikelnr", "")
+            if type(number) is not str or len(number)>160:raise ValueError("Ungueltige Artikelnummer.")
+            product_rows.append({"id":pid,"revision":rev,"name":data["name"],"number":number})
         rows = []
         seen = set()
         for balance in balances:
@@ -100,4 +108,5 @@ class ServerInventoryDataSource:
                          "available": available})
         self._sites = list(site_index.values())
         self._balances = rows
+        self._products = product_rows
         return True

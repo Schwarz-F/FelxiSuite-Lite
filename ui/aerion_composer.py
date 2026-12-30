@@ -115,7 +115,7 @@ def compose_tool(parent, text, tip, slot, *, icon=None, toggle=False, fontstyle=
 class AerionComposer(QDialog):
     def __init__(self,app,scope, account_id, *, parent=None,to="",cc="",bcc="",subject="",body="",
                  html_body="",reply_to="",attachments=(),required=False,in_reply_to="",references=(),
-                 draft_folder="",sent_folder="",draft_mode=False,lock_identity=False,security_mode="",security_lock=False,scope_access=None):
+                 draft_folder="",sent_folder="",draft_mode=False,lock_identity=False,security_mode="",security_lock=False,scope_access=None,server_accounts=None):
         super().__init__(parent or app)
         self.app,self.ctx=app,scope;self._scope_access=scope_access
         self._busy=False
@@ -135,7 +135,7 @@ class AerionComposer(QDialog):
         self._signature_added=False
         self._selected_account=account_id
         self._lock_identity=bool(lock_identity);self._security_lock=bool(security_lock)
-        self.setAcceptDrops(True)
+        self.setAcceptDrops(server_accounts is None)
         self.setWindowTitle("E-Mail verfassen")
         fit_to_screen(self,830,690,min_w=570,min_h=460)
         layout=QVBoxLayout(self);layout.setContentsMargins(8,6,8,6);layout.setSpacing(0)
@@ -150,10 +150,14 @@ class AerionComposer(QDialog):
         font=QFont(heading.font());font.setPixelSize(17);font.setBold(True);heading.setFont(font)
         header.addWidget(heading);header.addStretch()
         self.cancel=compose_tool(self,"Schließen","Nachricht schließen",self.reject)
-        from core.theme import theme_aus_einstellungen
-        from settings import load_settings
-        from ui.qss_builder import theme_werte
-        theme=theme_werte(theme_aus_einstellungen(load_settings(include_secrets=False)) or {})
+        if server_accounts is None:
+            from core.theme import theme_aus_einstellungen
+            from settings import load_settings
+            from ui.qss_builder import theme_werte
+            theme=theme_werte(theme_aus_einstellungen(load_settings(include_secrets=False)) or {})
+        else:
+            palette=self.palette();accent=palette.color(QPalette.Highlight)
+            theme={"accent":accent.name(),"accent_hover":accent.lighter(115).name(),"accent_pressed":accent.darker(115).name(),"accent_text":palette.color(QPalette.HighlightedText).name(),"neutral_button":palette.color(QPalette.Button).name(),"neutral_disabled":palette.color(QPalette.Disabled,QPalette.ButtonText).name(),"text":palette.color(QPalette.Text).name()}
         self.send=QPushButton("Senden");self.send.setObjectName("mailComposeSend")
         self.send.setIcon(svg_icon(ICONS["send"],theme["accent_text"],18))
         self.send.setIconSize(QSize(16,16));self.send.setMinimumHeight(32)
@@ -171,15 +175,23 @@ class AerionComposer(QDialog):
         layout.addWidget(self._line())
 
         self.identity=QComboBox();self._account_keys={}
-        for a in mail.accounts(scope):
-            self._account_keys[a["id"]]=a["key"]
-            self.identity.addItem(a["name"]+" · "+a["address"] if a["name"] else a["address"],a["id"])
-        idx=self.identity.findData(account_id);self.identity.setCurrentIndex(idx)
+        if server_accounts is None:
+            for a in mail.accounts(scope):
+                self._account_keys[a["id"]]=a["key"]
+                self.identity.addItem(a["name"]+" · "+a["address"] if a["name"] else a["address"],a["id"])
+            idx=self.identity.findData(account_id)
+        else:
+            self.identity.addItem("Absender auswählen",None)
+            for a in server_accounts:
+                ref=(a["id"],a["revision"])
+                self.identity.addItem(a["label"]+" · "+a["address"],ref)
+            idx=next((i for i in range(self.identity.count()) if self.identity.itemData(i)==account_id),0)
+        self.identity.setCurrentIndex(idx)
         self.identity.setEnabled(not self._lock_identity)
         self.identity.setAccessibleName("Absender")
         self.to,self.cc,self.bcc,self.subject,self.reply_to=[QLineEdit(v) for v in (to,cc,bcc,subject,reply_to)]
-        for field in (self.to,self.cc,self.bcc,self.reply_to):field.setMaxLength(4000)
-        self.subject.setMaxLength(998)
+        for field in (self.to,self.cc,self.bcc,self.reply_to):field.setMaxLength(4000 if server_accounts is None else 16500)
+        self.subject.setMaxLength(998 if server_accounts is None else 500)
         self.to.setPlaceholderText("Empfänger hinzufügen …")
         self.cc.setPlaceholderText("Cc-Empfänger hinzufügen …")
         self.bcc.setPlaceholderText("Bcc-Empfänger hinzufügen …")
@@ -203,7 +215,7 @@ class AerionComposer(QDialog):
         self.security.setCurrentIndex(max(0,self.security.findData(security_mode)));self.security.setEnabled(not self._security_lock)
         self._add_optional(layout,"security","Schutz",self.security,self.security_toggle,bool(security_mode or self._security_lock))
         # Eingebettete, rahmenlose Adressbuch-Aktionssymbole.
-        for field in (self.to,self.cc,self.bcc,self.reply_to):
+        for field in ((self.to,self.cc,self.bcc,self.reply_to) if server_accounts is None else (self.to,self.cc,self.bcc) if getattr(self,"_central_contact_picker",False) else ()):
             action=field.addAction(svg_icon(ICONS["users"],theme["text"],18),
                                    QLineEdit.TrailingPosition)
             action.setText("Kontakte auswählen")
@@ -215,7 +227,7 @@ class AerionComposer(QDialog):
                 button.setStyleSheet("QToolButton { border:0; background:transparent; padding:0; } "
                                      "QToolButton:hover { background:palette(midlight); }")
             self._kontakt_aktionen.append(action)
-            field.installEventFilter(self)
+            if server_accounts is None:field.installEventFilter(self)
         # Formatierung wie in einem Mailclient, nicht als Reihe Primärbuttons.
         toolbar=QHBoxLayout();toolbar.setContentsMargins(3,3,3,3);toolbar.setSpacing(2)
         for label,kind,tip in (("B","bold","Fett"),("I","italic","Kursiv"),("U","underline","Unterstreichen"),("S","strike","Durchstreichen")):
@@ -274,7 +286,10 @@ class AerionComposer(QDialog):
         footer.addStretch()
         self.save=compose_tool(self,"Entwurf speichern","Entwurf speichern",self._save,icon="archive")
         footer.addWidget(self.save)
-        shortcut=QLabel("Strg+Enter zum Senden");shortcut.setStyleSheet("color: palette(placeholder-text);")
+        if server_accounts is not None:
+            self.server_delete=compose_tool(self,"Entwurf löschen","Privaten zentralen Entwurf löschen",self._delete_saved,icon="trash")
+            footer.addWidget(self.server_delete)
+        shortcut=QLabel("Strg+Enter zum Senden" if server_accounts is None else "Nur privater Textentwurf");shortcut.setStyleSheet("color: palette(placeholder-text);")
         footer.addWidget(shortcut);layout.addLayout(footer)
         self._files()
         for field in (self.to,self.cc,self.bcc,self.reply_to,self.subject):
@@ -283,13 +298,14 @@ class AerionComposer(QDialog):
         self.identity.currentIndexChanged.connect(self._update_actions)
         self._update_actions()
         self._sync_format()
-        if not body and not draft_mode:
+        if server_accounts is None and not body and not draft_mode:
             a=mail.get_account(scope,account_id)
             sig=(a or {}).get("signature")
             if sig:self.body.setPlainText("\n\n"+sig);self.body.moveCursor(self.body.textCursor().MoveOperation.Start)
         self._source_fields=(to,subject,body)
         self._send_shortcut=QShortcut(QKeySequence("Ctrl+Return"),self)
         self._send_shortcut.activated.connect(self._send)
+        if server_accounts is not None:self._send_shortcut.setEnabled(False)
         (self.body if to and subject else self.subject if to else self.to).setFocus()
 
     @staticmethod

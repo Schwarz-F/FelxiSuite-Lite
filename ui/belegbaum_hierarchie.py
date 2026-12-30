@@ -86,6 +86,10 @@ def baum_planen(
 
     best_nach_nummer = nach_nummer(bestellungen)
     normal_nach_nummer = nach_nummer(normale)
+    refund_nach_id = {}
+    for record in normale:
+        if rid := record.get("id"):
+            refund_nach_id[rid] = record if rid not in refund_nach_id else None
 
     def zuordnen(index_map, record, nummer):
         return index_map.get((nummer, firmenschluessel(record, index))) if nummer else None
@@ -111,6 +115,9 @@ def baum_planen(
         referenz = record.get("rechnung_fuer") or ""
         parent = zuordnen(normal_nach_nummer,record,referenz) \
             or zuordnen(best_nach_nummer,record,record.get("bestellnr"))
+        if ref_id := record.get("rueckzahlung_fuer_id"):
+            candidate = refund_nach_id.get(ref_id)
+            parent = candidate if candidate is not None and gleiche_firma(record, candidate, index) else None
         if parent is record or ist_intern(record.get("typ", "")):
             parent = None
         aufnehmen(record, parent)
@@ -133,6 +140,9 @@ def baum_planen(
         aufnehmen(record, parent)
     for record in quittungen:
         parent = zuordnen(normal_nach_nummer,record,record.get("quittung_fuer"))
+        if ref_id := record.get("quittung_fuer_id"):
+            candidate = refund_nach_id.get(ref_id)
+            parent = candidate if candidate is not None and gleiche_firma(record,candidate,index) else None
         aufnehmen(record, parent, gruppieren=False)
     for record in abbrueche:
         parent = zuordnen(best_nach_nummer,record,record.get("bestellnr"))

@@ -31,6 +31,30 @@ KNOWN_VORLAGEN = {
     "reisekostenabrechnung": "Reisekostenabrechnung (Systemvorlage)",
 }
 
+# Stabile Schlüssel bleiben technisch unverändert. Nur die UI-Namen werden
+# vereinheitlicht (Engine und Status werden separat angezeigt).
+_VORLAGEN_ANZEIGENAMEN = {
+    "reiseplanung": "Reiseplanung – Hotelvergleich",
+    "standard": "Standardbeleg",
+    "rechnung_kompakt": "Rechnung",
+    "lieferschein": "Lieferschein",
+    "gutschein": "Gutschein",
+    "quittung": "Quittung / Spendenquittung",
+    "brief": "Brief / Mahnung / Bestellbestätigung",
+    "uebersicht": "Bestellung (Übersicht)",
+    "auftrag": "Auftrag",
+    "abonnement": "Abonnement",
+    "abbruch": "Abbruchbericht",
+    "angebot": "Angebot",
+    "reisekostenabrechnung": "Reisekostenabrechnung",
+}
+
+
+def vorlagen_anzeigename(key, fallback=None):
+    """Lesbare Beschriftung unabhängig vom stabilen Layoutschlüssel."""
+    return _VORLAGEN_ANZEIGENAMEN.get(str(key), fallback if fallback is not None else str(key))
+
+
 def registrierte_vorlagen(engine="word"):
     """Nur tatsächlich vorhandene/unterstützte Vorlagen anbieten.
 
@@ -45,7 +69,7 @@ def registrierte_vorlagen(engine="word"):
         layouts.update({key: ("Import: " + str(val.get("titel") or key))
                         for key, val in layout_registry().items()})
         return layouts
-    namen = {key: title for key, title in KNOWN_VORLAGEN.items()
+    namen = {key: vorlagen_anzeigename(key, title) for key, title in KNOWN_VORLAGEN.items()
              if word_template_path(key)}
     for name in load_overrides():
         if name not in namen and word_template_path(name):

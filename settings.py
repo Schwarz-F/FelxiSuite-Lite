@@ -24,7 +24,9 @@ from ui.sizing import wrap_in_scroll
 from core import storage as _S
 from core import secrets_store as _secrets
 _SECRET_NAMES = _secrets.SECRET_NAMES
-DATA_DIR = _S.data_dir()  # Alt-Tests können DATA_DIR überschreiben
+# Importing shared settings widgets in server mode must not resolve the local profile.
+# Legacy test overrides remain supported; actual paths are resolved only at use.
+DATA_DIR = _S.DEFAULT_DATA_DIR
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 
 from ui.literal_tabs import LiteralTabWidget as QTabWidget

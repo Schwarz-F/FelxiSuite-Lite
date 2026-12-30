@@ -73,11 +73,11 @@ def kontaktliste(app, scope):
 class KontaktAuswahlDialog(_BasisAuswahl):
     """Nativer Suchpicker für eine oder mehrere E-Mail-Adressen."""
 
-    def __init__(self, records, firma, parent=None):
+    def __init__(self, records, firma, parent=None, *, central=False):
         self._records = records
         super().__init__("Kontakte auswählen · "+firma,
                          ["Name", "E-Mail", "Art", "Organisation"],
-                         ["Alle", "Kunde", "Kontakt", "Lieferant", "Unternehmen", "Adressbuch"], parent)
+                         ["Alle", "Kunde", "Kontakt", "Lieferant", "Unternehmen"]+([] if central else ["Adressbuch"]), parent)
         self.e_search.setPlaceholderText("Name, E-Mail, Organisation suchen …")
         self.tree.setRootIsDecorated(False)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)

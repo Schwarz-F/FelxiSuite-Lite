@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 from string import Formatter
 
 from core.mailer import (ALLGEMEINE_MAILVORLAGE, DEFAULT_MAIL_TEMPLATES,
-                         email_felder, load_mail_overrides)
+                         email_felder, load_mail_overrides, rechnung_mailtext_normalisieren)
 
 
 VORGABEN = {
@@ -18,7 +18,7 @@ MAIL_FELDER = {
     "anrede": "Anrede", "name": "Empfänger", "nummer": "Belegnummer",
     "typ": "Dokumenttyp", "datum": "Belegdatum", "faellig": "Fälligkeit",
     "betrag": "Betrag", "offen": "Offener Betrag", "firma": "Firma",
-    "zahlungshinweis": "Zahlungsinformationen", "stufe": "Mahnstufe",
+    "zahlungshinweis": "Zahlungsinformationen", "zahlungsaufforderung": "Zahlungsstatus und Aufforderung", "stufe": "Mahnstufe",
     "storno_fuer": "Ausgangsbeleg", "bestellbezug": "Auftragsbezug",
     "dokumente": "Enthaltene Dokumente", "bearbeiter": "Issuer",
     "mahnnummer": "Mahnnummer", "mahnforderung": "Forderung der Mahnstufe",
@@ -114,7 +114,7 @@ def nachricht_rendern(regeln, record, *, mahn_stufe=None, zusatz=None):
     betreff = _rendern(regeln["betreff"], felder, fehlend)
     if not betreff.strip() or "\r" in betreff or "\n" in betreff:
         raise ValueError("Der E-Mail-Betreff muss eine nicht leere Zeile sein.")
-    text = _rendern(regeln["text"], felder, fehlend)
+    text = _rendern(rechnung_mailtext_normalisieren(record.get("typ"), regeln["text"]), felder, fehlend)
     html = None
     if regeln["html"]:
         html = _rendern(regeln["html"], felder, fehlend, html=True)

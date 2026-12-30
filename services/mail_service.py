@@ -176,6 +176,9 @@ class MailService:
 
         mailstand = mahnung.get("mailstand") or {}
         antwort = {**rec, **mailstand, "faellig": mahnung.get("faellig"), "datum": mahnung.get("datum")}
+        # A reminder is not the original invoice: keep its own recorded author.
+        antwort["bearbeiter"] = mahnung.get("bearbeiter") or mailstand.get("bearbeiter") or ""
+        antwort["ersteller"] = mahnung.get("ersteller") or mailstand.get("ersteller") or ""
         zusatz = {"typ": "Mahnung", "mahnnummer": mahnung.get("nummer", ""),
                   "mahnforderung": "laut beigefügter Mahnung"}
         if mailstand.get("gesamtbetrag") is not None:
