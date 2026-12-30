@@ -499,6 +499,8 @@ class ServerClient:
         legacy_fields={"product_id","product_revision","quantity","art"}
         expanded=type(values.get("lines")) is list and any(type(line) is dict and set(line)-legacy_fields for line in values["lines"])
         if expanded and "invoice_free_positions" not in self.features:raise ServerError("Erweiterte Rechnungspositionen nicht freigegeben.",403)
+        from core import invoice_draft_deposits as deposits
+        if deposits.FIELD in values and deposits.CAPABILITY not in self.features:raise ServerError("Anzahlungs-Vormerkungen nicht freigegeben.",403)
         if not create and (type(revision) is not int or revision<1):raise ServerError("Ungültige Rechnungsrevision.")
         headers={"Idempotency-Key":operation}
         if not create:headers["If-Match"]=f'"{revision}"'
@@ -510,6 +512,7 @@ class ServerClient:
             data=validate_invoice_record(result,ident=ident)
             if result["revision"]!=(1 if create else revision+1) or data["company_profile_revision"]!=values["company_revision"] or data["details"]!=normalize_details("Rechnung",values["details"]):raise ValueError
             if (data["customer_id"],data["customer_revision"])!=(values["customer_id"],values["customer_revision"]):raise ValueError
+            if deposits.FIELD in values and data.get(deposits.FIELD,[])!=deposits.normalize(values[deposits.FIELD]):raise ValueError
             from decimal import Decimal
             if len(data["lines"])!=len(values["lines"]):raise ValueError
             if expanded:
@@ -574,7 +577,7 @@ class ServerClient:
             raise ServerError("Folgebelegoptionen nicht eindeutig verifiziert.")
         return result
 
-    def create_followup(self,session,selected,kind,operation,*,details=None):
+    def create_followup(self,session,selected,kind,operation,*,details=None,deposit_proposals=None):
         if not self.followup_allowed(session,write=True):raise ServerError("Folgebelege nicht freigegeben.",403)
         ident=str(UUID(selected["id"]));revision=selected["revision"]
         if kind not in ("Bestellbestätigung","Lieferschein","Leistungsnachweis","Rechnung"):raise ServerError("Ungültiger Belegtyp.")
@@ -584,12 +587,16 @@ class ServerClient:
         if details and not self.followup_edit_allowed(session):raise ServerError("Belegdaten nicht freigegeben.",403)
         payload={"kind":kind}
         if self.followup_edit_allowed(session):payload["details"]=details
+        if deposit_proposals is not None:
+            from core.invoice_draft_deposits import normalize
+            if kind!="Rechnung" or "followup_invoice_draft_deposits" not in self.features or not self.followup_edit_allowed(session):raise ServerError("Anzahlungs-Vormerkungen nicht freigegeben.",403)
+            deposit_proposals=normalize(deposit_proposals);payload["deposit_proposals"]=deposit_proposals
         result=self._request("POST","/confirmed-orders/"+ident+"/followups",session=session,payload=payload,
                              headers={"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
         try:
             from application.order_draft_data_source import validate_followup_record
             data=validate_followup_record(result,parent=selected,kind=kind)
-            if result["revision"]!=1 or data["details"]!=details:raise ValueError("Abweichende Belegdaten.")
+            if result["revision"]!=1 or data["details"]!=details or (deposit_proposals is not None and data.get("deposit_proposals",[])!=deposit_proposals):raise ValueError("Abweichende Belegdaten.")
         except (ValueError,TypeError,KeyError,AttributeError):
             raise ServerError("Folgebeleganlage nicht eindeutig bestätigt.",uncertain=True) from None
         return result
@@ -597,21 +604,26 @@ class ServerClient:
     def followup_edit_allowed(self,session):
         return bool(self.followup_allowed(session,write=True) and "followup_draft_edit" in self.features)
 
-    def edit_followup(self,session,selected,details,operation):
+    def edit_followup(self,session,selected,details,operation,*,deposit_proposals=None):
         if not self.followup_edit_allowed(session):raise ServerError("Belegdaten nicht freigegeben.",403)
         from server.followup_details import normalize_details
         ident=str(UUID(selected["id"]));revision=selected["revision"]
         if type(revision) is not int or revision<1:raise ServerError("Ungültige Folgebelegrevision.")
         if selected["kind"]=="Rechnung" and "invoice_drafts" not in self.features:raise ServerError("Rechnungsentwürfe nicht freigegeben.",403)
         details=normalize_details(selected["kind"],details)
-        result=self._request("PUT","/followup-drafts/"+ident,session=session,payload={"details":details},
+        payload={"details":details}
+        if deposit_proposals is not None:
+            from core.invoice_draft_deposits import normalize
+            if selected["kind"]!="Rechnung" or "followup_invoice_draft_deposits" not in self.features:raise ServerError("Anzahlungs-Vormerkungen nicht freigegeben.",403)
+            deposit_proposals=normalize(deposit_proposals);payload["deposit_proposals"]=deposit_proposals
+        result=self._request("PUT","/followup-drafts/"+ident,session=session,payload=payload,
                              headers={"If-Match":f'"{revision}"',"Idempotency-Key":str(UUID(operation))})
         try:
             from application.order_draft_data_source import validate_followup_record
             if type(result.get("revision")) is not int or result["revision"] not in (revision,revision+1):raise ValueError
             expected={**selected,"revision":result["revision"],"document_date":details.get("document_date")}
             data=validate_followup_record(result,selected=expected)
-            if data["details"]!=details:raise ValueError
+            if data["details"]!=details or (deposit_proposals is not None and data.get("deposit_proposals",[])!=deposit_proposals):raise ValueError
         except (ValueError,TypeError,KeyError,AttributeError):raise ServerError("Belegdatenänderung nicht eindeutig bestätigt.",uncertain=True) from None
         return result
 

@@ -1621,7 +1621,7 @@ class ServerWorkspace(QMainWindow):
                 if edit:
                     context=ServerInvoiceEditorContext(session,selected["id"] if selected else str(uuid4()),selected["revision"] if selected else None,
                                                        record["data"] if selected else {},customers,products,company_revision=company_revision,
-                                                       allow_free_positions="invoice_free_positions" in self.client.features)
+                                                       allow_free_positions="invoice_free_positions" in self.client.features,allow_deposits="invoice_draft_deposits" in self.client.features)
                     context.allow_creditor_switch=selected is None and self._shared_can_creditor()
                 else:context=ServerInvoiceReadContext(session,selected,record)
                 dialog=_OrderDraftDialog(self,"Rechnung",parent=self,data_context="server",server_invoice=context)
@@ -1659,7 +1659,7 @@ class ServerWorkspace(QMainWindow):
                     or self._active_order_view().server_confirmed_selection()!=selected):return
             from application.order_draft_data_source import ServerFollowupContext
             try:
-                context=ServerFollowupContext(session,selected,result[0],result[1],allow_details=self.client.followup_edit_allowed(session))
+                context=ServerFollowupContext(session,selected,result[0],result[1],allow_details=self.client.followup_edit_allowed(session),allow_deposits="followup_invoice_draft_deposits" in self.client.features)
                 dialog=_OrderDraftDialog(self,next(iter(context.options)),parent=self,data_context="server",server_followup=context)
             except (ValueError,TypeError,KeyError,PermissionError) as exc:self.status.setText(str(exc));return
             self._draft_editor=dialog;self._modal_depth+=1;self._update_controls()
@@ -1671,7 +1671,7 @@ class ServerWorkspace(QMainWindow):
             if generation!=self._generation or session is not self.session or session.expired:return
             if not accepted or value.get("kind") not in context.options or not self._shared_can_followup() or self._active_order_view().server_confirmed_selection()!=selected:
                 self._update_controls();self._drain_live_refresh();return
-            self._pending_write={"resource":"followup-draft","selected":selected,"kind":value["kind"],"details":value.get("details",{}),"key":str(uuid4()),"in_flight":False}
+            self._pending_write={"resource":"followup-draft","selected":selected,"kind":value["kind"],"details":value.get("details",{}),"key":str(uuid4()),"in_flight":False,**({"deposit_proposals":value["deposit_proposals"]} if "deposit_proposals" in value else {})}
             self._send_pending()
         self._submit(lambda:(self.client.confirmed_internal_order(session,selected["id"]),self.client.followup_options(session,selected)),received)
 
@@ -1706,7 +1706,7 @@ class ServerWorkspace(QMainWindow):
                 or self._resource!="order-drafts" or self._active_order_view().server_followup_selection()!=selected):return
             from application.order_draft_data_source import ServerFollowupContext
             try:
-                context=ServerFollowupContext(session,selected,record,allow_details="followup_draft_edit" in self.client.features,edit=edit)
+                context=ServerFollowupContext(session,selected,record,allow_details="followup_draft_edit" in self.client.features,edit=edit,allow_deposits="followup_invoice_draft_deposits" in self.client.features)
                 dialog=_OrderDraftDialog(self,selected["kind"],parent=self,data_context="server",server_followup=context)
             except (ValueError,TypeError,KeyError,PermissionError):self.status.setText("Folgebelegstand nicht eindeutig bestätigt.");return
             self._draft_editor=dialog;self._modal_depth+=1;self._update_controls()
@@ -1716,7 +1716,7 @@ class ServerWorkspace(QMainWindow):
                 self._draft_editor=None;self._modal_depth-=1;dialog.force_close_server_draft();dialog.deleteLater()
             if generation!=self._generation or session is not self.session or session.expired:return
             if accepted and edit and self._shared_can_edit_followup() and self._active_order_view().server_followup_selection()==selected:
-                self._pending_write={"resource":"followup-edit","selected":selected,"details":value["details"],"key":str(uuid4()),"in_flight":False}
+                self._pending_write={"resource":"followup-edit","selected":selected,"details":value["details"],"key":str(uuid4()),"in_flight":False,**({"deposit_proposals":value["deposit_proposals"]} if "deposit_proposals" in value else {})}
                 self._send_pending()
             else:self._update_controls();self._drain_live_refresh()
         self._submit(lambda:self.client.followup_record(session,selected["id"]),received)
@@ -2685,9 +2685,9 @@ class ServerWorkspace(QMainWindow):
         elif pending["resource"]=="invoice-draft":
             send=lambda:self.client.create_invoice(session,pending["ident"],pending["data"],pending["key"]) if pending["revision"] is None else self.client.edit_invoice(session,pending["ident"],pending["revision"],pending["data"],pending["key"])
         elif pending["resource"]=="followup-draft":
-            send=lambda:self.client.create_followup(session,pending["selected"],pending["kind"],pending["key"],details=pending["details"])
+            send=lambda:self.client.create_followup(session,pending["selected"],pending["kind"],pending["key"],details=pending["details"],**({"deposit_proposals":pending["deposit_proposals"]} if "deposit_proposals" in pending else {}))
         elif pending["resource"]=="followup-edit":
-            send=lambda:self.client.edit_followup(session,pending["selected"],pending["details"],pending["key"])
+            send=lambda:self.client.edit_followup(session,pending["selected"],pending["details"],pending["key"],**({"deposit_proposals":pending["deposit_proposals"]} if "deposit_proposals" in pending else {}))
         elif pending["resource"]=="invoice-settlement-rehearsal":
             from services.server_invoice_settlement_rehearsal import SettlementRehearsal
             send=lambda:SettlementRehearsal(self.client,session).append(pending["selected"],pending["proof"],pending["command"],pending["key"])

@@ -13,6 +13,7 @@ from server.auth import AuthContext,require_context
 from server.resources import _authorize,_scope,_etag,lock_scope
 from server.orders import _event
 from server.document_issuer import capture,preserve
+from core import invoice_draft_deposits as deposits
 
 router=APIRouter(prefix="/api/v1",tags=["follow-up drafts"])
 KINDS=("Bestellbestätigung","Lieferschein","Leistungsnachweis","Rechnung")
@@ -23,16 +24,35 @@ class FollowupCommand(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     kind:Literal["Bestellbestätigung","Lieferschein","Leistungsnachweis","Rechnung"]
     details:dict=Field(default_factory=dict)
+    deposit_proposals:list|None=None
 
 
 class EditCommand(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     details:dict
+    deposit_proposals:list|None=None
 
 
 def _details(kind,value):
     try:return normalize_details(kind,value)
     except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+
+def _proposal_command(kind,payload):
+    if deposits.FIELD not in payload.model_fields_set:return None
+    if kind!="Rechnung":raise HTTPException(422,"Invoice only")
+    try:return deposits.normalize(payload.deposit_proposals)
+    except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+
+def _split_details(kind,stored):
+    """Separate mutable draft metadata from the historical typed detail DTO."""
+    typed={k:v for k,v in stored.items() if k!=deposits.FIELD}
+    rows={deposits.FIELD:stored[deposits.FIELD]} if deposits.FIELD in stored else {}
+    if rows and kind!="Rechnung":raise ValueError("Invoice only")
+    deposits.validate_snapshot(rows)
+    if normalize_details(kind,typed)!=typed:raise ValueError("Invalid stored details")
+    return typed,rows
 
 
 def _auth(conn,ctx,request,*,write=False):
@@ -82,7 +102,9 @@ def _snapshot(parent,kind,revision):
 
 def _dto(row):
     details=row.get("details") if row.get("details") is not None else row.get("initial_details",{})
-    data={**row["snapshot"],"details":details}
+    try:details,rows=_split_details(row["snapshot"]["kind"],details)
+    except (ValueError,TypeError,AttributeError):raise HTTPException(409,"Invalid stored document details") from None
+    data={**row["snapshot"],"details":details,**rows}
     if data["kind"]=="Rechnung":
         try:data=invoice_amounts(data,details)
         except (ValueError,TypeError,KeyError,ArithmeticError):raise HTTPException(409,"Invalid frozen invoice amounts") from None
@@ -100,7 +122,7 @@ def _get_frozen(conn,ctx,ident):
         raise HTTPException(409,"Invalid frozen follow-up snapshot")
     try:
         for details in (row["initial_details"],row["details"]):
-            if details is not None and normalize_details(row["kind"],details)!=details:raise ValueError
+            if details is not None:_split_details(row["kind"],details)
     except ValueError:raise HTTPException(409,"Invalid stored document details") from None
     return row
 
@@ -136,6 +158,8 @@ def create_followup(ident:UUID,payload:FollowupCommand,request:Request,if_match:
                     idempotency_key:str|None=Header(None),ctx:AuthContext=Depends(require_context)):
     revision=_etag(if_match)
     details=_details(payload.kind,payload.details)
+    rows=_proposal_command(payload.kind,payload)
+    if rows:details[deposits.FIELD]=rows
     try:
         operation=UUID(idempotency_key or "")
         if not operation.int:raise ValueError
@@ -190,7 +214,11 @@ def edit_followup(ident:UUID,payload:EditCommand,request:Request,if_match:str|No
         _require_unallocated(conn,ctx,ident)
         row=_get_frozen(conn,ctx,ident)
         details=_details(row["kind"],payload.details)
-        fingerprint=sha256(json.dumps([str(ident),expected,details],sort_keys=True,ensure_ascii=False,separators=(",",":")).encode("utf-8")).hexdigest()
+        rows=_proposal_command(row["kind"],payload)
+        # Omitted fields keep the historical request fingerprint. Explicit empty
+        # and omission differ, because omission preserves existing proposals.
+        request_details={**details,**({deposits.FIELD:rows} if rows is not None else {})}
+        fingerprint=sha256(json.dumps([str(ident),expected,request_details],sort_keys=True,ensure_ascii=False,separators=(",",":")).encode("utf-8")).hexdigest()
         if conn.execute("SELECT 1 FROM followup_drafts WHERE tenant_id=%s AND company_id=%s AND operation_id=%s",(*_scope(ctx),operation)).fetchone():
             raise HTTPException(409,"Operation already used to create a follow-up")
         prior=conn.execute("""SELECT id,actor_id,request_hash,response FROM followup_edit_commands
@@ -200,12 +228,19 @@ def edit_followup(ident:UUID,payload:EditCommand,request:Request,if_match:str|No
                 raise HTTPException(409,"Operation already used for a different edit")
             saved=prior["response"]
             if (type(saved) is not dict or set(saved)!={"revision","details"} or type(saved["revision"]) is not int
-                or saved["revision"] not in (expected,expected+1) or saved["details"]!=details):
+                or saved["revision"] not in (expected,expected+1)):
+                raise HTTPException(409,"Stored edit response inconsistent")
+            try:saved_typed,saved_rows=_split_details(row["kind"],saved["details"])
+            except (ValueError,TypeError,AttributeError):raise HTTPException(409,"Stored edit response inconsistent") from None
+            if saved_typed!=details or (rows is not None and saved_rows.get(deposits.FIELD,[])!=rows):
                 raise HTTPException(409,"Stored edit response inconsistent")
             return JSONResponse(_dto({**row,"revision":saved["revision"],"details":saved["details"]}),headers={"Cache-Control":"no-store"})
         if row["revision"]!=expected:raise HTTPException(412,"Follow-up revision changed")
         before=_dto(row)
-        if details==before["data"]["details"]:
+        wanted=before["data"].get(deposits.FIELD,[]) if rows is None else rows
+        if wanted:details[deposits.FIELD]=wanted
+        previous=row.get("details") if row.get("details") is not None else row["initial_details"]
+        if details==previous:
             result=before
         else:
             if expected>=9223372036854775807:raise HTTPException(409,"Revision exhausted")

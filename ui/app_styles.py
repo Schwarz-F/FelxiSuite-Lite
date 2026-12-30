@@ -73,11 +73,12 @@ QToolButton#userBtn:hover {{ background: #2d2d2e; }}
 QToolButton#userBtn::menu-indicator {{ image: none; width: 0px; }}
 
 /* ---------- Meldungen in der Kopfzeile ---------- */
-QPushButton#ticketNotifications {{ background: transparent; border: 1px solid transparent;
-    color: {TEXT}; border-radius: 6px; padding: 3px 6px; }}
-QPushButton#ticketNotifications:hover {{ background: {BG_INPUT}; border-color: transparent; }}
-QPushButton#ticketNotifications:pressed {{ background: {BORDER}; border-color: transparent; }}
-QPushButton#ticketNotifications:focus {{ border-color: #8a8a8a; }}
+QPushButton#ticketNotifications, QPushButton#lockApplication, QPushButton#topbarUndo {{ background: transparent; border: 1px solid transparent;
+    color: {TEXT}; border-radius: 6px; padding: 3px; }}
+QPushButton#ticketNotifications:hover, QPushButton#lockApplication:hover, QPushButton#topbarUndo:hover {{ background: {BG_INPUT}; border-color: transparent; }}
+QPushButton#ticketNotifications:pressed, QPushButton#lockApplication:pressed, QPushButton#topbarUndo:pressed {{ background: {BORDER}; border-color: transparent; }}
+QPushButton#ticketNotifications:focus, QPushButton#lockApplication:focus, QPushButton#topbarUndo:focus {{ border-color: #8a8a8a; }}
+QPushButton#ticketNotifications:disabled, QPushButton#lockApplication:disabled, QPushButton#topbarUndo:disabled {{ background: transparent; border-color: transparent; color: #777777; }}
 QFrame#ticketNotificationPanel {{ background: {BG_PANEL}; border: 1px solid {BORDER};
     border-radius: 7px; margin: 4px 8px; }}
 QLabel#ticketPanelHeading {{ padding: 2px 6px; font-weight: 600; }}

@@ -330,6 +330,10 @@ QPushButton {{ background: {accent}; color: {accent_text}; }}
 QPushButton:hover {{ background: {accent_hover}; }}
 QPushButton:pressed {{ background: {accent_pressed}; }}
 QPushButton:disabled {{ background: {secondary}; color: {disabled}; }}
+QPushButton#ticketNotifications, QPushButton#lockApplication, QPushButton#topbarUndo {{ background: transparent; border: 1px solid transparent; color: {text}; }}
+QPushButton#ticketNotifications:hover, QPushButton#lockApplication:hover, QPushButton#topbarUndo:hover {{ background: {hover}; border-color: transparent; }}
+QPushButton#ticketNotifications:pressed, QPushButton#lockApplication:pressed, QPushButton#topbarUndo:pressed {{ background: {secondary_hover}; border-color: transparent; }}
+QPushButton#ticketNotifications:disabled, QPushButton#lockApplication:disabled, QPushButton#topbarUndo:disabled {{ background: transparent; border-color: transparent; color: {disabled}; }}
 QPushButton[class="secondary"] {{ background: {secondary}; color: {text}; border: 1px solid {border}; }}
 QPushButton[class="secondary"]:hover {{ background: {secondary_hover}; }}
 QPushButton[class="ghost"] {{ background: transparent; color: {muted}; border: 1px solid {border}; }}

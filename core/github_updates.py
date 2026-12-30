@@ -13,7 +13,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 REPO = 'Schwarz-F/FelxiSuite-Lite'
 API = 'https://api.github.com/repos/' + REPO
-VERSION = '0.3.4'
+VERSION = '0.3.5'
 DIRS = set('application assets bon compatibility core documents domain integrations pdfs pos repositories services tabs ui wws server'.split())
 # Fixed entry points and platform artifacts, never arbitrary executable or data files.
 RELEASE_TOOLS = frozenset({
@@ -145,6 +145,8 @@ def _pflichtdateien_pruefen(candidates):
     required = set()
     if (ROOT / "main.py").is_file() and "update_legacy_payload" in (ROOT / "main.py").read_text(encoding="utf-8"):
         required.add("core/update_legacy_payload.py")
+    if (ROOT / "ui" / "ribbon.py").is_file() and "topbar_actions" in (ROOT / "ui" / "ribbon.py").read_text(encoding="utf-8"):
+        required.add("ui/topbar_actions.py")
     editor_ui = ROOT / "ui" / "dokument_editor_ui_parts.py"
     if editor_ui.is_file() and "from ui.anzahlungen import" in editor_ui.read_text(encoding="utf-8"):
         required.add("ui/anzahlungen.py")
@@ -165,6 +167,8 @@ def _pflichtdateien_pruefen(candidates):
             required.update({"server/customer_properties.sql", "core/customer_property_fields.py", "core/__init__.py"})
         if (server / "invoice_drafts.py").is_file():
             required.add("server/invoice_drafts.sql")
+            if "invoice_draft_deposits" in (server / "invoice_drafts.py").read_text(encoding="utf-8"):
+                required.add("core/invoice_draft_deposits.py")
         db_module = server / "db.py"
         if db_module.is_file() and "customer_numbers.sql" in db_module.read_text(encoding="utf-8"):
             required.add("server/customer_numbers.sql")

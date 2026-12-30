@@ -37,7 +37,7 @@ def history(ident:UUID,request:Request,revision:int=Query(ge=1,lt=2**63),ctx:Aut
                 if cfg.confirmation_archive_pilot:
                     archive_join=' LEFT JOIN confirmation_archive ca ON ca.tenant_id=f.tenant_id AND ca.company_id=f.company_id AND ca.id=f.id'
                     archive_cols='ca.number,ca.draft_revision'
-                sql+=""" UNION ALL SELECT f.id,COALESCE(fd.revision,1),f.snapshot || jsonb_build_object('draft_details',COALESCE(fd.details,f.initial_details)),'followup_draft',NULL::text,NULL::timestamptz,f.created_at,
+                sql+=""" UNION ALL SELECT f.id,COALESCE(fd.revision,1),f.snapshot || jsonb_build_object('draft_details',COALESCE(fd.details,f.initial_details)-'deposit_proposals'),'followup_draft',NULL::text,NULL::timestamptz,f.created_at,
                            c.snapshot->>'customer_id',COALESCE(fd.details,f.initial_details)->>'document_date',"""+archive_cols+"""
                     FROM followup_drafts f JOIN confirmed_orders c ON c.tenant_id=f.tenant_id AND c.company_id=f.company_id AND c.id=f.parent_id
                     JOIN order_drafts d ON c.tenant_id=d.tenant_id AND c.company_id=d.company_id AND c.id=d.id

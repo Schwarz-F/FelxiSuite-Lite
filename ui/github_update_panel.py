@@ -1,9 +1,9 @@
 from pathlib import Path
 import shutil
 import tempfile
-from PySide6.QtCore import QThread, Signal, QTimer, QSettings, QUrl
+from PySide6.QtCore import QThread, Signal, QTimer, QSettings, QUrl, Qt, QByteArray
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QLineEdit,QCheckBox,QPlainTextEdit,QFileDialog,QMessageBox,QDialog,QFormLayout,QProgressBar)
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QLineEdit,QCheckBox,QPlainTextEdit,QFileDialog,QMessageBox,QDialog,QFormLayout,QProgressBar,QDialogButtonBox,QTextBrowser)
 from core import github_updates as gh
 from core import local_updates as local
 from core.secrets_store import get_secret
@@ -18,6 +18,50 @@ class Job(QThread):
     def run(self):
         try: self.result.emit(self.fn(self.progress.emit))
         except Exception as e: self.error.emit(str(e) if isinstance(e,(ValueError,RuntimeError,KeyError)) else type(e).__name__)
+
+class _UpdateNotes(QTextBrowser):
+    """Render signed release text as Markdown without following or loading URLs."""
+    def loadResource(self, _type, _name):
+        return QByteArray()
+
+
+class UpdateConfirmationDialog(QDialog):
+    """Bound the notes viewport; decision buttons never participate in scrolling."""
+    def __init__(self,parent,manifest):
+        super().__init__(parent)
+        self.setWindowTitle("Softwareupdate")
+        self.setObjectName("updateConfirmationDialog")
+        outer=QVBoxLayout(self);outer.setContentsMargins(14,14,14,14);outer.setSpacing(10)
+        heading=QLabel("FelxiSuite Lite "+str(manifest.get("version") or ""),self)
+        heading.setTextFormat(Qt.PlainText);heading.setWordWrap(True)
+        heading.setStyleSheet("font-size: 19px; font-weight: 600;")
+        outer.addWidget(heading)
+        description=QLabel("Verifiziertes Update installieren?",self);description.setWordWrap(True)
+        outer.addWidget(description)
+        self.notes=_UpdateNotes(self);self.notes.setObjectName("updateReleaseNotes")
+        self.notes.setOpenLinks(False);self.notes.setOpenExternalLinks(False)
+        self.notes.setLineWrapMode(QTextBrowser.WidgetWidth)
+        # Do not let a large release description expand the top-level window.
+        self.notes.setMinimumHeight(72)
+        self.notes.setMarkdown(str(manifest.get("notes") or "Keine Patch Notes vorhanden."))
+        outer.addWidget(self.notes,1)
+        cleanup=manifest.get("retired") or {}
+        if cleanup:
+            hint=QLabel(f"Bis zu {len(cleanup)} bekannte unveränderte Altdateien werden gesichert und entfernt. Datenprofile und bearbeitete Dateien bleiben erhalten.",self)
+            hint.setTextFormat(Qt.PlainText);hint.setWordWrap(True);hint.setProperty("uiStatus","secondary")
+            outer.addWidget(hint)
+        self.buttons=QDialogButtonBox(self)
+        self.cancel=self.buttons.addButton("Abbrechen",QDialogButtonBox.RejectRole)
+        self.confirm=self.buttons.addButton("Update installieren",QDialogButtonBox.AcceptRole)
+        self.cancel.setProperty("class","secondary")
+        self.confirm.setObjectName("updateConfirmButton")
+        self.cancel.setObjectName("updateCancelButton")
+        self.buttons.accepted.connect(self.accept);self.buttons.rejected.connect(self.reject)
+        outer.addWidget(self.buttons)
+        self.cancel.setDefault(True);self.cancel.setFocus();self.confirm.setAutoDefault(False)
+        from ui.sizing import fit_to_screen
+        fit_to_screen(self,680,510,min_w=480,min_h=360)
+
 
 class UpdatePanel(QWidget):
     def __init__(self, app):
@@ -61,10 +105,14 @@ class UpdatePanel(QWidget):
             return
         try:
             manifest=local.inspect(path)
-            cleanup = manifest.get("retired") or {}
-            cleanup_note = (f"\n\nBis zu {len(cleanup)} bekannte unveränderte Altdateien werden gesichert und entfernt; "
-                            "Datenprofile und bearbeitete Dateien bleiben erhalten." if cleanup else "")
-            if QMessageBox.question(self, "Patch Notes", str(manifest.get("notes") or "Keine Patch Notes vorhanden.")+cleanup_note+"\n\nInstallation starten?") != QMessageBox.StandardButton.Yes: return
+            session=getattr(self.app,"session",None)
+            dialog=UpdateConfirmationDialog(self,manifest)
+            try:accepted=dialog.exec()==QDialog.Accepted
+            finally:dialog.deleteLater()
+            if not accepted:return
+            if getattr(self.app,"session",None) is not session or not self.can_install():
+                QMessageBox.warning(self,"Softwareupdate","Berechtigung zur Installation fehlt oder die Sitzung wurde gewechselt.")
+                return
             work=local.prepare(path, erwartet=manifest)
         except Exception as e: QMessageBox.warning(self,'Update',str(e)); return
         if self.app.close():
@@ -77,7 +125,8 @@ class UpdatePanel(QWidget):
         return bool(session and session.darf('akt_github_release'))
     def can_install(self):
         session = getattr(self.app, "session", None)
-        return bool(session and session.darf("akt_update_installieren"))
+        return bool(session and not getattr(self.app,"_gesperrt",False) and not getattr(self.app,"_logged_out",False)
+                    and session.darf("akt_update_installieren"))
     def write_key(self):
         key = token_zugriff.credential_key('github_write_token', getattr(self.app, 'session', None))
         if not key:

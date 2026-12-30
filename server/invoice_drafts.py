@@ -11,6 +11,7 @@ from server.orders import _command,_snapshot,_revision,_uuid,_master,_catalog_de
 from server.followup_details import normalize_details,invoice_amounts,normalize_invoice_lines,invoice_position_snapshot,extended_invoice_amounts
 from server.company_profiles import _get,document_company_data
 from server.document_issuer import capture,preserve
+from core import invoice_draft_deposits as deposits
 
 router=APIRouter(prefix="/api/v1",tags=["standalone invoice drafts"])
 
@@ -29,7 +30,7 @@ def _parse(payload,create):
     try:details=normalize_details("Rechnung",raw["details"])
     except ValueError as exc:raise HTTPException(422,str(exc)) from None
     cr=_revision(raw["company_revision"])
-    raw_command={k:v for k,v in raw.items() if k not in ("details","company_revision")}
+    raw_command={k:v for k,v in raw.items() if k not in ("details","company_revision",deposits.FIELD)}
     # Old command signatures and immutable legacy snapshots stay replayable.
     legacy_fields={"product_id","product_revision","quantity","art"}
     raw_lines=raw_command.get("lines")
@@ -47,6 +48,9 @@ def _parse(payload,create):
         except (ValueError,TypeError,ArithmeticError,UnicodeError) as exc:raise HTTPException(422,str(exc)) from None
         ident=_uuid(payload["id"]) if create else None
         command={"customer_id":_uuid(raw_command["customer_id"]),"customer_revision":_revision(raw_command["customer_revision"]),"lines":lines,"note":note.strip(),"calculation_version":2}
+    if deposits.FIELD in raw:
+        try:command[deposits.FIELD]=deposits.normalize(raw[deposits.FIELD])
+        except (ValueError,TypeError,ArithmeticError,UnicodeError) as exc:raise HTTPException(422,str(exc)) from None
     return ident,command,cr,details
 
 
@@ -82,6 +86,7 @@ def _dto(row):
         if data.get("calculation_version") not in (None,2):raise ValueError
         checked=extended_invoice_amounts(data,data["details"]) if data.get("calculation_version")==2 else invoice_amounts(data,data["details"])
         if checked!=data:raise ValueError
+        deposits.validate_snapshot(data)
     except (ValueError,TypeError,KeyError,ArithmeticError):raise HTTPException(409,"Invalid stored invoice draft") from None
     return {"id":str(row["id"]),"revision":row["revision"],"data":data}
 
@@ -118,8 +123,12 @@ def _mutate(request,ctx,ident,revision,command,cr,details,key):
         if profile["revision"]!=cr:raise HTTPException(412,"Company profile revision changed")
         try:company=document_company_data(profile["data"])
         except (ValueError,KeyError,TypeError):raise HTTPException(422,"Valid company profile required") from None
+        try:proposals=deposits.for_write(command,current["data"] if current else None,command["customer_id"])
+        except (ValueError,TypeError,UnicodeError,ArithmeticError) as exc:raise HTTPException(422,str(exc)) from None
+        original_command={k:v for k,v in command.items() if k!=deposits.FIELD}
         expanded=command.get("calculation_version")==2
-        data=_extended_snapshot(conn,ctx,command) if expanded else _snapshot(conn,ctx,command)
+        data=_extended_snapshot(conn,ctx,original_command) if expanded else _snapshot(conn,ctx,original_command)
+        if proposals:data[deposits.FIELD]=proposals
         data.update(status="invoice_draft",kind="Rechnung",company_profile_snapshot=company,company_profile_revision=cr,details=details,external_issuance=False,stock_effect=False)
         if create:data["issuer"]=capture(conn,ctx)
         else:preserve(current["data"],data)
@@ -170,7 +179,10 @@ def preflight(ident:UUID,request:Request,if_match:str|None=Header(None),ctx:Auth
         _auth(conn,ctx,request)
         row=_row(conn,ctx,ident)
         if row is None:raise HTTPException(404,"Invoice draft unavailable")
-        return preflight_report(conn,ctx,ident,revision,_dto(row),design_enabled=request.app.state.db.config.document_design_pilot)
+        record=_dto(row)
+        if record["revision"]!=revision:raise HTTPException(412,"Invoice draft revision changed")
+        if record["data"].get(deposits.FIELD):raise HTTPException(409,"Unbooked deposit proposals require separate settlement review")
+        return preflight_report(conn,ctx,ident,revision,record,design_enabled=request.app.state.db.config.document_design_pilot)
 
 
 @router.get("/invoice-drafts/{ident}/preview",response_class=Response,responses={200:{"content":{"application/pdf":{}}}})

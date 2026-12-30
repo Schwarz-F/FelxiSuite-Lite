@@ -659,18 +659,8 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         ucol.addWidget(self.user_role_lbl)
         uh.addLayout(ucol)
         benutzermenu_einrichten(self)
-        self.b_sperren = QPushButton("Sperren")
-        self.b_sperren.setObjectName("lockApplication")
-        self.b_sperren.setIcon(svg_icon('<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>', "#ffffff", 18))
-        self.b_sperren.setIconSize(QSize(18, 18))
-        self.b_sperren.setToolTip("Anwendung sperren (Touch-PIN)")
-        self.b_sperren.setAccessibleName("Anwendung sperren")
-        self.b_sperren.setMinimumHeight(32)
-        self.b_sperren.clicked.connect(lambda _checked=False: self.sperren_requested.emit())
-        from ui.ticket_bell import GLOCKE_SVG, TicketGlocke
-        self.ticket_bell = TicketGlocke(svg_icon(GLOCKE_SVG, "#ffffff", 18), self.topbar)
-        th.addWidget(self.ticket_bell)
-        th.addWidget(self.b_sperren)
+        from ui.topbar_actions import workspace_actions
+        workspace_actions(self,th)
         th.addWidget(self.user_btn)
         # DWM zeichnet bei AeroUI die drei nativen Windows-Schaltflächen
         # rechts oben. Kein QWidget darf deren Hit-Test-Fläche überdecken.
@@ -1318,7 +1308,6 @@ class SidebarShell(TabShellPagesMixin, QWidget):
         self.search_edit.setFixedWidth(max(110, min(300, available // 4)))
         self.company_pick.setFixedWidth(max(100, min(220, available // 5)))
         self.lbl_sub.setVisible(available >= 1000)
-        self.b_sperren.setText('Sperren' if available >= 950 else '')
         self.user_name_lbl.setVisible(available >= 1150)
         self.user_role_lbl.setVisible(available >= 1150 and bool(self.user_role_lbl.text()))
 

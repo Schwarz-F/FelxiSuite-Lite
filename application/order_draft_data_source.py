@@ -547,6 +547,9 @@ def validate_followup_record(record,*,parent=None,kind=None,selected=None):
     elif data.get("totals") is not None:raise ValueError("Nichtfinanzieller Folgebeleg enthält Summen.")
     from server.followup_details import normalize_details
     details=data.get("details",{})
+    from core.invoice_draft_deposits import validate_snapshot,FIELD
+    validate_snapshot(data)
+    if FIELD in data and data["kind"]!="Rechnung":raise ValueError("Anzahlungen nur im Rechnungsentwurf.")
     if normalize_details(data["kind"],details)!=details:raise ValueError("Ungültige Belegdaten.")
     if data["kind"]=="Rechnung":
         from server.followup_details import invoice_amounts
@@ -559,9 +562,9 @@ def validate_followup_record(record,*,parent=None,kind=None,selected=None):
 
 
 class ServerFollowupContext:
-    def __init__(self,session,selected,record,options=None,*,allow_details=False,edit=False):
+    def __init__(self,session,selected,record,options=None,*,allow_details=False,edit=False,allow_deposits=False):
         self.session=session;self.scope=_scope(session)
-        self.create=options is not None;self.edit=bool(edit);self.allow_details=bool(allow_details)
+        self.create=options is not None;self.edit=bool(edit);self.allow_details=bool(allow_details);self.allow_deposits=bool(allow_details and allow_deposits)
         self.editable=self.create or self.edit
         if self.edit and (self.create or not self.allow_details):raise PermissionError("Bearbeitung nicht freigegeben.")
         if not session.allowed("confirmed-orders","read") or (self.editable and not session.allowed("confirmed-orders","write")):
@@ -592,6 +595,7 @@ class ServerFollowupContext:
             self.data=validate_followup_record(record,selected=selected)
             self.number=self.data["parent_number"];self.options={self.data["kind"]:self.data["line_indices"]}
             self.unknown=0;self.details=self.data["details"]
+            self.allow_deposits=self.allow_deposits or (not self.edit and bool(self.data.get("deposit_proposals")))
 
     def valid_host(self,app):
         return (getattr(app,"session",None) is self.session and getattr(app,"_resource",None)=="order-drafts"
@@ -623,14 +627,16 @@ def validate_invoice_record(record,*,selected=None,ident=None):
     from server.followup_details import invoice_amounts,normalize_details,extended_invoice_amounts
     computed=extended_invoice_amounts(data,data["details"]) if version==2 else invoice_amounts(data,data["details"])
     if normalize_details("Rechnung",data["details"])!=data["details"] or computed!=data:raise ValueError("Abweichende Rechnungsberechnung.")
+    from core.invoice_draft_deposits import validate_snapshot
+    validate_snapshot(data)
     return deepcopy(data)
 
 
 class ServerInvoiceEditorContext(ServerDraftEditorContext):
-    def __init__(self,session,ident,revision,data,customers,products,*,company_revision,allow_free_positions=True):
+    def __init__(self,session,ident,revision,data,customers,products,*,company_revision,allow_free_positions=True,allow_deposits=False):
         if not all(session.allowed(k,a) for k,a in (("confirmed-orders","write"),("company-profile","read"),("order-drafts","write"),("order-drafts","read"),("customers","read"),("products","read"))):raise PermissionError("Rechnungsentwurf nicht freigegeben.")
         self.session=session;self.scope=_scope(session);self.ident=str(UUID(ident));self.revision=None if revision is None else _revision(revision)
-        self.company_revision=_revision(company_revision);self.allow_line_kind=True;self.allow_free_positions=bool(allow_free_positions)
+        self.company_revision=_revision(company_revision);self.allow_line_kind=True;self.allow_free_positions=bool(allow_free_positions);self.allow_deposits=bool(allow_deposits)
         if revision is not None:validate_invoice_record({"id":ident,"revision":revision,"data":data})
         elif data:raise ValueError("Ungültiger neuer Rechnungsentwurf.")
         self.data=deepcopy(data)
@@ -662,7 +668,13 @@ class ServerInvoiceEditorContext(ServerDraftEditorContext):
     def prepare_save(self,raw,*,make_operation=True):
         if self.scope!=_scope(self.session) or not self.session.allowed("confirmed-orders","write") or not self.session.allowed("company-profile","read") or not self.session.allowed("order-drafts","write"):raise PermissionError("Rechnungsentwurf nicht mehr freigegeben.")
         from server.followup_details import normalize_details,normalize_invoice_lines,extended_invoice_amounts,invoice_position_snapshot
-        if type(raw) is not dict or set(raw)!={"customer_id","customer_revision","lines","note","details"}:raise ValueError("Belegdaten fehlen.")
+        from core import invoice_draft_deposits as deposits
+        base_fields={"customer_id","customer_revision","lines","note","details"}
+        if type(raw) is not dict or set(raw) not in (base_fields,base_fields|{deposits.FIELD}):raise ValueError("Belegdaten fehlen.")
+        if deposits.FIELD in raw and not self.allow_deposits:raise PermissionError("Anzahlungs-Vormerkungen nicht freigegeben.")
+        proposed=deposits.for_write(raw,self.data,raw["customer_id"])
+        include=deposits.FIELD in raw
+        raw={k:v for k,v in raw.items() if k!=deposits.FIELD}
         details=normalize_details("Rechnung",raw["details"])
         if (raw["customer_id"],_revision(raw["customer_revision"])) not in self.customers:raise ValueError("Bitte aktuell freigegebenen Kunden auswählen.")
         legacy_fields={"product_id","product_revision","quantity","art"}
@@ -683,12 +695,13 @@ class ServerInvoiceEditorContext(ServerDraftEditorContext):
             if any(line.get("art") not in ("Ware","Dienstleistung") for line in pending["data"]["lines"]):raise ValueError("Bitte Positionsart wählen.")
             pending["resource"]="invoice-draft"
         pending["data"].update(details=details,company_revision=self.company_revision)
+        if include:pending["data"][deposits.FIELD]=proposed
         return pending
 
 
 class ServerInvoiceReadContext:
     def __init__(self,session,selected,record):
         if not session.allowed("confirmed-orders","read") or not session.allowed("company-profile","read"):raise PermissionError("Rechnungsentwurf nicht freigegeben.")
-        self.session=session;self.scope=_scope(session);self.data=validate_invoice_record(record,selected=selected);self.ident=record["id"];self.revision=record["revision"]
+        self.session=session;self.scope=_scope(session);self.data=validate_invoice_record(record,selected=selected);self.ident=record["id"];self.revision=record["revision"];self.allow_deposits=bool(self.data.get("deposit_proposals"))
     def valid_host(self,app):
         return (getattr(app,"session",None) is self.session and getattr(app,"_resource",None)=="order-drafts" and not self.session.expired and hasattr(app,"_shared_ui"))

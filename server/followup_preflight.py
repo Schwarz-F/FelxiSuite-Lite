@@ -33,6 +33,7 @@ def preflight_report(conn,ctx,ident,revision,record,*,design_enabled=True):
     if record["revision"] != revision:
         raise HTTPException(412, "Follow-up revision mismatch")
     data = record["data"]
+    if data.get("deposit_proposals"):raise HTTPException(409,"Unbooked deposit proposals require separate settlement review")
     kind = data["kind"]
     code = KIND_CODES[kind]
     missing = list(missing_draft_details(kind, data["details"]))

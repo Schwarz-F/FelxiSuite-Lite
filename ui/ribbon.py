@@ -1896,18 +1896,8 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         ucol.addWidget(self.user_role_lbl)
         uh.addLayout(ucol)
         benutzermenu_einrichten(self)
-        self.b_sperren = QPushButton("Sperren")
-        self.b_sperren.setObjectName("lockApplication")
-        self.b_sperren.setIcon(svg_icon('<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>', "#ffffff", 18))
-        self.b_sperren.setIconSize(QSize(18, 18))
-        self.b_sperren.setToolTip("Anwendung sperren (Touch-PIN)")
-        self.b_sperren.setAccessibleName("Anwendung sperren")
-        self.b_sperren.setMinimumHeight(32)
-        self.b_sperren.clicked.connect(lambda _checked=False: self.sperren_requested.emit())
-        from ui.ticket_bell import GLOCKE_SVG, TicketGlocke
-        self.ticket_bell = TicketGlocke(svg_icon(GLOCKE_SVG, "#ffffff", 18), self.topbar)
-        th.addWidget(self.ticket_bell)
-        th.addWidget(self.b_sperren)
+        from ui.topbar_actions import workspace_actions
+        workspace_actions(self,th)
         th.addWidget(self.user_btn)
 
         # ---------------- Fenster-Buttons (nur Frameless-Modus) ----------------
@@ -3536,7 +3526,6 @@ class RibbonShell(TabShellPagesMixin, QWidget):
         self.company_pick.setMaximumWidth(160 if width < 1000 else 260)
         self.user_name_lbl.setVisible(width >= 1100)
         self.user_role_lbl.setVisible(width >= 1100 and bool(self.user_role_lbl.text()))
-        self.b_sperren.setText('Sperren' if width >= 1000 else '')
 
     def _topbar_mouse_press(self, event):
         """Frameless: Drag starten, wenn auf freie Topbar-Fläche geklickt

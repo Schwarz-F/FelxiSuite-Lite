@@ -50,7 +50,7 @@ def overview(request:Request,cursor:UUID|None=Query(None),limit:int=Query(100,ge
             if request.app.state.db.config.confirmation_archive_pilot:
                 archive_join=" LEFT JOIN confirmation_archive ca USING(tenant_id,company_id,id)"
                 archive_data=" || jsonb_build_object('archive_number',ca.number,'archive_revision',ca.draft_revision)"
-            sql+=" UNION ALL SELECT f.id,COALESCE(d.revision,1),f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date','draft_details',COALESCE(d.details,f.initial_details))"+archive_data+",NULL::text,NULL::timestamptz FROM followup_drafts f LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id)"+archive_join+" WHERE f.tenant_id=%s AND f.company_id=%s"
+            sql+=" UNION ALL SELECT f.id,COALESCE(d.revision,1),f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date','draft_details',COALESCE(d.details,f.initial_details)-'deposit_proposals')"+archive_data+",NULL::text,NULL::timestamptz FROM followup_drafts f LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id)"+archive_join+" WHERE f.tenant_id=%s AND f.company_id=%s"
             args+=scope
             if ctx.permits("company_profile.read"):
                 _authorize(conn,ctx,request,permission_prefix="company_profile")

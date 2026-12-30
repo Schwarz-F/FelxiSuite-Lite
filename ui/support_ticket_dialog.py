@@ -6,7 +6,7 @@ import stat
 from queue import Empty, SimpleQueue
 from threading import Thread
 
-from PySide6.QtCore import Qt, QTimer, QUrl, qVersion
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QTimer, QUrl, qVersion
 from PySide6.QtGui import QDesktopServices, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout, QLabel,
@@ -90,11 +90,17 @@ class SupportTicketDialog(QDialog):
         self._result = SimpleQueue()
         self._screenshots = {}
         self._attachments = {}
+        self._attachment_stats = {}
+        self._frozen_bundle = None
+        self._auto_submission = False
+        self._attachment_may_exist = False
         self._next_screenshot = 1
         self._issue_number = None
         self._issue_session = None
         self._submission_session = None
         self._submission_profile = None
+        self._retry_session = None
+        self._retry_profile = None
 
         layout = QVBoxLayout(self)
         kind_row = QHBoxLayout()
@@ -126,9 +132,8 @@ class SupportTicketDialog(QDialog):
 
         shots = QGroupBox('Screenshots (optional)')
         area = QVBoxLayout(shots)
-        note = QLabel('Bilder werden hier nur lokal angezeigt. Entferne sichtbare Kunden- oder '
-                      'Zugangsdaten. Nach dem Senden kannst du das Bild kopieren und im geöffneten '
-                      'privaten GitHub-Ticket mit Strg+V in einen Kommentar einfügen.')
+        note = QLabel('Entferne sichtbare Kunden- oder Zugangsdaten vor dem Senden. Bilder können '
+                      'alternativ lokal kopiert und danach manuell in GitHub eingefügt werden.')
         note.setWordWrap(True)
         area.addWidget(note)
         shot_row = QHBoxLayout()
@@ -198,6 +203,20 @@ class SupportTicketDialog(QDialog):
             button.setAutoDefault(False)
         layout.addWidget(files)
 
+        attachment_row = QHBoxLayout()
+        attachment_row.addWidget(QLabel('Anhänge übermitteln'))
+        self.attachment_policy = QComboBox()
+        self.attachment_policy.setObjectName('supportAttachmentPolicy')
+        self.attachment_policy.addItem('Bitte auswählen …', None)
+        self.attachment_policy.addItem('Automatisch ins private Fehler-Repo', 'automatic')
+        self.attachment_policy.addItem('Nur lokal / später manuell', 'manual')
+        attachment_row.addWidget(self.attachment_policy, 1)
+        layout.addLayout(attachment_row)
+        attachment_hint = QLabel('Automatisch: insgesamt bis 25 MB, dauerhafte private Git-Ablage. '
+                                  'Zusätzlich zum Issues-Recht ist Contents: Read and write nötig. '
+                                  'Die Dateien werden erst mit dem Senden übertragen.')
+        attachment_hint.setWordWrap(True)
+        layout.addWidget(attachment_hint)
         self.status = QLabel()
         self.status.setObjectName('supportTicketStatus')
         self.status.setWordWrap(True)
@@ -266,6 +285,8 @@ class SupportTicketDialog(QDialog):
         self.preview.setPlainText(text)
 
     def _select_screenshots(self):
+        if self._sending or self._frozen_bundle is not None:
+            return
         names, _ = QFileDialog.getOpenFileNames(self, 'Screenshots auswählen', '',
                                                'Bilder (*.png *.jpg *.jpeg *.webp)')
         if not names:
@@ -301,6 +322,8 @@ class SupportTicketDialog(QDialog):
         self._update_controls()
 
     def _remove_screenshot(self):
+        if self._sending or self._frozen_bundle is not None:
+            return
         self._screenshots.pop(self.shot_choice.currentData(), None)
         self.shot_choice.removeItem(self.shot_choice.currentIndex())
         self.shot_status.clear()
@@ -313,7 +336,7 @@ class SupportTicketDialog(QDialog):
             self.shot_status.setText('Bild kopiert. Es wurde nichts hochgeladen.')
 
     def _select_attachments(self):
-        if self._sending:
+        if self._sending or self._frozen_bundle is not None:
             return
         formats = ' '.join('*' + suffix for suffix in sorted(_ATTACHMENT_DOCUMENTS | _ATTACHMENT_VIDEOS))
         names, _ = QFileDialog.getOpenFileNames(self, 'Dateien auswählen', '',
@@ -328,10 +351,12 @@ class SupportTicketDialog(QDialog):
                 continue
             try:
                 path = _local_attachment(name)
+                fingerprint = self._attachment_fingerprint(path.stat(follow_symlinks=False))
             except (OSError, ValueError):
                 rejected += 1
                 continue
             self._attachments[key] = path
+            self._attachment_stats[key] = fingerprint
             self.file_choice.addItem(path.name, key)
             self.file_choice.setCurrentIndex(self.file_choice.count() - 1)
         text = f'{len(self._attachments)} von {_ATTACHMENT_MAX_COUNT} Dateien vorgemerkt.'
@@ -342,8 +367,9 @@ class SupportTicketDialog(QDialog):
         self._update_controls()
 
     def _remove_attachment(self):
-        if self._sending:
+        if self._sending or self._frozen_bundle is not None:
             return
+        self._attachment_stats.pop(self.file_choice.currentData(), None)
         self._attachments.pop(self.file_choice.currentData(), None)
         self.file_choice.removeItem(self.file_choice.currentIndex())
         self.file_status.setText(f'{len(self._attachments)} von {_ATTACHMENT_MAX_COUNT} Dateien vorgemerkt.')
@@ -402,16 +428,18 @@ class SupportTicketDialog(QDialog):
         self.kind.setEnabled(self._last_request is None and not self._sending)
         self.open_issue_button.setVisible(self._issue_number is not None
                                           and self._session() is self._issue_session)
-        self.shot_add.setEnabled(not self._sending and len(self._screenshots) < 3)
+        can_edit_attachments = not self._sending and self._frozen_bundle is None
+        self.attachment_policy.setEnabled(can_edit_attachments and not self._done and not self._uncertain)
+        self.shot_add.setEnabled(can_edit_attachments and len(self._screenshots) < 3)
         has_image = self.shot_choice.currentData() in self._screenshots
         self.shot_choice.setEnabled(bool(self._screenshots) and not self._sending)
         self.shot_copy.setEnabled(has_image and not self._sending)
-        self.shot_remove.setEnabled(has_image and not self._sending)
-        self.file_add.setEnabled(not self._sending and len(self._attachments) < _ATTACHMENT_MAX_COUNT)
+        self.shot_remove.setEnabled(has_image and can_edit_attachments)
+        self.file_add.setEnabled(can_edit_attachments and len(self._attachments) < _ATTACHMENT_MAX_COUNT)
         has_file = self.file_choice.currentData() in self._attachments
         self.file_choice.setEnabled(bool(self._attachments) and not self._sending)
         self.file_copy.setEnabled(has_file and not self._sending)
-        self.file_remove.setEnabled(has_file and not self._sending)
+        self.file_remove.setEnabled(has_file and can_edit_attachments)
 
     def _copy(self):
         if self._sending:
@@ -428,9 +456,53 @@ class SupportTicketDialog(QDialog):
         self.status.setText('Bereinigter Bericht kopiert. Es wurde nichts gesendet.'
                             if redacted else 'Bericht kopiert. Es wurde nichts gesendet.')
 
+    @staticmethod
+    def _attachment_fingerprint(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)
+
+    def _prepare_attachment_bundle(self):
+        entries = []
+        total = 0
+        for index, image in enumerate(self._screenshots.values(), 1):
+            buffer = QBuffer()
+            if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, 'PNG'):
+                raise ValueError('Ein Screenshot konnte nicht für die Übermittlung vorbereitet werden.')
+            data = bytes(buffer.data())
+            total += len(data)
+            if total > reports.ATTACHMENT_TOTAL_LIMIT or len(data) > 10_000_000:
+                raise ValueError('Die Screenshot-PNGs überschreiten das Größenlimit.')
+            entries.append((f'Screenshot-{index}.png', data))
+        for key, selected in self._attachments.items():
+            try:
+                path = _local_attachment(selected)
+                expected = self._attachment_stats[key]
+                if self._attachment_fingerprint(path.stat(follow_symlinks=False)) != expected:
+                    raise ValueError
+                if expected[2] + total > reports.ATTACHMENT_TOTAL_LIMIT:
+                    raise ValueError('size')
+                with path.open('rb') as stream:
+                    if self._attachment_fingerprint(os.fstat(stream.fileno())) != expected:
+                        raise ValueError
+                    data = stream.read(expected[2] + 1)
+                    if len(data) != expected[2] or self._attachment_fingerprint(os.fstat(stream.fileno())) != expected:
+                        raise ValueError
+                if self._attachment_fingerprint(path.stat(follow_symlinks=False)) != expected:
+                    raise ValueError
+            except (OSError, ValueError, KeyError) as exc:
+                if exc.args == ('size',):
+                    raise ValueError('Ticket-Anhänge dürfen zusammen höchstens 25 MB umfassen.') from None
+                raise ValueError('Eine ausgewählte Datei ist nicht mehr unverändert verfügbar. Bitte erneut auswählen.') from None
+            total += len(data)
+            entries.append((path.name, data))
+        return reports.attachment_bundle(entries)
+
     def _submit(self):
         session = self._session()
         if session is None or not self._has_token or self._sending or self._done or self._uncertain:
+            return
+        from core.storage import data_dir
+        if self._retry_session is not None and (session is not self._retry_session or data_dir() != self._retry_profile):
+            self.status.setText('Das ursprüngliche Anmeldeprofil ist nicht mehr aktiv. Bitte den Dialog schließen.')
             return
         text = self.description.toPlainText()
         try:
@@ -464,23 +536,39 @@ class SupportTicketDialog(QDialog):
             self.status.setText('Bitte zuerst unter Einstellungen → Zugangsdaten einen Fehler-Token '
                                 'hinterlegen oder den Bericht kopieren.')
             return
-        from core.storage import data_dir
+        policy = 'automatic' if self._frozen_bundle is not None else self.attachment_policy.currentData()
+        has_attachments = bool(self._screenshots or self._attachments)
+        if has_attachments and policy not in ('automatic', 'manual'):
+            self.status.setText('Bitte wähle, wie die Anhänge übertragen werden sollen. Noch kein Ticket gesendet.')
+            return
+        self._auto_submission = has_attachments and policy == 'automatic'
+        if self._auto_submission and self._frozen_bundle is None:
+            try:
+                self._frozen_bundle = self._prepare_attachment_bundle()
+            except (OSError, ValueError) as exc:
+                self.status.setText(str(exc) if isinstance(exc, ValueError) else 'Anhang nicht lesbar. Kein Ticket gesendet.')
+                return
+        bundle = self._frozen_bundle if self._auto_submission else None
         self._submission_session = session
         self._submission_profile = data_dir()
+        self._retry_session = session
+        self._retry_profile = self._submission_profile
         self._last_request = payload['description']
         self._sending = True
         self._update_controls()
         self.description.setReadOnly(True)
-        self.status.setText('Privates GitHub-Ticket wird gesendet …')
+        self.status.setText('Privates Anhangspaket und GitHub-Ticket werden gesendet …' if bundle else 'Privates GitHub-Ticket wird gesendet …')
         results = self._result
 
         def work():
             try:
-                results.put((True, reports.send(payload, token)))
+                results.put((True, reports.send(payload, token, attachments=bundle) if bundle is not None else reports.send(payload, token)))
             except reports.IssueStatusUnknown:
                 results.put((None, 'GitHub konnte das Ticket nicht bestätigen. '
                               'Bitte zuerst im privaten Repository nach dem Bericht suchen. '
-                              'Du kannst den Bericht kopieren.'))
+                              'Du kannst den Bericht kopieren.' + (' Das private Anhangspaket ist bereits gespeichert.' if bundle else '')))
+            except reports.AttachmentAccessDenied as exc:
+                results.put((False, exc))
             except RuntimeError as exc:
                 results.put((False, str(exc)))
             except Exception:
@@ -504,6 +592,16 @@ class SupportTicketDialog(QDialog):
         self._submission_profile = None
         self._done = ok is True
         self._uncertain = ok is None
+        if self._auto_submission:
+            if isinstance(result, reports.AttachmentAccessDenied):
+                result = str(result)
+                if not self._attachment_may_exist:
+                    self._frozen_bundle = None
+                    result += ' Du kannst stattdessen ausdrücklich „Nur lokal / später manuell“ wählen.'
+                else:
+                    result += ' Frühere Übertragung ist nicht abschließend geklärt; bitte nur dieselbe Auswahl erneut senden.'
+            else:
+                self._attachment_may_exist = True
         remembered = False
         if ok and same_profile and session is not None:
             try:
@@ -528,9 +626,11 @@ class SupportTicketDialog(QDialog):
             text = f'Privates Ticket #{result} wurde angelegt.'
             if not remembered:
                 text += ' Die lokale Beobachtung konnte nicht gespeichert werden.'
-            if self._screenshots:
+            if self._auto_submission:
+                text += ' Alle ausgewählten Anhänge wurden im privaten Repository bestätigt und im Ticket verlinkt.'
+            elif self._screenshots:
                 text += ' Kopiere die Screenshots und füge sie im GitHub-Kommentar ein.'
-            if self._attachments:
+            if self._attachments and not self._auto_submission:
                 text += ' Öffne das Ticket in GitHub, um die Dateien manuell anzuhängen.'
             self.status.setText(text)
         else:

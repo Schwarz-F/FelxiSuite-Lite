@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import ast
+import base64
+import hashlib
+from io import BytesIO
+import zipfile
+from urllib.parse import quote
 from collections import deque
 from functools import lru_cache
 import logging
@@ -384,6 +389,108 @@ def _issue_body(report):
     return '\n\n'.join(sections) + '\n'
 
 
+# A bounded, single-file bundle prevents partial collections of individual uploads.
+# GitHub Contents has no transaction shared with the Issues endpoint. Keep a
+# stable report UUID and exact bundle on retry; never overwrite existing bytes.
+ATTACHMENT_TOTAL_LIMIT = 25_000_000
+ATTACHMENT_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg', '.webp', '.pdf', '.txt',
+    '.md', '.csv', '.tsv', '.json', '.zip', '.docx', '.xlsx', '.pptx', '.odt',
+    '.ods', '.odp', '.rtf', '.mp4', '.mov', '.webm'})
+
+
+def attachment_bundle(entries):
+    """Produce a deterministic ZIP without local paths or source file metadata."""
+    if not isinstance(entries, (tuple, list)) or not 1 <= len(entries) <= 8:
+        raise ValueError('Ungültige Anzahl Ticket-Anhänge.')
+    total = 0
+    out = BytesIO()
+    with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_STORED) as archive:
+        for index, (name, data) in enumerate(entries, 1):
+            suffix = Path(name).suffix.lower()
+            if (not isinstance(name, str) or Path(name).name != name or '/' in name
+                    or chr(92) in name or suffix not in ATTACHMENT_SUFFIXES
+                    or not isinstance(data, bytes) or not data):
+                raise ValueError('Ungültiger Ticket-Anhang.')
+            limit = 10_000_000 if suffix in ('.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm') else ATTACHMENT_TOTAL_LIMIT
+            total += len(data)
+            if len(data) > limit or total > ATTACHMENT_TOTAL_LIMIT:
+                raise ValueError('Ticket-Anhänge dürfen zusammen höchstens 25 MB umfassen (Bilder/Videos je 10 MB).')
+            # Keep names helpful but remove unsafe punctuation and bound their length.
+            safe = re.sub(r'[^A-Za-z0-9._-]', '_', Path(name).stem)[:80] or 'Datei'
+            entry = zipfile.ZipInfo(f'{index:02d}-{safe}{suffix}', date_time=(1980, 1, 1, 0, 0, 0))
+            archive.writestr(entry, data)
+    return out.getvalue()
+
+
+class AttachmentAccessDenied(RuntimeError):
+    """GitHub explicitly denied attachment access, without a new issue POST."""
+
+
+class AttachmentStatusUnknown(RuntimeError):
+    """An archive may have been stored; allow only an exact retransmission."""
+
+
+def _store_attachment_bundle(client, path, report, meta, bundle):
+    branch = meta.get('default_branch')
+    if not isinstance(branch, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,199}', branch) or '..' in branch or branch.endswith('/'):
+        raise RuntimeError('GitHub hat keinen unterstützten Zielbranch bestätigt. Es wurde kein Ticket angelegt.')
+    if not isinstance(bundle, bytes) or not 1 <= len(bundle) <= ATTACHMENT_TOTAL_LIMIT + 10_000:
+        raise ValueError('Ungültiges Ticket-Anhangspaket.')
+    relative = 'ticket-anhaenge/' + report['report_id'] + '/Anhaenge.zip'
+    endpoint = path + '/contents/' + relative
+    # Git blob identity, not a weakening of the authenticated transport.
+    sha = hashlib.sha1(f'blob {len(bundle)}'.encode() + bytes([0]) + bundle, usedforsecurity=False).hexdigest()
+    integrity = hashlib.sha256(bundle).hexdigest()
+    unknown = ('GitHub hat die Speicherung des Anhangspakets nicht bestätigt. Kein Ticket wurde angelegt. '
+               'Nur dieselbe Auswahl erneut senden; bereits gespeicherte Dateien werden nicht überschrieben.')
+    def confirmed(data):
+        return (isinstance(data, dict) and data.get('type') == 'file'
+                and data.get('path') == relative and data.get('sha') == sha
+                and data.get('size') == len(bundle))
+    try:
+        existing = client.get(endpoint, params={'ref': branch})
+    except httpx.RequestError:
+        raise AttachmentStatusUnknown(unknown) from None
+    if existing.status_code == 200:
+        try:
+            ok = confirmed(existing.json())
+        except ValueError:
+            ok = False
+        if not ok:
+            raise AttachmentStatusUnknown('Ein anderes Anhangspaket existiert bereits zu dieser Berichts-ID. Kein Ticket angelegt; nichts überschrieben.')
+    elif existing.status_code == 404:
+        try:
+            written = client.put(endpoint, json={'message': 'Support-Anhänge ' + report['report_id'],
+                'branch': branch, 'content': base64.b64encode(bundle).decode('ascii')})
+        except httpx.RequestError:
+            raise AttachmentStatusUnknown(unknown) from None
+        if written.status_code in (401, 403, 404):
+            raise AttachmentAccessDenied('Anhang nicht übertragen. Für automatischen Versand benötigt der Fehler-Token zusätzlich Contents: Read and write nur im privaten Fehler-Repo. Kein Ticket angelegt.')
+        if written.status_code != 201:
+            raise AttachmentStatusUnknown(unknown)
+        try:
+            ok = confirmed(written.json().get('content'))
+        except (ValueError, AttributeError):
+            ok = False
+        if not ok:
+            raise AttachmentStatusUnknown(unknown)
+        # Read back from the target branch, rather than trusting a transient PUT receipt.
+        try:
+            check = client.get(endpoint, params={'ref': branch})
+            ok = check.status_code == 200 and confirmed(check.json())
+        except (httpx.RequestError, ValueError):
+            ok = False
+        if not ok:
+            raise AttachmentStatusUnknown(unknown)
+    elif existing.status_code in (401, 403):
+        raise AttachmentAccessDenied('Kein Zugriff auf private Anhänge. Der Fehler-Token benötigt Contents: Read and write. Kein Ticket angelegt.')
+    else:
+        raise AttachmentStatusUnknown(unknown)
+    link = f'https://github.com/{ISSUE_REPO}/blob/{quote(branch, safe="")}/{relative}'
+    return ('\n### Anhänge\n\n- [Anhangspaket öffnen (privates Repository, ZIP)](' + link + ')\n'
+            '- SHA-256: ' + integrity + '\n')
+
+
 class IssueStatusUnknown(RuntimeError):
     """The POST might have succeeded; do not retry automatically."""
 
@@ -400,7 +507,7 @@ def _github_problem(status):
     return f'GitHub hat die Anfrage abgelehnt (HTTP {status}).'
 
 
-def send(payload, token):
+def send(payload, token, *, attachments=None):
     report = validate_report(payload)
     feature = report.get('kind') == 'feature'
     if feature and not report['description']:
@@ -432,17 +539,22 @@ def send(payload, token):
                 or str(meta.get('full_name', '')).casefold() != ISSUE_REPO.casefold()):
             raise RuntimeError('Das Ziel ist kein bestätigtes privates Repo mit aktiven Issues. '
                                'Es wurde kein Bericht übertragen.')
+        appendix = ''
+        if attachments is not None:
+            appendix = _store_attachment_bundle(client, path, report, meta, attachments)
         try:
             response = client.post(path + '/issues', json={
                 'title': f"{art}: FelxiSuite Lite {report['version']} · {report['area']}",
-                'body': _issue_body(report),
+                'body': _issue_body(report) + appendix,
             })
         except httpx.RequestError:
             raise IssueStatusUnknown(uncertain) from None
         if response.status_code >= 500:
             raise IssueStatusUnknown(uncertain)
         if response.status_code != 201:
-            raise RuntimeError(_github_problem(response.status_code))
+            raise RuntimeError(_github_problem(response.status_code) + (
+                " Das Anhangspaket wurde bereits privat gespeichert, aber kein Ticket angelegt. "
+                "Bei erneutem Senden bleibt dieselbe Berichts-ID erhalten." if appendix else ""))
         try:
             number = response.json()['number']
         except (ValueError, KeyError, TypeError):

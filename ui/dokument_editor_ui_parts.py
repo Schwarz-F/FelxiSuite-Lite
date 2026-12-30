@@ -238,6 +238,21 @@ class DokumentEditorUiMixin:
                 if key=="discount_percent":field.setPlaceholderText("0,00")
                 self._invoice_fields[key]=field;form.addRow(labels[key],field)
             self._invoice_tabs.addTab(wrap_in_scroll(page),title)
+        if getattr(context,"allow_deposits",False) and not creditor:
+            from ui.anzahlungen import AnzahlungenListe
+            self._server_deposit_owner=context.data.get("customer_id") if context.data.get("deposit_proposals") else None
+            def allowed():
+                return (editable and getattr(self,"_server_draft_context",None) is context
+                        and context.valid_host(self.app) and bool(self.customer.currentData()))
+            self._server_deposits=AnzahlungenListe(self,lambda:0,allowed,entwurf=True)
+            self._server_deposits.set_rows(context.data.get("deposit_proposals",[]))
+            def changed(rows):
+                if not rows:self._server_deposit_owner=None
+                elif self._server_deposit_owner is None and self.customer.currentData():
+                    self._server_deposit_owner=self.customer.currentData()[0]
+            self._server_deposits.changed.connect(changed)
+            self.customer.currentIndexChanged.connect(lambda *_:self._server_deposits._buttons())
+            self._invoice_tabs.addTab(self._server_deposits,"Zahlungen")
 
     @staticmethod
     def _server_date_text(key,value):
@@ -464,6 +479,12 @@ class DokumentEditorUiMixin:
                 page=QWidget();registry={};fields(tuple(keys),page,registry)
                 self._followup_type_fields[kind]=registry
                 self._followup_pages[kind]=wrap_in_scroll(page)
+            if context.allow_deposits and "Rechnung" in context.options:
+                from ui.anzahlungen import AnzahlungenListe
+                def allowed():
+                    return context.editable and self._server_draft_context is context and context.valid_host(self.app) and self.typ_combo.currentData()=="Rechnung"
+                self._server_deposits=AnzahlungenListe(self,lambda:0,allowed,entwurf=True)
+                self._server_deposits.set_rows(context.data.get("deposit_proposals",[]))
         else:self.note.setVisible(False)
         self.gb_p=QGroupBox("Positionen");layout=QVBoxLayout(self.gb_p)
         self.table=QTableWidget(0,3);self.table.setHorizontalHeaderLabels(["Artikel","Menge","Art"])
@@ -516,9 +537,12 @@ class DokumentEditorUiMixin:
             if context.allow_details:
                 self._followup_fields={**self._followup_common_fields,**self._followup_type_fields.get(kind,{})}
                 reset_check()
-                if self._followup_tabs.count()>1:self._followup_tabs.removeTab(1)
+                while self._followup_tabs.count()>1:self._followup_tabs.removeTab(1)
                 page=self._followup_pages.get(kind)
                 if page is not None:self._followup_tabs.addTab(page,{"Bestellbestätigung":"Termin","Lieferschein":"Lieferdaten","Leistungsnachweis":"Leistungsdaten","Rechnung":"Rechnungsdaten"}[kind])
+                if kind=="Rechnung" and hasattr(self,"_server_deposits"):
+                    self._followup_tabs.addTab(self._server_deposits,"Zahlungen")
+                    self._server_deposits._buttons()
             render_positions()
         invoice_fields=self._followup_type_fields.get("Rechnung",{})
         if "discount_percent" in invoice_fields:
@@ -700,6 +724,10 @@ class DokumentEditorUiMixin:
         values={"customer_id":customer[0],"customer_revision":customer[1],"lines":lines,"note":self.note.toPlainText().strip()}
         if getattr(self,"_is_server_invoice",False):
             values["note"]="";values["details"]=self._server_invoice_details(preview=preview)
+            if hasattr(self,"_server_deposits"):
+                rows=self._server_deposits.rows()
+                if rows and self._server_deposit_owner!=customer[0]:raise ValueError("Anzahlungs-Vormerkungen zuerst entfernen, bevor der Kunde gewechselt wird.")
+                values["deposit_proposals"]=rows
         return values
 
     def _server_entwurf_uebernehmen(self):
@@ -725,7 +753,11 @@ class DokumentEditorUiMixin:
         self._server_draft_context = None
         recipient=getattr(self,"_server_recipient_creation",None)
         if recipient is not None:recipient.clear()
-        if hasattr(self,"_followup_fields") or getattr(self,"_is_server_creditor",False):
+        if hasattr(self,"_server_deposits"):
+            for field in self._server_deposits.findChildren(QLineEdit):field.clear()
+            for box in self._server_deposits.findChildren(QComboBox):box.clear()
+            self._server_deposits.set_rows([]);self._server_deposit_owner=None
+        if hasattr(self,"_followup_fields") or getattr(self,"_is_server_creditor",False) or hasattr(self,"_server_deposits"):
             for dialog in self.findChildren(QDialog):
                 if dialog.isVisible():QDialog.reject(dialog)
         if getattr(self,"_is_server_invoice",False):

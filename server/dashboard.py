@@ -76,7 +76,7 @@ def _recent_orders(conn,ctx,request,permissions):
             FROM confirmed_orders c WHERE c.tenant_id=%s AND c.company_id=%s AND c.snapshot->>'central_confirmation'='true'"""
         args+=scope
     if confirmed and cfg.followup_draft_pilot and ("*" in permissions or "company_profile.read" in permissions):
-        data="f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date','draft_details',COALESCE(d.details,f.initial_details))"
+        data="f.snapshot || jsonb_build_object('document_date',COALESCE(d.details,f.initial_details)->>'document_date','draft_details',COALESCE(d.details,f.initial_details)-'deposit_proposals')"
         changed="GREATEST(f.created_at,COALESCE(d.updated_at,f.created_at))"
         joins=" LEFT JOIN followup_draft_details d USING(tenant_id,company_id,id)"
         if cfg.confirmation_archive_pilot:

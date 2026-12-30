@@ -41,6 +41,7 @@ core/**
 !core/inventory_count_preview.py
 !core/inventory_custom_reports.py
 !core/travel_mail_response.py
+!core/invoice_draft_deposits.py
 !pdfs/
 pdfs/**
 !pdfs/__init__.py

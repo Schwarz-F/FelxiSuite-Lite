@@ -84,6 +84,7 @@ def _record(conn,ctx,source,ident,revision):
 
 def _evidence(conn,ctx,source,ident,revision):
     record,parent,recipient=_record(conn,ctx,source,ident,revision);data=record["data"]
+    if data.get("deposit_proposals"):raise HTTPException(409,"Unbooked deposit proposals require separate settlement review")
     if conn.execute("SELECT 1 FROM document_number_allocations WHERE tenant_id=%s AND company_id=%s AND record_id=%s",(*_scope(ctx),ident)).fetchone():raise HTTPException(409,"Numbered identity unavailable for rehearsal")
     missing=missing_draft_details("Rechnung",data["details"])
     if missing:raise HTTPException(422,"Invoice draft details incomplete")

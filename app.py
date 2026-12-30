@@ -815,6 +815,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
             self.showFullScreen()
 
     def _ticket_glocke_datenschutz(self):
+        mgr=getattr(self,'undo_manager',None)
+        if mgr is not None:mgr.aktualisieren()
         glocke = getattr(getattr(self, 'tabs', None), 'ticket_bell', None)
         if glocke is not None:
             glocke.privacy_changed()
@@ -1658,6 +1660,8 @@ class BelegApp(AboVerwaltungMixin, RibbonActionsMixin, GlobaleSucheMixin, QMainW
 
         self.tabs = neuer
         self.setCentralWidget(neuer)
+        mgr=getattr(self,"undo_manager",None)
+        if mgr is not None:mgr.bind_shell(neuer)
         # Auswahl-/Status-Signale an den entprellten Ribbon-Refresh
         # koppeln (jetzt klappt window(); finalize lief vor dem
         # Re-Parenting, deshalb hier explizit).

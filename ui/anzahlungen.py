@@ -15,19 +15,20 @@ from ui.sizing import fit_to_screen
 class AnzahlungenListe(QFrame):
     changed = Signal(object)
 
-    def __init__(self, parent, brutto, darf, *, kompakt=False):
+    def __init__(self, parent, brutto, darf, *, kompakt=False, entwurf=False):
         super().__init__(parent)
         self.setFrameShape(QFrame.NoFrame)
         self._brutto = brutto
         self._darf = darf
         self._rows = []
         self._kompakt = kompakt
+        self._entwurf = entwurf
         self.setObjectName("anzahlungen_liste")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(6)
         bar = QHBoxLayout()
-        bar.addWidget(QLabel("Anzahlungen"))
+        bar.addWidget(QLabel("Anzahlungen (Vormerkungen)" if entwurf else "Anzahlungen"))
         bar.addStretch()
         self.add = mail_icon_button("plus", "Anzahlung hinzuf\u00fcgen", self, lambda *_: self._edit())
         self.edit = mail_icon_button("edit", "Anzahlung bearbeiten", self, lambda *_: self._edit(self._selected()))
@@ -86,7 +87,7 @@ class AnzahlungenListe(QFrame):
                 item = QTreeWidgetItem([str(row.get("datum") or ""), name, method,
                                         str(row.get("betrag") or ""), text])
                 item.setTextAlignment(3, Qt.AlignRight | Qt.AlignVCenter)
-                item.setToolTip(1, name + ("\nQuittung beim Abschluss" if row.get("quittung_anlegen") else ""))
+                item.setToolTip(1, name + (("\nQuittungswunsch vorgemerkt" if self._entwurf else "\nQuittung beim Abschluss") if row.get("quittung_anlegen") else ""))
                 item.setToolTip(4, text)
                 self.tree.addTopLevelItem(item)
             if 0 <= old < self.tree.topLevelItemCount():
@@ -95,8 +96,8 @@ class AnzahlungenListe(QFrame):
         try:
             gross = self._brutto()
             _, paid = anzahlungen_pruefen(self._rows, gross)
-            summary = f"Anzahlungen: {paid:.2f} EUR"
-            if self._darf():
+            summary = f"Vorgemerkt (nicht verbucht, nicht im PDF): {paid:.2f} EUR" if self._entwurf else f"Anzahlungen: {paid:.2f} EUR"
+            if self._darf() and not self._entwurf:
                 label, saldo = zahlungssaldo(gross, paid)
                 summary += f"   |   {label}: {saldo:.2f} EUR"
             self.summe.setText(summary)
@@ -139,10 +140,10 @@ class AnzahlungenListe(QFrame):
         form.addRow("Zahlungsart:", methode)
         form.addRow("Betrag (EUR):", betrag)
         form.addRow("Referenz / Vermerk:", referenz)
-        quittung = QCheckBox("Quittung anlegen", dlg)
+        quittung = QCheckBox("Quittungswunsch vormerken" if self._entwurf else "Quittung anlegen", dlg)
         quittung.setObjectName("anzahlung_quittung")
         quittung.setChecked(bool(data.get("quittung_anlegen")))
-        quittung.setToolTip("Erst beim Abschließen der Rechnung wird die Quittung für diese Zahlung angelegt.")
+        quittung.setToolTip("Nur Entwurfsangabe, keine Quittung oder Zahlung wird erzeugt." if self._entwurf else "Erst beim Abschließen der Rechnung wird die Quittung für diese Zahlung angelegt.")
         form.addRow("", quittung)
         outer.addLayout(form)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=dlg)

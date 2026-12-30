@@ -4,6 +4,8 @@ from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut, QT
 from PySide6.QtWidgets import (QBoxLayout, QDialog, QFrame, QHBoxLayout, QLabel, QLayout, QMessageBox, QPlainTextEdit,
                                QPushButton, QScrollArea, QSizePolicy, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
+from ui.topbar_actions import TopbarIconButton
+
 GLOCKE_SVG = ('<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"/>')
 
 
@@ -518,13 +520,10 @@ class _AntwortBereich(QFrame):
 _TICKET_HINT = "Neue Antwort auf ein privates Ticket"
 
 
-class TicketGlocke(QPushButton):
+class TicketGlocke(TopbarIconButton):
     def __init__(self, icon, parent=None):
-        super().__init__(parent)
-        self.setObjectName("ticketNotifications")
-        self.setIcon(icon)
-        self.setIconSize(QSize(18, 18))
-        self.setMinimumSize(32, 32)
+        # Keep the existing constructor interface; use the shared palette-aware glyph.
+        super().__init__(GLOCKE_SVG,parent,name="ticketNotifications",expand=True)
         self.antwortbereich = _AntwortBereich(parent)
         self._menu = self.antwortbereich
         self._server_mode=False;self._server_notifications=None

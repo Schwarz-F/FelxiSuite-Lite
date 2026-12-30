@@ -44,6 +44,7 @@ def _validated(conn,ctx,ident,revision,*,followup=False):
         if not row:raise ValueError("Invoice draft unavailable")
         record=_dto(row)
     if record["revision"]!=revision:raise ValueError("Invoice draft revision changed")
+    if record["data"].get("deposit_proposals"):raise ValueError("Unbooked deposit proposals require separate settlement review")
     return record
 
 

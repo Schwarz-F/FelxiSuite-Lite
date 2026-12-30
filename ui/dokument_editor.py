@@ -758,9 +758,14 @@ class DokumentEditor(DokumentVorschauMixin, DokumentDesignerMixin,
             if context is None or not context.valid_host(self.app):self.force_close_server_draft();return
             kind=self.typ_combo.currentData()
             if kind not in context.options:return
-            try:details=self._server_followup_values(kind)
+            try:
+                details=self._server_followup_values(kind)
+                values={"kind":kind,"details":details}
+                if kind=="Rechnung" and hasattr(self,"_server_deposits"):
+                    from core.invoice_draft_deposits import normalize
+                    values["deposit_proposals"]=normalize(self._server_deposits.rows())
             except ValueError as exc:self.error.setText(str(exc));return
-            self.data={"kind":kind,"details":details};QDialog.accept(self);return
+            self.data=values;QDialog.accept(self);return
         if getattr(self,"_is_server_confirmed",False):
             self.reject();return
         if getattr(self,"_is_server_draft",False) and not self._server_entwurf_uebernehmen():
